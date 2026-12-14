@@ -222,18 +222,226 @@ export function segmentsIntersect(
   return Number.isFinite(distance) && distance <= tolerance
 }
 
+export interface GeometrySegment {
+  start: Vec2
+  end: Vec2
+}
+
+interface PreparedClosedPolygon {
+  snapshot: number[]
+  segments: GeometrySegment[]
+}
+
+const closedPolygonCache = new WeakMap<readonly Vec2[], PreparedClosedPolygon>()
+
+function createVerticesSnapshot(vertices: readonly Vec2[]): number[] {
+  const snapshot = new Array<number>(vertices.length * 2)
+  vertices.forEach((vertex, index) => {
+    snapshot[index * 2] = vertex.x
+    snapshot[index * 2 + 1] = vertex.y
+  })
+  return snapshot
+}
+
+function matchesVerticesSnapshot(
+  vertices: readonly Vec2[],
+  snapshot: readonly number[],
+): boolean {
+  if (snapshot.length !== vertices.length * 2) return false
+  for (let index = 0; index < vertices.length; index += 1) {
+    const vertex = vertices[index]!
+    if (vertex.x !== snapshot[index * 2] || vertex.y !== snapshot[index * 2 + 1]) {
+      return false
+    }
+  }
+  return true
+}
+
+function rawClosedEdges(vertices: readonly Vec2[]): GeometrySegment[] {
+  const edges: GeometrySegment[] = []
+  if (vertices.length < 2) return edges
+  for (let index = 0; index < vertices.length; index += 1) {
+    const start = vertices[index]!
+    const end = vertices[(index + 1) % vertices.length]!
+    if (start.x === end.x && start.y === end.y) continue
+    if (!Number.isFinite(start.x) || !Number.isFinite(start.y)) continue
+    if (!Number.isFinite(end.x) || !Number.isFinite(end.y)) continue
+    edges.push({ start, end })
+  }
+  return edges
+}
+
+function normalizeClosedEdges(edges: readonly GeometrySegment[]): GeometrySegment[] {
+  const effective: GeometrySegment[] = []
+
+  for (let edgeIndex = 0; edgeIndex < edges.length; edgeIndex += 1) {
+    const edge = edges[edgeIndex]!
+    const dx = edge.end.x - edge.start.x
+    const dy = edge.end.y - edge.start.y
+    const length = Math.hypot(dx, dy)
+    if (!(length > 0) || !Number.isFinite(length)) continue
+    const ux = dx / length
+    const uy = dy / length
+    const tolerance = Math.max(GEOMETRY_EPSILON, length * 1e-12)
+
+    const splits = [0, length]
+    const intervals: Array<{ start: number; end: number; index: number }> = [
+      { start: 0, end: length, index: edgeIndex },
+    ]
+
+    for (let otherIndex = 0; otherIndex < edges.length; otherIndex += 1) {
+      if (otherIndex === edgeIndex) continue
+      const other = edges[otherIndex]!
+      const firstSide = orientationSign(edge.start, edge.end, other.start)
+      const secondSide = orientationSign(edge.start, edge.end, other.end)
+
+      if (firstSide === 0 && secondSide === 0) {
+        const firstProjection =
+          (other.start.x - edge.start.x) * ux + (other.start.y - edge.start.y) * uy
+        const secondProjection =
+          (other.end.x - edge.start.x) * ux + (other.end.y - edge.start.y) * uy
+        const overlapStart = Math.max(0, Math.min(firstProjection, secondProjection))
+        const overlapEnd = Math.min(length, Math.max(firstProjection, secondProjection))
+        if (overlapEnd > overlapStart) {
+          splits.push(overlapStart, overlapEnd)
+          intervals.push({ start: overlapStart, end: overlapEnd, index: otherIndex })
+        }
+        continue
+      }
+
+      if (!segmentsIntersectExactly(edge.start, edge.end, other.start, other.end)) {
+        continue
+      }
+      const otherDx = other.end.x - other.start.x
+      const otherDy = other.end.y - other.start.y
+      const denominator = ux * otherDy - uy * otherDx
+      if (denominator === 0) continue
+      const intersectionDistance =
+        ((other.start.x - edge.start.x) * otherDy -
+          (other.start.y - edge.start.y) * otherDx) /
+        denominator
+      if (!Number.isFinite(intersectionDistance)) continue
+      splits.push(Math.max(0, Math.min(length, intersectionDistance)))
+    }
+
+    splits.sort((left, right) => left - right)
+    const uniqueSplits: number[] = [0]
+    for (const value of splits) {
+      const last = uniqueSplits[uniqueSplits.length - 1]!
+      if (value > last + tolerance && value < length - tolerance) uniqueSplits.push(value)
+    }
+    uniqueSplits.push(length)
+
+    for (let index = 0; index < uniqueSplits.length - 1; index += 1) {
+      const startDistance = uniqueSplits[index]!
+      const endDistance = uniqueSplits[index + 1]!
+      if (endDistance <= startDistance) continue
+      const middle = (startDistance + endDistance) / 2
+      let coveringCount = 0
+      let firstCoveringIndex = Number.POSITIVE_INFINITY
+      for (const interval of intervals) {
+        if (middle > interval.start && middle < interval.end) {
+          coveringCount += 1
+          if (interval.index < firstCoveringIndex) firstCoveringIndex = interval.index
+        }
+      }
+      if (coveringCount % 2 === 0 || firstCoveringIndex !== edgeIndex) continue
+
+      const startPoint =
+        startDistance === 0
+          ? edge.start
+          : startDistance === length
+            ? edge.end
+            : {
+                x: edge.start.x + ux * startDistance,
+                y: edge.start.y + uy * startDistance,
+              }
+      const endPoint =
+        endDistance === length
+          ? edge.end
+          : endDistance === 0
+            ? edge.start
+            : {
+                x: edge.start.x + ux * endDistance,
+                y: edge.start.y + uy * endDistance,
+              }
+      effective.push({ start: startPoint, end: endPoint })
+    }
+  }
+
+  return effective
+}
+
+/**
+ * Возвращает границу заполненной even-odd области замкнутого контура.
+ * Участки рёбер с чётным покрытием (отменённые правилом even-odd) не входят.
+ */
+export function getNormalizedPolygonSegments(
+  vertices: readonly Vec2[],
+): readonly GeometrySegment[] {
+  const cached = closedPolygonCache.get(vertices)
+  if (cached && matchesVerticesSnapshot(vertices, cached.snapshot)) {
+    return cached.segments
+  }
+  const segments = normalizeClosedEdges(rawClosedEdges(vertices))
+  closedPolygonCache.set(vertices, {
+    snapshot: createVerticesSnapshot(vertices),
+    segments,
+  })
+  return segments
+}
+
+export function isPointOnBoundarySegments(
+  point: Vec2,
+  segments: readonly GeometrySegment[],
+  tolerance = GEOMETRY_EPSILON,
+): boolean {
+  for (const segment of segments) {
+    if (pointOnSegment(point, segment.start, segment.end, tolerance)) return true
+  }
+  return false
+}
+
+function pointInSegmentParity(point: Vec2, segment: GeometrySegment): boolean {
+  const { start, end } = segment
+  if ((start.y > point.y) === (end.y > point.y)) return false
+  const side = orientationSign(start, end, point)
+  return (side > 0) === (end.y > start.y)
+}
+
+export function isPointInFilledSegments(
+  point: Vec2,
+  segments: readonly GeometrySegment[],
+  tolerance = GEOMETRY_EPSILON,
+): boolean {
+  if (segments.length === 0) return false
+  if (isPointOnBoundarySegments(point, segments, tolerance)) return true
+  let inside = false
+  for (const segment of segments) {
+    if (pointInSegmentParity(point, segment)) inside = !inside
+  }
+  return inside
+}
+
+export function distancePointToSegments(
+  point: Vec2,
+  segments: readonly GeometrySegment[],
+): number {
+  let minimum = Number.POSITIVE_INFINITY
+  for (const segment of segments) {
+    const distance = distancePointToSegment(point, segment.start, segment.end)
+    if (!Number.isFinite(distance)) return Number.NaN
+    if (distance < minimum) minimum = distance
+  }
+  return minimum
+}
+
 export function isPointOnPolygonBoundary(
   point: Vec2,
   vertices: readonly Vec2[],
   tolerance = GEOMETRY_EPSILON,
 ): boolean {
-  if (vertices.length < 2) return false
-  for (let index = 0; index < vertices.length; index += 1) {
-    const start = vertices[index]!
-    const end = vertices[(index + 1) % vertices.length]!
-    if (pointOnSegment(point, start, end, tolerance)) return true
-  }
-  return false
+  return isPointOnBoundarySegments(point, getNormalizedPolygonSegments(vertices), tolerance)
 }
 
 export function isPointOnPolyline(
@@ -249,20 +457,6 @@ export function isPointOnPolyline(
   return false
 }
 
-function pointInPolygonInterior(point: Vec2, vertices: readonly Vec2[]): boolean {
-  let inside = false
-  const count = vertices.length
-  for (let index = 0, previous = count - 1; index < count; previous = index, index += 1) {
-    const a = vertices[previous]!
-    const b = vertices[index]!
-    if ((a.y > point.y) !== (b.y > point.y)) {
-      const intersectionX = a.x + ((point.y - a.y) * (b.x - a.x)) / (b.y - a.y)
-      if (point.x < intersectionX) inside = !inside
-    }
-  }
-  return inside
-}
-
 /** Внутренность замкнутого контура по правилу even-odd; граница не входит. */
 export function isPointInPolygon(
   point: Vec2,
@@ -270,8 +464,14 @@ export function isPointInPolygon(
   tolerance = GEOMETRY_EPSILON,
 ): boolean {
   if (vertices.length < 3) return false
-  if (isPointOnPolygonBoundary(point, vertices, tolerance)) return false
-  return pointInPolygonInterior(point, vertices)
+  const segments = getNormalizedPolygonSegments(vertices)
+  if (segments.length === 0) return false
+  if (isPointOnBoundarySegments(point, segments, tolerance)) return false
+  let inside = false
+  for (const segment of segments) {
+    if (pointInSegmentParity(point, segment)) inside = !inside
+  }
+  return inside
 }
 
 /** Заполненная замкнутая область по правилу even-odd, включая границу. */
@@ -281,8 +481,7 @@ export function isPointInFilledPolygon(
   tolerance = GEOMETRY_EPSILON,
 ): boolean {
   if (vertices.length < 3) return false
-  if (isPointOnPolygonBoundary(point, vertices, tolerance)) return true
-  return pointInPolygonInterior(point, vertices)
+  return isPointInFilledSegments(point, getNormalizedPolygonSegments(vertices), tolerance)
 }
 
 export function distancePointToPolyline(
@@ -290,12 +489,16 @@ export function distancePointToPolyline(
   vertices: readonly Vec2[],
   closed = false,
 ): number {
+  if (closed) {
+    return distancePointToSegments(point, getNormalizedPolygonSegments(vertices))
+  }
   let minimum = Number.POSITIVE_INFINITY
-  const edgeCount = closed ? vertices.length : vertices.length - 1
-  for (let index = 0; index < edgeCount; index += 1) {
+  for (let index = 0; index < vertices.length - 1; index += 1) {
     const start = vertices[index]!
-    const end = closed ? vertices[(index + 1) % vertices.length]! : vertices[index + 1]!
-    minimum = Math.min(minimum, distancePointToSegment(point, start, end))
+    const end = vertices[index + 1]!
+    const distance = distancePointToSegment(point, start, end)
+    if (!Number.isFinite(distance)) return Number.NaN
+    if (distance < minimum) minimum = distance
   }
   return minimum
 }

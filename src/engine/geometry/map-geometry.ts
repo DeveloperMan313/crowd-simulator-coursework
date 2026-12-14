@@ -4,9 +4,11 @@ import {
   GEOMETRY_EPSILON,
   boundsClearance,
   distanceBetweenSegments,
-  distancePointToPolyline,
+  distancePointToSegments,
+  getNormalizedPolygonSegments,
   isFinitePoint,
-  isPointInFilledPolygon,
+  isPointInFilledSegments,
+  type GeometrySegment,
 } from './primitives'
 
 export type PositionBlockReason =
@@ -44,10 +46,13 @@ export interface MapGeometryValidationResult {
   issues: MapGeometryIssue[]
 }
 
-interface ObstacleSegment {
-  start: Vec2
-  end: Vec2
+interface PreparedObstacle {
+  snapshot: number[]
+  closed: boolean
+  segments: readonly GeometrySegment[]
 }
+
+const preparedObstacleCache = new WeakMap<MapObstacle, PreparedObstacle>()
 
 function allowedResult(): PositionCheckResult {
   return { allowed: true, reason: null, obstacleId: null }
@@ -70,26 +75,63 @@ function hasFiniteVertices(obstacle: MapObstacle): boolean {
   return obstacle.vertices.every(isFinitePoint)
 }
 
-function obstacleSegments(obstacle: MapObstacle): ObstacleSegment[] {
-  const { vertices } = obstacle
-  const segments: ObstacleSegment[] = []
-  if (!hasFiniteVertices(obstacle)) return segments
+function createVerticesSnapshot(vertices: readonly Vec2[]): number[] {
+  const snapshot = new Array<number>(vertices.length * 2)
+  vertices.forEach((vertex, index) => {
+    snapshot[index * 2] = vertex.x
+    snapshot[index * 2 + 1] = vertex.y
+  })
+  return snapshot
+}
 
-  if (obstacle.closed) {
-    if (vertices.length < 3) return segments
-    for (let index = 0; index < vertices.length; index += 1) {
-      segments.push({
-        start: vertices[index]!,
-        end: vertices[(index + 1) % vertices.length]!,
-      })
+function matchesVerticesSnapshot(
+  vertices: readonly Vec2[],
+  snapshot: readonly number[],
+): boolean {
+  if (snapshot.length !== vertices.length * 2) return false
+  for (let index = 0; index < vertices.length; index += 1) {
+    const vertex = vertices[index]!
+    if (vertex.x !== snapshot[index * 2] || vertex.y !== snapshot[index * 2 + 1]) {
+      return false
     }
-    return segments
+  }
+  return true
+}
+
+function prepareObstacle(obstacle: MapObstacle): PreparedObstacle {
+  const cached = preparedObstacleCache.get(obstacle)
+  if (
+    cached &&
+    cached.closed === obstacle.closed &&
+    matchesVerticesSnapshot(obstacle.vertices, cached.snapshot)
+  ) {
+    return cached
   }
 
-  for (let index = 0; index < vertices.length - 1; index += 1) {
-    segments.push({ start: vertices[index]!, end: vertices[index + 1]! })
+  const { vertices } = obstacle
+  let segments: readonly GeometrySegment[]
+
+  if (!hasFiniteVertices(obstacle)) {
+    segments = []
+  } else if (obstacle.closed) {
+    segments = vertices.length < 3 ? [] : getNormalizedPolygonSegments(vertices)
+  } else {
+    const openSegments: GeometrySegment[] = []
+    if (vertices.length >= 2) {
+      for (let index = 0; index < vertices.length - 1; index += 1) {
+        openSegments.push({ start: vertices[index]!, end: vertices[index + 1]! })
+      }
+    }
+    segments = openSegments
   }
-  return segments
+
+  const prepared: PreparedObstacle = {
+    snapshot: createVerticesSnapshot(vertices),
+    closed: obstacle.closed,
+    segments,
+  }
+  preparedObstacleCache.set(obstacle, prepared)
+  return prepared
 }
 
 function checkObstacleAtPosition(
@@ -101,17 +143,18 @@ function checkObstacleAtPosition(
 
   for (const obstacle of map.obstacles) {
     if (!hasFiniteVertices(obstacle)) continue
+    const prepared = prepareObstacle(obstacle)
 
     if (obstacle.closed) {
-      if (obstacle.vertices.length < 3) continue
-      const filled = isPointInFilledPolygon(position, obstacle.vertices, GEOMETRY_EPSILON)
-      const clearance = distancePointToPolyline(position, obstacle.vertices, true)
+      if (obstacle.vertices.length < 3 || prepared.segments.length === 0) continue
+      const filled = isPointInFilledSegments(position, prepared.segments, GEOMETRY_EPSILON)
+      const clearance = distancePointToSegments(position, prepared.segments)
       if (filled || clearance <= contactDistance) {
         return blockedResult('OBSTACLE', obstacle.id)
       }
     } else {
-      if (obstacle.vertices.length < 2) continue
-      const clearance = distancePointToPolyline(position, obstacle.vertices, false)
+      if (prepared.segments.length === 0) continue
+      const clearance = distancePointToSegments(position, prepared.segments)
       if (clearance <= contactDistance) {
         return blockedResult('WALL', obstacle.id)
       }
@@ -179,8 +222,9 @@ export function checkPath(
 
   const contactDistance = radius + GEOMETRY_EPSILON
   for (const obstacle of map.obstacles) {
-    const segments = obstacleSegments(obstacle)
-    for (const segment of segments) {
+    if (!hasFiniteVertices(obstacle)) continue
+    const prepared = prepareObstacle(obstacle)
+    for (const segment of prepared.segments) {
       if (
         distanceBetweenSegments(from, to, segment.start, segment.end) <= contactDistance
       ) {
@@ -211,14 +255,12 @@ export function distanceToObstacle(
     return Number.POSITIVE_INFINITY
   }
 
-  if (obstacle.closed) {
-    if (obstacle.vertices.length < 3) return Number.POSITIVE_INFINITY
-    if (isPointInFilledPolygon(point, obstacle.vertices, tolerance)) return 0
-    return distancePointToPolyline(point, obstacle.vertices, true)
+  const prepared = prepareObstacle(obstacle)
+  if (obstacle.closed && prepared.segments.length > 0 && isPointInFilledSegments(point, prepared.segments, tolerance)) {
+    return 0
   }
-
-  if (obstacle.vertices.length < 2) return Number.POSITIVE_INFINITY
-  return distancePointToPolyline(point, obstacle.vertices, false)
+  if (prepared.segments.length === 0) return Number.POSITIVE_INFINITY
+  return distancePointToSegments(point, prepared.segments)
 }
 
 function obstacleLabel(map: MapEntity, obstacleId: string | null): string {

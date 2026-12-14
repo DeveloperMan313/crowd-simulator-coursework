@@ -276,6 +276,107 @@ describe('геометрия карты и допустимость точек',
     expect(checkPointPlacement(map, { x: 50, y: 35 }).reason).toBe('OBSTACLE')
   })
 
+  it('не считает стеной отменённый even-odd участок замкнутого контура', () => {
+    const spur = {
+      id: 'spur',
+      name: 'Шпора',
+      closed: true,
+      vertices: [
+        { x: 5, y: 5 },
+        { x: 10, y: 5 },
+        { x: 10, y: 10 },
+        { x: 5, y: 10 },
+        { x: 5, y: 20 },
+        { x: 5, y: 16 },
+        { x: 5, y: 12 },
+      ],
+    }
+    const map = makeMap({
+      obstacles: [spur],
+      points: [
+        { id: 'door', name: 'Дверь', position: { x: 5, y: 15 } },
+        { id: 'free', name: 'Свободная', position: { x: 2, y: 2 } },
+      ],
+    })
+
+    expect(checkPointPlacement(map, { x: 5, y: 15 }).allowed).toBe(true)
+    expect(checkPointPlacement(map, { x: 4.99, y: 15 }).allowed).toBe(true)
+    expect(checkPointPlacement(map, { x: 5.01, y: 15 }).allowed).toBe(true)
+    expect(checkPointPlacement(map, { x: 5, y: 20 }).allowed).toBe(true)
+    expect(checkPointPlacement(map, { x: 7, y: 7 }).reason).toBe('OBSTACLE')
+    expect(checkPointPlacement(map, { x: 5, y: 8 }).reason).toBe('OBSTACLE')
+    expect(validateMapGeometry(map).valid).toBe(true)
+
+    expect(isPathAllowed(map, { x: 3, y: 15 }, { x: 7, y: 15 }, 0.25)).toBe(true)
+    expect(isPathAllowed(map, { x: 5.1, y: 14 }, { x: 5.1, y: 17 }, 0.25)).toBe(true)
+
+    const partialOverlap = {
+      id: 'partial-overlap',
+      closed: true,
+      vertices: [
+        { x: 0, y: 0 },
+        { x: 10, y: 0 },
+        { x: 10, y: 10 },
+        { x: 5, y: 10 },
+        { x: 5, y: 20 },
+        { x: 5, y: 15 },
+        { x: 0, y: 15 },
+      ],
+    }
+    const lShapeMap = makeMap({
+      bounds: { x: 0, y: 0, width: 30, height: 30 },
+      obstacles: [partialOverlap],
+    })
+
+    expect(checkPointPlacement(lShapeMap, { x: 5, y: 17.5 }).allowed).toBe(true)
+    expect(checkPointPlacement(lShapeMap, { x: 5, y: 20 }).allowed).toBe(true)
+    expect(checkPointPlacement(lShapeMap, { x: 2.5, y: 12.5 }).reason).toBe('OBSTACLE')
+    expect(checkPointPlacement(lShapeMap, { x: 5, y: 12.5 }).reason).toBe('OBSTACLE')
+    expect(isPathAllowed(lShapeMap, { x: 3, y: 17.5 }, { x: 7, y: 17.5 }, 0.25)).toBe(true)
+    expect(validateMapGeometry(lShapeMap).valid).toBe(true)
+  })
+
+  it('сохраняет открытые стены и объединение разных заполненных контуров', () => {
+    const map = makeMap({
+      obstacles: [
+        {
+          id: 'open',
+          closed: false,
+          vertices: [
+            { x: 5, y: 5 },
+            { x: 10, y: 5 },
+          ],
+        },
+        {
+          id: 'first',
+          closed: true,
+          vertices: [
+            { x: 15, y: 5 },
+            { x: 25, y: 5 },
+            { x: 25, y: 15 },
+            { x: 15, y: 15 },
+          ],
+        },
+        {
+          id: 'second',
+          closed: true,
+          vertices: [
+            { x: 20, y: 10 },
+            { x: 28, y: 10 },
+            { x: 28, y: 18 },
+            { x: 20, y: 18 },
+          ],
+        },
+      ],
+    })
+
+    expect(checkPointPlacement(map, { x: 7.5, y: 5 }).reason).toBe('WALL')
+    expect(checkPointPlacement(map, { x: 7.5, y: 10 }).allowed).toBe(true)
+    expect(checkPointPlacement(map, { x: 22, y: 12 }).reason).toBe('OBSTACLE')
+    expect(checkPointPlacement(map, { x: 26, y: 16 }).reason).toBe('OBSTACLE')
+    expect(checkPath(map, { x: 20, y: 12 }, { x: 26, y: 16 }).reason).toBe('OBSTACLE')
+  })
+
   it('сообщает о недопустимых точках при проверке геометрии карты', () => {
     const map = makeMap({
       bounds: { x: 0, y: 0, width: 30, height: 30 },
