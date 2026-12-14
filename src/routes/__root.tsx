@@ -16,7 +16,7 @@ function RootLayout() {
           <nav aria-label="Основная навигация">
             <ul className="flex flex-wrap items-center gap-1">
               {SECTIONS.map((section) => {
-                const isActive = pathname === section.path || pathname.startsWith(`${section.path}/`)
+                const isActive = pathname === section.path
 
                 return (
                   <li key={section.id}>

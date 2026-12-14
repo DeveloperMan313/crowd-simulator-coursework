@@ -49,4 +49,21 @@ describe('маршрутизация приложения', () => {
     expect(await screen.findByRole('heading', { level: 1, name: 'Страница не найдена' })).toBeInTheDocument()
     expect(router.state.location.pathname).toBe('/unknown-section')
   })
+
+  it('не отмечает раздел активным на вложенном несуществующем адресе /maps/missing', async () => {
+    const router = renderAt('/maps/missing')
+
+    expect(await screen.findByRole('heading', { level: 1, name: 'Страница не найдена' })).toBeInTheDocument()
+    expect(router.state.location.pathname).toBe('/maps/missing')
+
+    const nav = screen.getByRole('navigation', { name: 'Основная навигация' })
+    const links = within(nav).getAllByRole('link')
+    expect(links).toHaveLength(SECTIONS.length)
+
+    const activeLinks = links.filter((link) => link.getAttribute('aria-current') === 'page')
+    expect(activeLinks).toHaveLength(0)
+
+    const mapsLink = within(nav).getByRole('link', { name: 'Карты' })
+    expect(mapsLink).not.toHaveAttribute('aria-current', 'page')
+  })
 })
