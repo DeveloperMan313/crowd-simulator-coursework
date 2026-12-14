@@ -1,0 +1,336 @@
+import { isSupportedBounds, isSupportedNumber } from '@/engine/geometry'
+import type { MapBounds } from '@/models/map'
+
+/** Размер ячейки по умолчанию, м: совпадает с радиусом согласования Boids. */
+export const DEFAULT_SPATIAL_CELL_SIZE_M = 2
+
+const MAX_ARRAY_LENGTH = 0x7fffffff
+const MIN_CAPACITY = 16
+
+export interface SpatialHashGridOptions {
+  readonly bounds: MapBounds
+  readonly cellSizeM?: number
+}
+
+/** Маска активности агентов: ненулевое значение или true — агент активен. */
+export type SpatialActiveMask = ArrayLike<boolean | number>
+
+/**
+ * Посетитель соседа. `deltaX`/`deltaY` направлены от точки запроса к соседу
+ * (`сосед − запрос`), `distanceSquared` — точный квадрат евклидова расстояния.
+ * Возврат `false` прекращает обход.
+ */
+export type SpatialNeighborVisitor = (
+  agentIndex: number,
+  deltaX: number,
+  deltaY: number,
+  distanceSquared: number,
+) => boolean | void
+
+/**
+ * Пространственный хеш-сетка для координат SoA.
+ *
+ * Ячейки равномерной сетки покрывают `bounds`; сетка поддерживает смещённые
+ * границы (например, отрицательные координаты). Перестроение выполняется за
+ * O(n + число ячеек) подсчётной сортировкой и сохраняет детерминированный
+ * порядок: ячейки обходятся по строкам слева направо, внутри ячейки агенты
+ * идут по возрастанию индекса. Каждый активный агент попадает ровно в одну
+ * ячейку, поэтому запрос не возвращает дублей.
+ *
+ * Индекс не знает о группах и стенах: круглый запрос возвращает всех активных
+ * соседей по точному евклидову расстоянию, независимо от групп и препятствий.
+ * Позиции активных агентов копируются при перестроении, поэтому запросы
+ * читают согласованный снимок шага.
+ *
+ * Ячейка агента вне границ прижимается к ближайшей ячейке сетки, но точное
+ * расстояние при запросе всё равно считается по исходным координатам.
+ */
+export class SpatialHashGrid {
+  readonly bounds: MapBounds
+  readonly cellSizeM: number
+  readonly columns: number
+  readonly rows: number
+  readonly cellCount: number
+
+  private agentCapacity = 0
+  private countValue = 0
+  private activeCountValue = 0
+  private positionX = new Float64Array(0)
+  private positionY = new Float64Array(0)
+  private active = new Uint8Array(0)
+  private agentCell = new Int32Array(0)
+  private sortedAgents = new Int32Array(0)
+  private cellStart = new Int32Array(0)
+  private cellCursor = new Int32Array(0)
+
+  constructor(options: SpatialHashGridOptions) {
+    const { bounds } = options
+    if (!isSupportedBounds(bounds)) {
+      throw new RangeError(
+        'Границы пространственного индекса должны быть конечными и положительными',
+      )
+    }
+    const cellSizeM = options.cellSizeM ?? DEFAULT_SPATIAL_CELL_SIZE_M
+    if (!isSupportedNumber(cellSizeM) || cellSizeM <= 0) {
+      throw new RangeError(
+        'Размер ячейки пространственного индекса должен быть положительным конечным числом',
+      )
+    }
+
+    const columns = Math.ceil(bounds.width / cellSizeM)
+    const rows = Math.ceil(bounds.height / cellSizeM)
+    const cellCount = columns * rows
+    if (
+      !Number.isSafeInteger(columns) ||
+      !Number.isSafeInteger(rows) ||
+      !Number.isSafeInteger(cellCount) ||
+      columns <= 0 ||
+      rows <= 0 ||
+      columns > MAX_ARRAY_LENGTH ||
+      rows > MAX_ARRAY_LENGTH ||
+      cellCount > MAX_ARRAY_LENGTH
+    ) {
+      throw new RangeError('Сетка пространственного индекса слишком велика для расчёта')
+    }
+
+    this.bounds = {
+      x: bounds.x,
+      y: bounds.y,
+      width: bounds.width,
+      height: bounds.height,
+    }
+    this.cellSizeM = cellSizeM
+    this.columns = columns
+    this.rows = rows
+    this.cellCount = cellCount
+    this.cellStart = new Int32Array(cellCount + 1)
+    this.cellCursor = new Int32Array(cellCount)
+  }
+
+  /** Число слотов последнего перестроения. */
+  get agentCount(): number {
+    return this.countValue
+  }
+
+  /** Число активных агентов, попавших в индекс при последнем перестроении. */
+  get activeAgentCount(): number {
+    return this.activeCountValue
+  }
+
+  /**
+   * Перестраивает индекс по снимку SoA-координат `0..count-1`.
+   * Неактивные агенты исключаются; их координаты не проверяются.
+   * Массивы переиспользуются, пока хватает ёмкости.
+   */
+  rebuild(
+    count: number,
+    x: ArrayLike<number>,
+    y: ArrayLike<number>,
+    activeMask?: SpatialActiveMask | null,
+  ): void {
+    if (!Number.isSafeInteger(count) || count < 0 || count > MAX_ARRAY_LENGTH) {
+      throw new RangeError('Число агентов должно быть неотрицательным целым числом')
+    }
+    if (count > x.length || count > y.length) {
+      throw new RangeError('Число агентов превышает длину массивов координат')
+    }
+    if (activeMask && count > activeMask.length) {
+      throw new RangeError('Число агентов превышает длину маски активности')
+    }
+
+    this.ensureCapacity(count)
+
+    const { columns, cellStart, cellCursor, agentCell } = this
+    cellStart.fill(0)
+    this.countValue = count
+    this.activeCountValue = 0
+
+    for (let index = 0; index < count; index += 1) {
+      const isActive = activeMask ? Boolean(activeMask[index]) : true
+      if (!isActive) {
+        this.active[index] = 0
+        continue
+      }
+      const px = x[index]
+      const py = y[index]
+      if (
+        px === undefined ||
+        py === undefined ||
+        !isSupportedNumber(px) ||
+        !isSupportedNumber(py)
+      ) {
+        throw new RangeError(
+          `Координаты активного агента ${index} должны быть конечными числами`,
+        )
+      }
+      const column = this.columnForCoordinate(px)
+      const row = this.rowForCoordinate(py)
+      const cell = row * columns + column
+      this.positionX[index] = px
+      this.positionY[index] = py
+      this.active[index] = 1
+      agentCell[index] = cell
+      cellStart[cell + 1] = cellStart[cell + 1]! + 1
+      this.activeCountValue += 1
+    }
+
+    for (let cell = 1; cell <= this.cellCount; cell += 1) {
+      cellStart[cell] = cellStart[cell]! + cellStart[cell - 1]!
+    }
+    for (let cell = 0; cell < this.cellCount; cell += 1) {
+      cellCursor[cell] = cellStart[cell]!
+    }
+    for (let index = 0; index < count; index += 1) {
+      if (this.active[index] === 0) continue
+      const cell = agentCell[index]!
+      const writeAt = cellCursor[cell]!
+      this.sortedAgents[writeAt] = index
+      cellCursor[cell] = writeAt + 1
+    }
+  }
+
+  /**
+   * Индекс ячейки для точки (с прижатием к границам сетки).
+   */
+  cellIndexAt(x: number, y: number): number {
+    if (!isSupportedNumber(x) || !isSupportedNumber(y)) {
+      throw new RangeError('Координаты точки должны быть конечными числами')
+    }
+    return this.rowForCoordinate(y) * this.columns + this.columnForCoordinate(x)
+  }
+
+  /**
+   * Вызывает посетителя для активных соседей агента `agentIndex` в круге
+   * радиуса `radiusM`, исключая самого агента. Для неактивного агента
+   * возвращает 0. Не выделяет память на запрос.
+   */
+  forEachNeighbors(
+    agentIndex: number,
+    radiusM: number,
+    visitor: SpatialNeighborVisitor,
+  ): number {
+    if (
+      !Number.isSafeInteger(agentIndex) ||
+      agentIndex < 0 ||
+      agentIndex >= this.countValue
+    ) {
+      throw new RangeError('Индекс агента выходит за границы проиндексированных слотов')
+    }
+    const radius = validateRadius(radiusM)
+    if (this.active[agentIndex] === 0) return 0
+    const x = this.positionX[agentIndex]!
+    const y = this.positionY[agentIndex]!
+    return this.queryCircle(x, y, radius, agentIndex, visitor)
+  }
+
+  /**
+   * Вызывает посетителя для всех активных агентов в круге радиуса `radiusM`
+   * вокруг точки `(x, y)`. Агент, находящийся точно на границе круга,
+   * включается. Не выделяет память на запрос.
+   */
+  forEachInCircle(
+    x: number,
+    y: number,
+    radiusM: number,
+    visitor: SpatialNeighborVisitor,
+  ): number {
+    if (!isSupportedNumber(x) || !isSupportedNumber(y)) {
+      throw new RangeError('Координаты центра поиска должны быть конечными числами')
+    }
+    const radius = validateRadius(radiusM)
+    return this.queryCircle(x, y, radius, -1, visitor)
+  }
+
+  private queryCircle(
+    x: number,
+    y: number,
+    radius: number,
+    excludedAgent: number,
+    visitor: SpatialNeighborVisitor,
+  ): number {
+    if (this.activeCountValue === 0) return 0
+
+    const radiusSquared = radius * radius
+    const minColumn = this.columnForCoordinate(x - radius)
+    const maxColumn = this.columnForCoordinate(x + radius)
+    const minRow = this.rowForCoordinate(y - radius)
+    const maxRow = this.rowForCoordinate(y + radius)
+    const {
+      columns,
+      cellStart,
+      sortedAgents,
+      positionX,
+      positionY,
+    } = this
+
+    let visited = 0
+    for (let row = minRow; row <= maxRow; row += 1) {
+      const rowOffset = row * columns
+      for (let column = minColumn; column <= maxColumn; column += 1) {
+        const cell = rowOffset + column
+        const start = cellStart[cell]!
+        const end = cellStart[cell + 1]!
+        for (let position = start; position < end; position += 1) {
+          const candidate = sortedAgents[position]!
+          if (candidate === excludedAgent) continue
+          const deltaX = positionX[candidate]! - x
+          const deltaY = positionY[candidate]! - y
+          const distanceSquared = deltaX * deltaX + deltaY * deltaY
+          if (distanceSquared > radiusSquared) continue
+          visited += 1
+          if (visitor(candidate, deltaX, deltaY, distanceSquared) === false) {
+            return visited
+          }
+        }
+      }
+    }
+    return visited
+  }
+
+  private ensureCapacity(required: number): void {
+    if (required <= this.agentCapacity) return
+    const capacity = Math.max(
+      MIN_CAPACITY,
+      required,
+      this.agentCapacity * 2,
+    )
+    if (capacity > MAX_ARRAY_LENGTH) {
+      throw new RangeError('Слишком большое число агентов для пространственного индекса')
+    }
+    this.positionX = new Float64Array(capacity)
+    this.positionY = new Float64Array(capacity)
+    this.active = new Uint8Array(capacity)
+    this.agentCell = new Int32Array(capacity)
+    this.sortedAgents = new Int32Array(capacity)
+    this.agentCapacity = capacity
+  }
+
+  private columnForCoordinate(x: number): number {
+    return clampCellCoordinate(
+      Math.floor((x - this.bounds.x) / this.cellSizeM),
+      this.columns,
+    )
+  }
+
+  private rowForCoordinate(y: number): number {
+    return clampCellCoordinate(
+      Math.floor((y - this.bounds.y) / this.cellSizeM),
+      this.rows,
+    )
+  }
+}
+
+function validateRadius(radiusM: number): number {
+  if (!isSupportedNumber(radiusM) || radiusM < 0) {
+    throw new RangeError(
+      'Радиус поиска должен быть неотрицательным конечным числом',
+    )
+  }
+  return radiusM
+}
+
+function clampCellCoordinate(coordinate: number, cellCount: number): number {
+  if (coordinate <= 0) return 0
+  if (coordinate >= cellCount) return cellCount - 1
+  return coordinate
+}
