@@ -623,15 +623,13 @@ export function distancePointToPolyline(
 /** Расстояние до ближайшей границы карты; вне прямоугольника значение отрицательное. */
 export function boundsClearance(bounds: MapBounds, point: Vec2): number {
   if (!isSupportedBounds(bounds) || !isSupportedPoint(point)) return Number.NaN
-  const minX = bounds.x
-  const minY = bounds.y
-  const maxX = bounds.x + bounds.width
-  const maxY = bounds.y + bounds.height
+  const localX = point.x - bounds.x
+  const localY = point.y - bounds.y
   const clearance = Math.min(
-    point.x - minX,
-    maxX - point.x,
-    point.y - minY,
-    maxY - point.y,
+    localX,
+    bounds.width - localX,
+    localY,
+    bounds.height - localY,
   )
   return Number.isFinite(clearance) ? clearance : Number.NaN
 }

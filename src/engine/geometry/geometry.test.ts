@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import type { Vec2 } from '@/models/common'
 import { MapSchema, type MapEntity } from '@/models/map'
 import {
+  boundsClearance,
   checkPath,
   checkPointPlacement,
   checkPosition,
@@ -446,6 +447,26 @@ describe('геометрия карты и допустимость точек',
     expect(checkPointPlacement(closedMap, { x: 7, y: 7 }).reason).toBe('OBSTACLE')
     closed.vertices.length = 2
     expect(validateMapGeometry(closedMap).valid).toBe(false)
+  })
+
+  it('сохраняет зазор прямоугольника в локальных координатах при большом переносе', () => {
+    const width = 30 - 2 ** -15
+    const radius = 0.99999
+    const offset = 1e12
+    const local = makeMap({
+      bounds: { x: 0, y: 0, width, height: 10 },
+    })
+    const translated = makeMap({
+      bounds: { x: offset, y: 0, width, height: 10 },
+    })
+
+    expect(boundsClearance(translated.bounds, { x: offset + 29, y: 5 })).toBe(
+      width - 29,
+    )
+    expect(checkPosition(local, { x: 29, y: 5 }, radius).reason).toBe('MAP_BOUNDARY')
+    expect(checkPosition(translated, { x: offset + 29, y: 5 }, radius).reason).toBe(
+      'MAP_BOUNDARY',
+    )
   })
 
   it('сохраняет открытые стены и объединение разных заполненных контуров', () => {
