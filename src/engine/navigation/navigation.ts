@@ -2,7 +2,6 @@ import type { Vec2 } from '@/models/common'
 import type { MapEntity } from '@/models/map'
 import {
   GEOMETRY_EPSILON,
-  boundsClearance,
   checkPath,
   isSupportedPoint,
 } from '@/engine/geometry'
@@ -10,6 +9,7 @@ import {
   buildFlowField,
   createFlowFieldWorkspace,
   type FlowField,
+  type FlowFieldUnreachableReason,
 } from './flow-field'
 import type { PreparedNavigationGeometry } from './geometry-index'
 import {
@@ -21,7 +21,6 @@ import {
   cellCenter,
   cellCenterX,
   cellCenterY,
-  containingCellIndex,
   createNavigationGrid,
   findAnchorCell,
   type GridOptions,
@@ -52,22 +51,30 @@ export interface NavigationOptions extends GridOptions {
   readonly onProgress?: (progress: NavigationProgress) => void
 }
 
+export type NavigationQueryReason =
+  | FlowFieldUnreachableReason
+  | 'position_blocked'
+  | 'route_not_found'
+  | 'agent_too_small_for_common_approach'
+
 export interface NavigationDirectionSample {
   readonly status: 'ok' | 'unreachable'
   /** Единичный вектор или (0, 0), если пути нет / агент уже в цели. */
   readonly direction: Vec2
   readonly cellIndex: number
   readonly atGoal: boolean
+  readonly reason: NavigationQueryReason | null
 }
 
 export interface NavigationRoute {
   readonly goalPointId: string
   readonly status: 'ok' | 'unreachable'
-  /** Полный маршрут от старта до точки-цели; пуст для недостижимой цели. */
+  /** Полный маршрут от старта до точки-цели/безопасного подхода; пуст при отказе. */
   readonly points: Vec2[]
   /** Геометрическая длина ломаной в метрах (без штрафов стоимости). */
   readonly lengthM: number
   readonly direct: boolean
+  readonly reason: NavigationQueryReason | null
 }
 
 export interface NavigationMemoryEstimate {
@@ -79,6 +86,38 @@ export interface NavigationMemoryEstimate {
   readonly unreachableFieldCount: number
   readonly bytesPerCellPerField: number
   readonly preparationWorkspaceBytes: number
+}
+
+export const NAVIGATION_SAMPLE_UNREACHABLE = 0 as const
+export const NAVIGATION_SAMPLE_OK = 1 as const
+export const NAVIGATION_SAMPLE_AT_GOAL = 2 as const
+export const NAVIGATION_SAMPLE_AGENT_TOO_SMALL = 3 as const
+
+export type NavigationSampleCode =
+  | typeof NAVIGATION_SAMPLE_UNREACHABLE
+  | typeof NAVIGATION_SAMPLE_OK
+  | typeof NAVIGATION_SAMPLE_AT_GOAL
+  | typeof NAVIGATION_SAMPLE_AGENT_TOO_SMALL
+
+export type NavigationDirectionBuffer = Float32Array | Float64Array
+
+export interface NavigationGoalHandle {
+  readonly goalPointId: string
+  readonly field: FlowField
+  readonly approachPoint: Vec2 | null
+  readonly approachDistanceM: number
+  /**
+   * Пишет единичное направление в directions[offset * 2] и [offset * 2 + 1].
+   * Возвращает код статуса: UNREACHABLE/OK/AT_GOAL/AGENT_TOO_SMALL.
+   */
+  sampleDirectionInto(
+    positionX: number,
+    positionY: number,
+    agentRadiusM: number,
+    directions: NavigationDirectionBuffer,
+    offset?: number,
+    cellIndices?: Int32Array,
+  ): NavigationSampleCode
 }
 
 export interface NavigationSystem {
@@ -93,25 +132,49 @@ export interface NavigationSystem {
   /** Число запросов маршрута, вернувших «Цель недоступна», с последнего сброса. */
   readonly unreachableQueryCount: number
   getField(goalPointId: string): FlowField | undefined
-  sampleDirection(goalPointId: string, position: Vec2): NavigationDirectionSample
-  getRoute(goalPointId: string, startPosition: Vec2): NavigationRoute
-  getRouteLength(goalPointId: string, startPosition: Vec2): number | null
+  getGoalHandle(goalPointId: string): NavigationGoalHandle
+  sampleDirection(
+    goalPointId: string,
+    position: Vec2,
+    agentRadiusM?: number,
+  ): NavigationDirectionSample
+  /** Оптимизированный путь без выделения объектов на запрос. */
+  sampleDirectionInto(
+    goalPointId: string,
+    positionX: number,
+    positionY: number,
+    agentRadiusM: number,
+    directions: NavigationDirectionBuffer,
+    offset?: number,
+    cellIndices?: Int32Array,
+  ): NavigationSampleCode
+  getRoute(
+    goalPointId: string,
+    startPosition: Vec2,
+    agentRadiusM?: number,
+  ): NavigationRoute
+  getRouteLength(
+    goalPointId: string,
+    startPosition: Vec2,
+    agentRadiusM?: number,
+  ): number | null
   resetCounters(): void
 }
 
-const DIRECTION_VECTOR_X = DIRECTION_DX.map(
-  (dx, index) => dx / (index % 2 === 0 ? 1 : Math.SQRT2),
+const DIRECTION_VECTOR_X = new Float64Array(
+  DIRECTION_DX.map(
+    (dx, index) => dx / (index % 2 === 0 ? 1 : Math.SQRT2),
+  ),
 )
-const DIRECTION_VECTOR_Y = DIRECTION_DY.map(
-  (dy, index) => dy / (index % 2 === 0 ? 1 : Math.SQRT2),
+const DIRECTION_VECTOR_Y = new Float64Array(
+  DIRECTION_DY.map(
+    (dy, index) => dy / (index % 2 === 0 ? 1 : Math.SQRT2),
+  ),
 )
 
-const UNREACHABLE_DIRECTION: NavigationDirectionSample = {
-  status: 'unreachable',
-  direction: { x: 0, y: 0 },
-  cellIndex: -1,
-  atGoal: false,
-}
+const SAMPLE_PROBE_FACTOR = 0.5
+const SCRATCH_DIRECTIONS = new Float64Array(2)
+const SCRATCH_CELL = new Int32Array(1)
 
 function clonePoint(point: Vec2): Vec2 {
   return { x: point.x, y: point.y }
@@ -121,6 +184,642 @@ function distanceSquared(first: Vec2, second: Vec2): number {
   const dx = first.x - second.x
   const dy = first.y - second.y
   return dx * dx + dy * dy
+}
+
+function writeZeroDirection(
+  output: NavigationDirectionBuffer,
+  outputIndex: number,
+): void {
+  output[outputIndex] = 0
+  output[outputIndex + 1] = 0
+}
+
+function validateAgentRadius(agentRadiusM: number): void {
+  if (!Number.isFinite(agentRadiusM) || agentRadiusM < 0) {
+    throw new RangeError(
+      'Радиус конкретного агента должен быть неотрицательным конечным числом',
+    )
+  }
+}
+
+function prepareOutputOffset(
+  directions: NavigationDirectionBuffer,
+  offset: number,
+  cellIndices: Int32Array | undefined,
+): number {
+  if (!Number.isInteger(offset) || offset < 0) {
+    throw new RangeError('Смещение буфера результата должно быть целым неотрицательным')
+  }
+  const outputIndex = offset * 2
+  if (outputIndex + 1 >= directions.length) {
+    throw new RangeError('Буфер направлений слишком мал для указанного смещения')
+  }
+  if (cellIndices && offset >= cellIndices.length) {
+    throw new RangeError('Буфер индексов ячеек слишком мал для указанного смещения')
+  }
+  return outputIndex
+}
+
+function insideBoundsForRadius(
+  grid: NavigationGrid,
+  x: number,
+  y: number,
+  radiusM: number,
+): boolean {
+  const limit = radiusM + GEOMETRY_EPSILON
+  const left = grid.bounds.x
+  const right = left + grid.bounds.width
+  const bottom = grid.bounds.y
+  const top = bottom + grid.bounds.height
+  return (
+    x > left + limit &&
+    x < right - limit &&
+    y > bottom + limit &&
+    y < top - limit
+  )
+}
+
+function scalarCellIndex(
+  grid: NavigationGrid,
+  x: number,
+  y: number,
+): number {
+  const left = grid.bounds.x
+  const bottom = grid.bounds.y
+  if (
+    x < left ||
+    x > left + grid.bounds.width ||
+    y < bottom ||
+    y > bottom + grid.bounds.height
+  ) {
+    return -1
+  }
+  const rawColumn = Math.floor((x - left) / grid.cellSizeM)
+  const rawRow = Math.floor((y - bottom) / grid.cellSizeM)
+  const column = Math.min(Math.max(rawColumn, 0), grid.columns - 1)
+  const row = Math.min(Math.max(rawRow, 0), grid.rows - 1)
+  return row * grid.columns + column
+}
+
+interface SampleContext {
+  readonly grid: NavigationGrid
+  readonly geometry: PreparedNavigationGeometry
+}
+
+function isProbeSafe(
+  context: SampleContext,
+  x: number,
+  y: number,
+  directionX: number,
+  directionY: number,
+  radiusM: number,
+  probeDistance = context.grid.cellSizeM * SAMPLE_PROBE_FACTOR,
+): boolean {
+  const endX = x + directionX * probeDistance
+  const endY = y + directionY * probeDistance
+  if (!insideBoundsForRadius(context.grid, endX, endY, radiusM)) {
+    return false
+  }
+  return context.geometry.isSegmentClear(
+    { x, y },
+    { x: endX, y: endY },
+    radiusM,
+  )
+}
+
+function directionToPoint(
+  x: number,
+  y: number,
+  target: Vec2,
+): { x: number; y: number; length: number } {
+  const dx = target.x - x
+  const dy = target.y - y
+  const length = Math.sqrt(dx * dx + dy * dy)
+  if (!Number.isFinite(length) || length <= 1e-12) {
+    return { x: 0, y: 0, length: 0 }
+  }
+  return { x: dx / length, y: dy / length, length }
+}
+
+function sampleFieldUnavailable(
+  context: SampleContext,
+  field: FlowField,
+  x: number,
+  y: number,
+  agentRadiusM: number,
+  output: NavigationDirectionBuffer,
+  outputIndex: number,
+  offset: number,
+  cellIndices: Int32Array | undefined,
+): NavigationSampleCode {
+  writeZeroDirection(output, outputIndex)
+  const cellIndex = scalarCellIndex(context.grid, x, y)
+  if (cellIndices) cellIndices[offset] = cellIndex
+  const approach = field.approachPoint
+  if (!approach) return NAVIGATION_SAMPLE_UNREACHABLE
+  if (agentRadiusM + 1e-9 < field.approachDistanceM) {
+    return NAVIGATION_SAMPLE_AGENT_TOO_SMALL
+  }
+  if (!insideBoundsForRadius(context.grid, x, y, context.grid.radiusM)) {
+    return NAVIGATION_SAMPLE_UNREACHABLE
+  }
+  const position = { x, y }
+  if (!context.geometry.pointAllowed(position, context.grid.radiusM)) {
+    return NAVIGATION_SAMPLE_UNREACHABLE
+  }
+  if (!context.geometry.isSegmentClear(position, approach, context.grid.radiusM)) {
+    return NAVIGATION_SAMPLE_UNREACHABLE
+  }
+  const direction = directionToPoint(x, y, approach)
+  if (direction.length === 0) return NAVIGATION_SAMPLE_UNREACHABLE
+  output[outputIndex] = direction.x
+  output[outputIndex + 1] = direction.y
+  return NAVIGATION_SAMPLE_OK
+}
+
+interface WeightedNode {
+  readonly column: number
+  readonly row: number
+  readonly index: number
+  readonly weight: number
+}
+
+function dirtyInterpolationNodes(
+  grid: NavigationGrid,
+  x: number,
+  y: number,
+): WeightedNode[] {
+  const ux = (x - grid.bounds.x) / grid.cellSizeM
+  const uy = (y - grid.bounds.y) / grid.cellSizeM
+  const gx = ux - 0.5
+  const gy = uy - 0.5
+  const maxColumn = grid.columns - 1
+  const maxRow = grid.rows - 1
+  let column0: number
+  let column1: number
+  let tx: number
+  if (gx <= 0) {
+    column0 = 0
+    column1 = 0
+    tx = 0
+  } else if (gx >= maxColumn) {
+    column0 = maxColumn
+    column1 = maxColumn
+    tx = 0
+  } else {
+    column0 = Math.floor(gx)
+    tx = gx - column0
+    column1 = tx > 0 ? column0 + 1 : column0
+  }
+  let row0: number
+  let row1: number
+  let ty: number
+  if (gy <= 0) {
+    row0 = 0
+    row1 = 0
+    ty = 0
+  } else if (gy >= maxRow) {
+    row0 = maxRow
+    row1 = maxRow
+    ty = 0
+  } else {
+    row0 = Math.floor(gy)
+    ty = gy - row0
+    row1 = ty > 0 ? row0 + 1 : row0
+  }
+  const result: WeightedNode[] = []
+  const xCount = column0 === column1 ? 1 : 2
+  const yCount = row0 === row1 ? 1 : 2
+  for (let xi = 0; xi < xCount; xi += 1) {
+    const column = xi === 0 ? column0 : column1
+    const weightX = xCount === 1 ? 1 : xi === 0 ? 1 - tx : tx
+    if (weightX <= 0) continue
+    for (let yi = 0; yi < yCount; yi += 1) {
+      const row = yi === 0 ? row0 : row1
+      const weightY = yCount === 1 ? 1 : yi === 0 ? 1 - ty : ty
+      const weight = weightX * weightY
+      if (weight <= 0) continue
+      result.push({
+        column,
+        row,
+        index: row * grid.columns + column,
+        weight,
+      })
+    }
+  }
+  return result
+}
+
+function sampleDirty(
+  context: SampleContext,
+  field: FlowField,
+  x: number,
+  y: number,
+  output: NavigationDirectionBuffer,
+  outputIndex: number,
+  offset: number,
+  cellIndices: Int32Array | undefined,
+): NavigationSampleCode {
+  const { grid, geometry } = context
+  const radius = grid.radiusM
+  const position = { x, y }
+  writeZeroDirection(output, outputIndex)
+  if (cellIndices) cellIndices[offset] = scalarCellIndex(grid, x, y)
+  if (!geometry.pointAllowed(position, radius)) {
+    return NAVIGATION_SAMPLE_UNREACHABLE
+  }
+
+  const approach = field.approachPoint
+  if (approach) {
+    const direct = directionToPoint(x, y, approach)
+    if (
+      direct.length > 0 &&
+      geometry.isSegmentClear(position, approach, radius)
+    ) {
+      output[outputIndex] = direct.x
+      output[outputIndex + 1] = direct.y
+      return NAVIGATION_SAMPLE_OK
+    }
+  }
+
+  const directions = field.directions
+  if (!directions) return NAVIGATION_SAMPLE_UNREACHABLE
+  const nodes = dirtyInterpolationNodes(grid, x, y)
+  let vectorX = 0
+  let vectorY = 0
+  let totalWeight = 0
+  for (const node of nodes) {
+    const code = directions[node.index]!
+    if (code === FLOW_DIRECTION_NONE) continue
+    const center = {
+      x: cellCenterX(grid, node.column),
+      y: cellCenterY(grid, node.row),
+    }
+    if (!geometry.isSegmentClear(position, center, radius)) continue
+    let directionX: number
+    let directionY: number
+    if (code === FLOW_DIRECTION_GOAL) {
+      if (!approach) continue
+      const toApproach = directionToPoint(center.x, center.y, approach)
+      if (toApproach.length === 0) continue
+      directionX = toApproach.x
+      directionY = toApproach.y
+    } else {
+      const direction = code - 1
+      if (direction < 0 || direction >= DIRECTION_COUNT) continue
+      directionX = DIRECTION_VECTOR_X[direction]!
+      directionY = DIRECTION_VECTOR_Y[direction]!
+    }
+    vectorX += directionX * node.weight
+    vectorY += directionY * node.weight
+    totalWeight += node.weight
+  }
+  if (totalWeight > 0) {
+    const length = Math.sqrt(vectorX * vectorX + vectorY * vectorY)
+    if (length > 1e-12) {
+      const directionX = vectorX / length
+      const directionY = vectorY / length
+      if (isProbeSafe(context, x, y, directionX, directionY, radius)) {
+        output[outputIndex] = directionX
+        output[outputIndex + 1] = directionY
+        return NAVIGATION_SAMPLE_OK
+      }
+    }
+  }
+
+  const anchor = findAnchorCell(
+    grid,
+    geometry,
+    position,
+    radius,
+    (index) => directions[index] !== FLOW_DIRECTION_NONE,
+  )
+  if (anchor >= 0) {
+    const center = cellCenter(grid, anchor)
+    const code = directions[anchor]!
+    if (code === FLOW_DIRECTION_GOAL) {
+      if (approach) {
+        const toApproach = directionToPoint(x, y, approach)
+        if (
+          toApproach.length > 0 &&
+          isProbeSafe(
+            context,
+            x,
+            y,
+            toApproach.x,
+            toApproach.y,
+            radius,
+            Math.min(grid.cellSizeM * SAMPLE_PROBE_FACTOR, toApproach.length),
+          )
+        ) {
+          output[outputIndex] = toApproach.x
+          output[outputIndex + 1] = toApproach.y
+          return NAVIGATION_SAMPLE_OK
+        }
+      }
+    } else if (code >= 1 && code <= DIRECTION_COUNT) {
+      const directionX = DIRECTION_VECTOR_X[code - 1]!
+      const directionY = DIRECTION_VECTOR_Y[code - 1]!
+      if (isProbeSafe(context, x, y, directionX, directionY, radius)) {
+        output[outputIndex] = directionX
+        output[outputIndex + 1] = directionY
+        return NAVIGATION_SAMPLE_OK
+      }
+    }
+    const toCenter = directionToPoint(x, y, center)
+    if (toCenter.length > 0) {
+      output[outputIndex] = toCenter.x
+      output[outputIndex + 1] = toCenter.y
+      return NAVIGATION_SAMPLE_OK
+    }
+  }
+
+  // Последний локальный резерв: любое направление видимой соседней ячейки,
+  // безопасное на пробном отрезке.
+  for (const node of nodes) {
+    const code = directions[node.index]!
+    if (code === FLOW_DIRECTION_NONE || code === FLOW_DIRECTION_GOAL) continue
+    const direction = code - 1
+    if (direction < 0 || direction >= DIRECTION_COUNT) continue
+    const directionX = DIRECTION_VECTOR_X[direction]!
+    const directionY = DIRECTION_VECTOR_Y[direction]!
+    if (isProbeSafe(context, x, y, directionX, directionY, radius)) {
+      output[outputIndex] = directionX
+      output[outputIndex + 1] = directionY
+      return NAVIGATION_SAMPLE_OK
+    }
+  }
+  return NAVIGATION_SAMPLE_UNREACHABLE
+}
+
+function sampleCore(
+  context: SampleContext,
+  field: FlowField,
+  x: number,
+  y: number,
+  agentRadiusM: number,
+  output: NavigationDirectionBuffer,
+  outputIndex: number,
+  offset: number,
+  cellIndices: Int32Array | undefined,
+): NavigationSampleCode {
+  writeZeroDirection(output, outputIndex)
+  if (!Number.isFinite(x) || !Number.isFinite(y)) {
+    if (cellIndices) cellIndices[offset] = -1
+    return NAVIGATION_SAMPLE_UNREACHABLE
+  }
+  const goalX = field.goalPosition.x
+  const goalY = field.goalPosition.y
+  const deltaGoalX = goalX - x
+  const deltaGoalY = goalY - y
+  const captureRadius = agentRadiusM + 1e-9
+  if (
+    deltaGoalX * deltaGoalX + deltaGoalY * deltaGoalY <=
+    captureRadius * captureRadius
+  ) {
+    if (cellIndices) cellIndices[offset] = scalarCellIndex(context.grid, x, y)
+    return NAVIGATION_SAMPLE_AT_GOAL
+  }
+  if (field.status !== 'ready' || !field.directions) {
+    return sampleFieldUnavailable(
+      context,
+      field,
+      x,
+      y,
+      agentRadiusM,
+      output,
+      outputIndex,
+      offset,
+      cellIndices,
+    )
+  }
+  if (agentRadiusM + 1e-9 < field.approachDistanceM) {
+    if (cellIndices) cellIndices[offset] = scalarCellIndex(context.grid, x, y)
+    return NAVIGATION_SAMPLE_AGENT_TOO_SMALL
+  }
+  const { grid, geometry } = context
+  const radius = grid.radiusM
+  if (!insideBoundsForRadius(grid, x, y, radius)) {
+    if (cellIndices) cellIndices[offset] = -1
+    return NAVIGATION_SAMPLE_UNREACHABLE
+  }
+  if (geometry.segmentCount === 0 && field.approachPoint) {
+    const direct = directionToPoint(x, y, field.approachPoint)
+    if (direct.length > 0) {
+      if (cellIndices) cellIndices[offset] = scalarCellIndex(grid, x, y)
+      output[outputIndex] = direct.x
+      output[outputIndex + 1] = direct.y
+      return NAVIGATION_SAMPLE_OK
+    }
+  }
+  const cellSize = grid.cellSizeM
+  const left = grid.bounds.x
+  const bottom = grid.bounds.y
+  const ux = (x - left) / cellSize
+  const uy = (y - bottom) / cellSize
+  const baseColumn = Math.min(
+    Math.max(Math.floor(ux), 0),
+    grid.columns - 1,
+  )
+  const baseRow = Math.min(Math.max(Math.floor(uy), 0), grid.rows - 1)
+  const baseIndex = baseRow * grid.columns + baseColumn
+  if (cellIndices) cellIndices[offset] = baseIndex
+
+  const gx = ux - 0.5
+  const gy = uy - 0.5
+  const maxColumn = grid.columns - 1
+  const maxRow = grid.rows - 1
+  let column0: number
+  let column1: number
+  let tx: number
+  if (gx <= 0) {
+    column0 = 0
+    column1 = 0
+    tx = 0
+  } else if (gx >= maxColumn) {
+    column0 = maxColumn
+    column1 = maxColumn
+    tx = 0
+  } else {
+    column0 = Math.floor(gx)
+    tx = gx - column0
+    column1 = tx > 0 ? column0 + 1 : column0
+  }
+  let row0: number
+  let row1: number
+  let ty: number
+  if (gy <= 0) {
+    row0 = 0
+    row1 = 0
+    ty = 0
+  } else if (gy >= maxRow) {
+    row0 = maxRow
+    row1 = maxRow
+    ty = 0
+  } else {
+    row0 = Math.floor(gy)
+    ty = gy - row0
+    row1 = ty > 0 ? row0 + 1 : row0
+  }
+
+  const index00 = row0 * grid.columns + column0
+  const index10 = row0 * grid.columns + column1
+  const index01 = row1 * grid.columns + column0
+  const index11 = row1 * grid.columns + column1
+  const nearWall = grid.nearWall
+  if (
+    nearWall[baseIndex] === 1 ||
+    nearWall[index00] === 1 ||
+    nearWall[index10] === 1 ||
+    nearWall[index01] === 1 ||
+    nearWall[index11] === 1
+  ) {
+    return sampleDirty(
+      context,
+      field,
+      x,
+      y,
+      output,
+      outputIndex,
+      offset,
+      cellIndices,
+    )
+  }
+
+  const directions = field.directions
+  const approach = field.approachPoint
+  let vectorX = 0
+  let vectorY = 0
+  let hasDirection = false
+  let bestWeight = -1
+  let bestX = 0
+  let bestY = 0
+  const xCount = column0 === column1 ? 1 : 2
+  const yCount = row0 === row1 ? 1 : 2
+  for (let xi = 0; xi < xCount; xi += 1) {
+    const column = xi === 0 ? column0 : column1
+    const weightX = xCount === 1 ? 1 : xi === 0 ? 1 - tx : tx
+    if (weightX <= 0) continue
+    for (let yi = 0; yi < yCount; yi += 1) {
+      const row = yi === 0 ? row0 : row1
+      const weightY = yCount === 1 ? 1 : yi === 0 ? 1 - ty : ty
+      const weight = weightX * weightY
+      if (weight <= 0) continue
+      const index = row * grid.columns + column
+      const code = directions[index]!
+      if (code === FLOW_DIRECTION_NONE) continue
+      let directionX: number
+      let directionY: number
+      if (code === FLOW_DIRECTION_GOAL) {
+        if (!approach) continue
+        const centerX = left + (column + 0.5) * cellSize
+        const centerY = bottom + (row + 0.5) * cellSize
+        const toApproach = directionToPoint(centerX, centerY, approach)
+        if (toApproach.length > 0) {
+          directionX = toApproach.x
+          directionY = toApproach.y
+        } else {
+          const fromPosition = directionToPoint(x, y, approach)
+          if (fromPosition.length === 0) continue
+          directionX = fromPosition.x
+          directionY = fromPosition.y
+        }
+      } else {
+        const direction = code - 1
+        if (direction < 0 || direction >= DIRECTION_COUNT) continue
+        directionX = DIRECTION_VECTOR_X[direction]!
+        directionY = DIRECTION_VECTOR_Y[direction]!
+      }
+      vectorX += directionX * weight
+      vectorY += directionY * weight
+      hasDirection = true
+      if (weight > bestWeight) {
+        bestWeight = weight
+        bestX = directionX
+        bestY = directionY
+      }
+    }
+  }
+  if (hasDirection) {
+    const length = Math.sqrt(vectorX * vectorX + vectorY * vectorY)
+    if (length > 1e-12) {
+      output[outputIndex] = vectorX / length
+      output[outputIndex + 1] = vectorY / length
+      return NAVIGATION_SAMPLE_OK
+    }
+    if (bestWeight >= 0) {
+      output[outputIndex] = bestX
+      output[outputIndex + 1] = bestY
+      return NAVIGATION_SAMPLE_OK
+    }
+  }
+  return sampleDirty(
+    context,
+    field,
+    x,
+    y,
+    output,
+    outputIndex,
+    offset,
+    cellIndices,
+  )
+}
+
+class NavigationGoalHandleImpl implements NavigationGoalHandle {
+  private readonly context: SampleContext
+  readonly goalPointId: string
+  readonly field: FlowField
+  readonly approachPoint: Vec2 | null
+  readonly approachDistanceM: number
+
+  constructor(context: SampleContext, field: FlowField) {
+    this.context = context
+    this.field = field
+    this.goalPointId = field.goalPointId
+    this.approachPoint = field.approachPoint
+    this.approachDistanceM = field.approachDistanceM
+  }
+
+  sampleDirectionInto(
+    positionX: number,
+    positionY: number,
+    agentRadiusM: number,
+    directions: NavigationDirectionBuffer,
+    offset = 0,
+    cellIndices?: Int32Array,
+  ): NavigationSampleCode {
+    validateAgentRadius(agentRadiusM)
+    const outputIndex = prepareOutputOffset(directions, offset, cellIndices)
+    return sampleCore(
+      this.context,
+      this.field,
+      positionX,
+      positionY,
+      agentRadiusM,
+      directions,
+      outputIndex,
+      offset,
+      cellIndices,
+    )
+  }
+}
+
+function sampleUnreachableReason(
+  context: SampleContext,
+  field: FlowField,
+  position: Vec2,
+): NavigationQueryReason {
+  if (field.status !== 'ready' || !field.directions) {
+    return field.unreachableReason ?? 'route_not_found'
+  }
+  if (
+    !isSupportedPoint(position) ||
+    !insideBoundsForRadius(context.grid, position.x, position.y, context.grid.radiusM) ||
+    !context.geometry.pointAllowed(position, context.grid.radiusM)
+  ) {
+    return 'position_blocked'
+  }
+  return 'route_not_found'
 }
 
 export function resolveMaxActiveRadius(
@@ -155,246 +854,12 @@ export function isDirectPathClear(
   return checkPath(map, from, to, radius).allowed
 }
 
-interface InterpolationNode {
-  readonly index: number
-  readonly column: number
-  readonly row: number
-  readonly weight: number
-}
-
-function interpolationNodes(
-  grid: NavigationGrid,
-  point: Vec2,
-): InterpolationNode[] {
-  const gx = (point.x - grid.bounds.x) / grid.cellSizeM - 0.5
-  const gy = (point.y - grid.bounds.y) / grid.cellSizeM - 0.5
-  const maxColumn = grid.columns - 1
-  const maxRow = grid.rows - 1
-
-  let column0: number
-  let column1: number
-  let tx: number
-  if (gx <= 0) {
-    column0 = 0
-    column1 = 0
-    tx = 0
-  } else if (gx >= maxColumn) {
-    column0 = maxColumn
-    column1 = maxColumn
-    tx = 0
-  } else {
-    column0 = Math.floor(gx)
-    tx = gx - column0
-    column1 = tx > 0 ? column0 + 1 : column0
-  }
-
-  let row0: number
-  let row1: number
-  let ty: number
-  if (gy <= 0) {
-    row0 = 0
-    row1 = 0
-    ty = 0
-  } else if (gy >= maxRow) {
-    row0 = maxRow
-    row1 = maxRow
-    ty = 0
-  } else {
-    row0 = Math.floor(gy)
-    ty = gy - row0
-    row1 = ty > 0 ? row0 + 1 : row0
-  }
-
-  const xValues: readonly { column: number; weight: number }[] =
-    column0 === column1
-      ? [{ column: column0, weight: 1 }]
-      : [
-          { column: column0, weight: 1 - tx },
-          { column: column1, weight: tx },
-        ]
-  const yValues: readonly { row: number; weight: number }[] =
-    row0 === row1
-      ? [{ row: row0, weight: 1 }]
-      : [
-          { row: row0, weight: 1 - ty },
-          { row: row1, weight: ty },
-        ]
-
-  const nodes: InterpolationNode[] = []
-  for (const xValue of xValues) {
-    for (const yValue of yValues) {
-      const weight = xValue.weight * yValue.weight
-      if (weight <= 0) continue
-      nodes.push({
-        index: yValue.row * grid.columns + xValue.column,
-        column: xValue.column,
-        row: yValue.row,
-        weight,
-      })
-    }
-  }
-  return nodes
-}
-
-function normalizedDirection(
-  x: number,
-  y: number,
-): Vec2 | null {
-  const length = Math.hypot(x, y)
-  if (!Number.isFinite(length) || length <= 1e-12) return null
-  return { x: x / length, y: y / length }
-}
-
-function cellDirectionVector(
-  grid: NavigationGrid,
-  field: FlowField,
-  code: number,
-  node: InterpolationNode,
-  position: Vec2,
-): Vec2 | null {
-  if (code === FLOW_DIRECTION_GOAL) {
-    const center = {
-      x: cellCenterX(grid, node.column),
-      y: cellCenterY(grid, node.row),
-    }
-    const fromCenter = normalizedDirection(
-      field.goalPosition.x - center.x,
-      field.goalPosition.y - center.y,
-    )
-    if (fromCenter) return fromCenter
-    return normalizedDirection(
-      field.goalPosition.x - position.x,
-      field.goalPosition.y - position.y,
-    )
-  }
-  const direction = code - 1
-  if (direction < 0 || direction >= DIRECTION_COUNT) return null
-  return {
-    x: DIRECTION_VECTOR_X[direction]!,
-    y: DIRECTION_VECTOR_Y[direction]!,
-  }
-}
-
-function sampleDirectionForSystem(
-  system: NavigationSystemImpl,
-  field: FlowField,
-  position: Vec2,
-): NavigationDirectionSample {
-  if (field.status !== 'ready' || !field.directions) {
-    return UNREACHABLE_DIRECTION
-  }
-  if (!isSupportedPoint(position)) return UNREACHABLE_DIRECTION
-  const { grid, geometry } = system
-  const radius = grid.radiusM
-  const boundary = boundsClearance(grid.bounds, position)
-  if (
-    !Number.isFinite(boundary) ||
-    boundary <= radius + GEOMETRY_EPSILON
-  ) {
-    return UNREACHABLE_DIRECTION
-  }
-  const baseCell = containingCellIndex(grid, position)
-  if (baseCell < 0) return UNREACHABLE_DIRECTION
-  const goalDistanceSquared = distanceSquared(position, field.goalPosition)
-  if (goalDistanceSquared <= 1e-18) {
-    return {
-      status: 'ok',
-      direction: { x: 0, y: 0 },
-      cellIndex: baseCell,
-      atGoal: true,
-    }
-  }
-  if (geometry.segmentCount === 0) {
-    const direct = normalizedDirection(
-      field.goalPosition.x - position.x,
-      field.goalPosition.y - position.y,
-    )
-    if (direct) {
-      return {
-        status: 'ok',
-        direction: direct,
-        cellIndex: baseCell,
-        atGoal: false,
-      }
-    }
-  }
-
-  const nodes = interpolationNodes(grid, position)
-  let needsExactCheck = grid.nearWall[baseCell] === 1
-  if (!needsExactCheck) {
-    for (const node of nodes) {
-      if (grid.nearWall[node.index] === 1) {
-        needsExactCheck = true
-        break
-      }
-    }
-  }
-
-  if (needsExactCheck) {
-    if (!geometry.pointAllowed(position, radius)) {
-      return UNREACHABLE_DIRECTION
-    }
-    const directX = field.goalPosition.x - position.x
-    const directY = field.goalPosition.y - position.y
-    if (geometry.isSegmentClear(position, field.goalPosition, radius)) {
-      const direct = normalizedDirection(directX, directY)
-      if (direct) {
-        return {
-          status: 'ok',
-          direction: direct,
-          cellIndex: baseCell,
-          atGoal: false,
-        }
-      }
-    }
-  }
-
-  let vectorX = 0
-  let vectorY = 0
-  let totalWeight = 0
-  for (const node of nodes) {
-    const code = field.directions[node.index]!
-    if (code === FLOW_DIRECTION_NONE) continue
-    if (needsExactCheck) {
-      const center = {
-        x: cellCenterX(grid, node.column),
-        y: cellCenterY(grid, node.row),
-      }
-      if (!geometry.isSegmentClear(position, center, radius)) continue
-      if (code === FLOW_DIRECTION_GOAL) {
-        const toAnchor = normalizedDirection(
-          center.x - position.x,
-          center.y - position.y,
-        )
-        if (!toAnchor) continue
-        vectorX += toAnchor.x * node.weight
-        vectorY += toAnchor.y * node.weight
-        totalWeight += node.weight
-        continue
-      }
-    }
-    const vector = cellDirectionVector(grid, field, code, node, position)
-    if (!vector) continue
-    vectorX += vector.x * node.weight
-    vectorY += vector.y * node.weight
-    totalWeight += node.weight
-  }
-  if (totalWeight <= 0) return UNREACHABLE_DIRECTION
-  const direction = normalizedDirection(vectorX, vectorY)
-  if (!direction) return UNREACHABLE_DIRECTION
-  return {
-    status: 'ok',
-    direction,
-    cellIndex: baseCell,
-    atGoal: false,
-  }
-}
-
 function traceCellPath(
   system: NavigationSystemImpl,
   field: FlowField,
   startAnchor: number,
   startPosition: Vec2,
+  targetPosition: Vec2,
 ): Vec2[] | null {
   const { grid } = system
   const directions = field.directions
@@ -410,8 +875,8 @@ function traceCellPath(
     const code: number = directions[current] ?? FLOW_DIRECTION_NONE
     if (code === FLOW_DIRECTION_GOAL) {
       const last = points[points.length - 1]!
-      if (distanceSquared(last, field.goalPosition) > 1e-18) {
-        points.push(clonePoint(field.goalPosition))
+      if (distanceSquared(last, targetPosition) > 1e-18) {
+        points.push(clonePoint(targetPosition))
       }
       return points
     }
@@ -434,10 +899,7 @@ function traceCellPath(
     const centerX = cellCenterX(grid, targetColumn)
     const centerY = cellCenterY(grid, targetRow)
     const last = points[points.length - 1]!
-    if (
-      last.x !== centerX ||
-      last.y !== centerY
-    ) {
+    if (last.x !== centerX || last.y !== centerY) {
       points.push({ x: centerX, y: centerY })
     }
     current = next
@@ -455,7 +917,11 @@ function simplifyRoute(
   let index = 0
   while (index < points.length - 1) {
     let furthest = index + 1
-    for (let candidate = points.length - 1; candidate > index + 1; candidate -= 1) {
+    for (
+      let candidate = points.length - 1;
+      candidate > index + 1;
+      candidate -= 1
+    ) {
       if (
         geometry.isSegmentClear(
           points[index]!,
@@ -494,6 +960,8 @@ class NavigationSystemImpl implements NavigationSystem {
   readonly unreachableGoalCount: number
   private _unreachableQueryCount = 0
   readonly geometry: PreparedNavigationGeometry
+  private readonly context: SampleContext
+  private readonly handles: Map<string, NavigationGoalHandleImpl>
 
   constructor(
     map: MapEntity,
@@ -513,6 +981,11 @@ class NavigationSystemImpl implements NavigationSystem {
     this.unreachableGoalCount = unreachableGoalIds.length
     this.maxRadiusM = maxRadiusM
     this.cellSizeM = grid.cellSizeM
+    this.context = { grid, geometry }
+    this.handles = new Map()
+    for (const [id, field] of fields) {
+      this.handles.set(id, new NavigationGoalHandleImpl(this.context, field))
+    }
   }
 
   get unreachableQueryCount(): number {
@@ -527,17 +1000,120 @@ class NavigationSystemImpl implements NavigationSystem {
     return this.fields.get(goalPointId)
   }
 
+  getGoalHandle(goalPointId: string): NavigationGoalHandle {
+    const handle = this.handles.get(goalPointId)
+    if (!handle) {
+      throw new RangeError(
+        `Поле для точки-цели «${goalPointId}» не подготовлено`,
+      )
+    }
+    return handle
+  }
+
+  sampleDirectionInto(
+    goalPointId: string,
+    positionX: number,
+    positionY: number,
+    agentRadiusM: number,
+    directions: NavigationDirectionBuffer,
+    offset = 0,
+    cellIndices?: Int32Array,
+  ): NavigationSampleCode {
+    const handle = this.handles.get(goalPointId)
+    if (!handle) {
+      throw new RangeError(
+        `Поле для точки-цели «${goalPointId}» не подготовлено`,
+      )
+    }
+    return handle.sampleDirectionInto(
+      positionX,
+      positionY,
+      agentRadiusM,
+      directions,
+      offset,
+      cellIndices,
+    )
+  }
+
   sampleDirection(
     goalPointId: string,
     position: Vec2,
+    agentRadiusM = this.maxRadiusM,
   ): NavigationDirectionSample {
-    const field = this.requireField(goalPointId)
-    return sampleDirectionForSystem(this, field, position)
+    validateAgentRadius(agentRadiusM)
+    const handle = this.handles.get(goalPointId)
+    if (!handle) {
+      throw new RangeError(
+        `Поле для точки-цели «${goalPointId}» не подготовлено`,
+      )
+    }
+    if (!isSupportedPoint(position)) {
+      return {
+        status: 'unreachable',
+        direction: { x: 0, y: 0 },
+        cellIndex: -1,
+        atGoal: false,
+        reason: 'position_blocked',
+      }
+    }
+    const code = handle.sampleDirectionInto(
+      position.x,
+      position.y,
+      agentRadiusM,
+      SCRATCH_DIRECTIONS,
+      0,
+      SCRATCH_CELL,
+    )
+    if (code === NAVIGATION_SAMPLE_OK) {
+      return {
+        status: 'ok',
+        direction: { x: SCRATCH_DIRECTIONS[0]!, y: SCRATCH_DIRECTIONS[1]! },
+        cellIndex: SCRATCH_CELL[0]!,
+        atGoal: false,
+        reason: null,
+      }
+    }
+    if (code === NAVIGATION_SAMPLE_AT_GOAL) {
+      return {
+        status: 'ok',
+        direction: { x: 0, y: 0 },
+        cellIndex: SCRATCH_CELL[0]!,
+        atGoal: true,
+        reason: null,
+      }
+    }
+    if (code === NAVIGATION_SAMPLE_AGENT_TOO_SMALL) {
+      return {
+        status: 'unreachable',
+        direction: { x: 0, y: 0 },
+        cellIndex: SCRATCH_CELL[0]!,
+        atGoal: false,
+        reason: 'agent_too_small_for_common_approach',
+      }
+    }
+    return {
+      status: 'unreachable',
+      direction: { x: 0, y: 0 },
+      cellIndex: SCRATCH_CELL[0]!,
+      atGoal: false,
+      reason: sampleUnreachableReason(this.context, handle.field, position),
+    }
   }
 
-  getRoute(goalPointId: string, startPosition: Vec2): NavigationRoute {
-    const field = this.requireField(goalPointId)
-    const unreachable = (): NavigationRoute => {
+  getRoute(
+    goalPointId: string,
+    startPosition: Vec2,
+    agentRadiusM = this.maxRadiusM,
+  ): NavigationRoute {
+    validateAgentRadius(agentRadiusM)
+    const handle = this.handles.get(goalPointId)
+    if (!handle) {
+      throw new RangeError(
+        `Поле для точки-цели «${goalPointId}» не подготовлено`,
+      )
+    }
+    const field = handle.field
+    const unreachable = (reason: NavigationQueryReason): NavigationRoute => {
       this._unreachableQueryCount += 1
       return {
         goalPointId,
@@ -545,39 +1121,77 @@ class NavigationSystemImpl implements NavigationSystem {
         points: [],
         lengthM: 0,
         direct: false,
+        reason,
       }
     }
-    if (field.status !== 'ready' || !field.directions) {
-      return unreachable()
+    if (!isSupportedPoint(startPosition)) {
+      return unreachable('position_blocked')
     }
-    if (!isSupportedPoint(startPosition)) return unreachable()
     const radius = this.grid.radiusM
-    if (!this.geometry.pointAllowed(startPosition, radius)) {
-      return unreachable()
-    }
-
-    const directDistance = Math.hypot(
-      field.goalPosition.x - startPosition.x,
-      field.goalPosition.y - startPosition.y,
-    )
-    if (directDistance <= 1e-9) {
+    const captureRadius = agentRadiusM + 1e-9
+    if (
+      distanceSquared(startPosition, field.goalPosition) <=
+        captureRadius * captureRadius &&
+      this.geometry.pointAllowed(startPosition, 0)
+    ) {
       return {
         goalPointId,
         status: 'ok',
         points: [clonePoint(startPosition)],
         lengthM: 0,
         direct: true,
+        reason: null,
       }
     }
-    if (this.geometry.isSegmentClear(startPosition, field.goalPosition, radius)) {
-      const points = [clonePoint(startPosition), clonePoint(field.goalPosition)]
+    if (!this.geometry.pointAllowed(startPosition, radius)) {
+      return unreachable('position_blocked')
+    }
+
+    let target: Vec2 | null = null
+    if (field.status === 'ready' && field.approachPoint) {
+      if (agentRadiusM + 1e-9 < field.approachDistanceM) {
+        return unreachable('agent_too_small_for_common_approach')
+      }
+      target = field.approachPoint
+    } else if (
+      field.unreachableReason === 'no_anchor_cell' &&
+      field.approachPoint
+    ) {
+      if (agentRadiusM + 1e-9 < field.approachDistanceM) {
+        return unreachable('agent_too_small_for_common_approach')
+      }
+      target = field.approachPoint
+    } else {
+      return unreachable(field.unreachableReason ?? 'route_not_found')
+    }
+
+    const targetDistance = Math.hypot(
+      target.x - startPosition.x,
+      target.y - startPosition.y,
+    )
+    if (targetDistance <= 1e-9) {
+      return {
+        goalPointId,
+        status: 'ok',
+        points: [clonePoint(startPosition)],
+        lengthM: 0,
+        direct: true,
+        reason: null,
+      }
+    }
+    if (this.geometry.isSegmentClear(startPosition, target, radius)) {
+      const points = [clonePoint(startPosition), clonePoint(target)]
       return {
         goalPointId,
         status: 'ok',
         points,
-        lengthM: directDistance,
+        lengthM: targetDistance,
         direct: true,
+        reason: null,
       }
+    }
+    if (field.status !== 'ready' || !field.directions) {
+      return unreachable(field.unreachableReason ?? 'route_not_found')
     }
 
     const directions = field.directions
@@ -588,13 +1202,19 @@ class NavigationSystemImpl implements NavigationSystem {
       radius,
       (index) => directions[index] !== FLOW_DIRECTION_NONE,
     )
-    if (startAnchor < 0) return unreachable()
-    const cellPath = traceCellPath(this, field, startAnchor, startPosition)
-    if (!cellPath) return unreachable()
+    if (startAnchor < 0) return unreachable('route_not_found')
+    const cellPath = traceCellPath(
+      this,
+      field,
+      startAnchor,
+      startPosition,
+      target,
+    )
+    if (!cellPath) return unreachable('route_not_found')
     const simplified = simplifyRoute(this, cellPath)
     const lengthM = routeLength(simplified)
     if (!Number.isFinite(lengthM) || simplified.length === 0) {
-      return unreachable()
+      return unreachable('route_not_found')
     }
     return {
       goalPointId,
@@ -602,22 +1222,17 @@ class NavigationSystemImpl implements NavigationSystem {
       points: simplified,
       lengthM,
       direct: false,
+      reason: null,
     }
   }
 
-  getRouteLength(goalPointId: string, startPosition: Vec2): number | null {
-    const route = this.getRoute(goalPointId, startPosition)
+  getRouteLength(
+    goalPointId: string,
+    startPosition: Vec2,
+    agentRadiusM = this.maxRadiusM,
+  ): number | null {
+    const route = this.getRoute(goalPointId, startPosition, agentRadiusM)
     return route.status === 'ok' ? route.lengthM : null
-  }
-
-  private requireField(goalPointId: string): FlowField {
-    const field = this.fields.get(goalPointId)
-    if (!field) {
-      throw new RangeError(
-        `Поле для точки-цели «${goalPointId}» не подготовлено`,
-      )
-    }
-    return field
   }
 }
 
