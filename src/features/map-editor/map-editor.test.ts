@@ -210,6 +210,42 @@ describe('инструмент «Новое препятствие»', () => {
     expect(otherEditor.obstacleDraft?.vertices).toHaveLength(3)
   })
 
+  it('смещённый нативный двойной клик не оставляет вклад второго нажатия', () => {
+    const harness = createHarness(makeMap())
+    const editor = createMapEditor(harness.binding, { snapToGrid: false })
+    editor.startObstacleTool(false)
+
+    click(editor, { x: 10, y: 10 })
+    click(editor, { x: 20, y: 10 })
+    // Первый клик двойного щелчка в новой позиции.
+    click(editor, { x: 20.2, y: 10.1 })
+    // Второй клик смещён ещё на пару пикселей; браузер прислал dblclick.
+    click(editor, { x: 20.4, y: 10.15 }, { detail: 2 })
+    expect(editor.obstacleDraft?.vertices).toHaveLength(4)
+    expect(editor.handleDoubleClick()).toBe(true)
+
+    expect(editor.mode).toBe('select')
+    expect(editor.map?.obstacles.at(-1)?.vertices).toEqual([
+      { x: 10, y: 10 },
+      { x: 20, y: 10 },
+      { x: 20.2, y: 10.1 },
+    ])
+
+    const singlePressHarness = createHarness(makeMap())
+    const singlePressEditor = createMapEditor(singlePressHarness.binding, {
+      snapToGrid: false,
+    })
+    singlePressEditor.startObstacleTool(false)
+    click(singlePressEditor, { x: 10, y: 10 })
+    click(singlePressEditor, { x: 20, y: 10 })
+    click(singlePressEditor, { x: 20.25, y: 10.1 }, { detail: 2 })
+    expect(singlePressEditor.handleDoubleClick()).toBe(true)
+    expect(singlePressEditor.map?.obstacles.at(-1)?.vertices).toEqual([
+      { x: 10, y: 10 },
+      { x: 20, y: 10 },
+    ])
+  })
+
   it('игнорирует dblclick вне черновика и не завершает по detail у pointerdown', () => {
     const harness = createHarness(makeMap())
     const editor = createMapEditor(harness.binding)

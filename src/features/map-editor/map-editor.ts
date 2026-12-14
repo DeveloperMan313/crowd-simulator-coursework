@@ -183,6 +183,7 @@ export class MapEditorController {
   private currentIssue: MapEditorIssue | null = null
 
   private obstacleDoubleClickTarget: EventTarget | null = null
+  private lastObstaclePointerVertexCount: number | null = null
   private dragCaptureElement: PointerCaptureElement | null = null
   private dragCapturePointerId: number | null = null
   private dragWindowListenersAttached = false
@@ -435,6 +436,7 @@ export class MapEditorController {
     const value = closed ?? this.closedSetting
     this.closedSetting = value
     this.detachObstacleDoubleClickListener()
+    this.lastObstaclePointerVertexCount = null
     this.currentMode = 'create-obstacle'
     this.currentObstacleDraft = { closed: value, vertices: [] }
     this.currentPointTool = null
@@ -456,6 +458,7 @@ export class MapEditorController {
       return false
     }
     const target = this.applySnapping(world, options.shiftKey ?? false, this.map?.bounds)
+    this.lastObstaclePointerVertexCount = null
     this.currentObstacleDraft = {
       ...this.currentObstacleDraft,
       vertices: [
@@ -473,6 +476,7 @@ export class MapEditorController {
     if (this.currentMode !== 'create-obstacle' || !this.currentObstacleDraft) {
       return 'none'
     }
+    this.lastObstaclePointerVertexCount = null
     if (this.currentObstacleDraft.vertices.length === 0) {
       this.cancelObstacleDraft()
       return 'cancelled'
@@ -495,12 +499,25 @@ export class MapEditorController {
     this.synchronize()
     const draft = this.currentObstacleDraft
     if (this.currentMode !== 'create-obstacle' || !draft) return false
+    const minimum = draft.closed ? 3 : 2
     let vertices = draft.vertices
-    while (vertices.length >= 2) {
-      const last = vertices[vertices.length - 1]!
-      const previous = vertices[vertices.length - 2]!
-      if (!samePoint(last, previous)) break
+    const pointerVertexCount = this.lastObstaclePointerVertexCount
+    this.lastObstaclePointerVertexCount = null
+    if (
+      pointerVertexCount !== null &&
+      vertices.length === pointerVertexCount &&
+      vertices.length - 1 >= minimum
+    ) {
+      // Второй клик двойного щелчка добавляет вершину даже при смещении
+      // на несколько пикселей; убираем именно его вклад, а не только равные точки.
       vertices = vertices.slice(0, -1)
+    } else {
+      while (vertices.length >= 2) {
+        const last = vertices[vertices.length - 1]!
+        const previous = vertices[vertices.length - 2]!
+        if (!samePoint(last, previous)) break
+        vertices = vertices.slice(0, -1)
+      }
     }
     if (vertices.length !== draft.vertices.length) {
       this.currentObstacleDraft = { ...draft, vertices }
@@ -550,6 +567,7 @@ export class MapEditorController {
     this.currentPointTool = null
     this.currentSelection = { kind: 'obstacle', obstacleId: id, vertexIndex: null }
     this.detachObstacleDoubleClickListener()
+    this.lastObstaclePointerVertexCount = null
     this.commitMapChange(next)
     return true
   }
@@ -563,6 +581,7 @@ export class MapEditorController {
     this.currentObstacleDraft = null
     this.currentPointTool = null
     this.detachObstacleDoubleClickListener()
+    this.lastObstaclePointerVertexCount = null
     this.clearIssueSilently()
     this.notify()
     return true
@@ -1356,7 +1375,10 @@ export class MapEditorController {
         | (PointerEvent & { currentTarget?: EventTarget | null })
         | undefined
       this.attachObstacleDoubleClickListener(original?.currentTarget ?? null)
-      this.addObstacleVertex(event.world, { shiftKey: event.shiftKey })
+      if (this.addObstacleVertex(event.world, { shiftKey: event.shiftKey })) {
+        this.lastObstaclePointerVertexCount =
+          this.currentObstacleDraft?.vertices.length ?? null
+      }
       return
     }
 
@@ -1640,6 +1662,7 @@ export class MapEditorController {
     this.currentDrag = null
     this.detachDragDom()
     this.detachObstacleDoubleClickListener()
+    this.lastObstaclePointerVertexCount = null
     this.currentIssue = null
     this.lastObservedMap = map
     this.lastWrittenMap = map
