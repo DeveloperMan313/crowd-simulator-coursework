@@ -383,9 +383,10 @@ export class SimulationWorkerRuntime {
         }
         this.emit(progressMessage)
       }
+      if (!this.isCurrent(run) || run.status !== 'preparing') return
       if (done) {
         run.iterator = null
-        this.finishPreparation(run)
+        this.finalizePreparation(run)
         return
       }
       this.scheduleTimer(run, 'prep', 0, () =>
@@ -396,15 +397,17 @@ export class SimulationWorkerRuntime {
     }
   }
 
-  private finishPreparation(run: ActiveRun): void {
-    if (!this.isCurrent(run)) return
+  private finalizePreparation(run: ActiveRun, forcePaused = false): boolean {
+    if (!this.isCurrent(run)) return false
     try {
       const completed = run.simulation.isCompleted
-      run.status = completed
-        ? 'completed'
-        : run.pauseRequested
-          ? 'paused'
-          : 'running'
+      run.status = forcePaused
+        ? 'paused'
+        : completed
+          ? 'completed'
+          : run.pauseRequested
+            ? 'paused'
+            : 'running'
       const snapshotStatus = run.status as SimulationSnapshotStatus
       const preparedMessage: PreparedMessage = {
         protocolVersion: SIMULATION_PROTOCOL_VERSION,
@@ -430,8 +433,10 @@ export class SimulationWorkerRuntime {
           (run.simulation.stepSeconds / run.speed) * 1000,
         )
       }
+      return true
     } catch (error) {
       this.failRun(run, 'PREPARATION_FAILED', errorMessage(error))
+      return false
     }
   }
 
@@ -572,8 +577,24 @@ export class SimulationWorkerRuntime {
     if (run.status === 'preparing') {
       this.clearTimer()
       run.iterator = null
-      run.pauseRequested = true
       run.snapshotDirty = false
+      if (run.simulation.isPrepared) {
+        // Прогресс complete уже означает готовое ядро: не запускаем
+        // подготовку повторно, сразу переводим тот же запуск в paused.
+        run.pauseRequested = false
+        run.accumulatorSeconds = 0
+        if (this.finalizePreparation(run, true)) {
+          this.emitCommandResult(
+            run.runId,
+            requestId,
+            'reset',
+            true,
+            'paused',
+          )
+        }
+        return
+      }
+      run.pauseRequested = true
       this.emitCommandResult(
         run.runId,
         requestId,

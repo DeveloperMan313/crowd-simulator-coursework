@@ -7,6 +7,7 @@ import {
 } from './protocol'
 import {
   SimulationWorkerRuntime,
+  type SimulationWorkerRuntimeOptions,
   type SimulationWorkerTimer,
 } from './simulation-worker'
 import {
@@ -14,10 +15,12 @@ import {
   type SimulationControllerEvent,
   type SimulationWorkerLike,
 } from './simulation-controller'
+import type { SimulationLaunchInput } from '@/engine/core'
 import {
   makeOversizedRadiusLaunchInput,
   makeSmallLaunchInput,
 } from '@/engine/core/test-scene'
+import { tryParseLocalDateTime } from '@/models/time'
 
 class ManualTimer implements SimulationWorkerTimer {
   private nowMs = 0
@@ -477,6 +480,38 @@ describe('рантайм Dedicated Web Worker', () => {
     })
   })
 
+  it('отклоняет сырой запуск settings: null структурированно', () => {
+    const harness = createRuntimeHarness()
+    sendLaunch(
+      harness.runtime,
+      'run-null-settings',
+      {
+        ...makeSmallLaunchInput(),
+        settings: null,
+      } as unknown as ReturnType<typeof makeSmallLaunchInput>,
+    )
+    const rejected = harness.messages.find(
+      (message) =>
+        message.kind === 'launchRejected' &&
+        message.runId === 'run-null-settings',
+    )
+    expect(rejected).toBeDefined()
+    if (rejected?.kind === 'launchRejected') {
+      expect(
+        rejected.validation.issues.some(
+          (issue) => issue.code === 'INVALID_SETTINGS',
+        ),
+      ).toBe(true)
+    }
+    expect(
+      harness.messages.some(
+        (message) =>
+          message.kind === 'prepared' || message.kind === 'snapshot',
+      ),
+    ).toBe(false)
+    expect(harness.timer.now()).toBe(0)
+  })
+
   it('сообщает ошибку подготовки RangeError для UI', () => {
     const harness = createRuntimeHarness()
     sendLaunch(
@@ -580,7 +615,9 @@ class ManualWorkerBridge implements SimulationWorkerLike {
   readonly sent: ControllerToWorkerMessage[] = []
   readonly received: WorkerToControllerMessage[] = []
 
-  constructor(options: { readonly maxInFlightSnapshots?: number } = {}) {
+  constructor(
+    options: Omit<SimulationWorkerRuntimeOptions, 'timer'> = {},
+  ) {
     this.runtime = new SimulationWorkerRuntime({
       postMessage: (message, transferables) => {
         const cloned = cloneForReceiver(message, transferables)
@@ -645,6 +682,112 @@ describe('контроллер запуска', () => {
     expect(worker.sent).toHaveLength(0)
     expect(events.some((event) => event.type === 'launchRejected')).toBe(true)
     expect(controller.status).toBe('idle')
+    controller.dispose()
+  })
+
+  it('возвращает структурированный отказ для settings: null и не шлёт launch', async () => {
+    const worker = new ManualWorkerBridge()
+    const controller = new SimulationController({ worker })
+    const events: SimulationControllerEvent[] = []
+    controller.subscribe((event) => events.push(event))
+    const malformed = {
+      ...makeSmallLaunchInput(),
+      settings: null,
+    } as unknown as SimulationLaunchInput
+    const result = await controller.launch(malformed)
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.validation.ready).toBe(false)
+      expect(
+        result.validation.issues.some(
+          (issue) =>
+            issue.code === 'INVALID_SETTINGS' && issue.field === 'settings',
+        ),
+      ).toBe(true)
+    }
+    expect(worker.sent).toHaveLength(0)
+    expect(controller.status).toBe('idle')
+    expect(events.some((event) => event.type === 'launchRejected')).toBe(true)
+    controller.dispose()
+  })
+
+  it('атомарно сбрасывает запуск на progress complete без повторной подготовки', async () => {
+    const worker = new ManualWorkerBridge({
+      maxInFlightSnapshots: 10,
+      maxPreparationStepsPerSlice: 1,
+      sliceBudgetMs: 0,
+    })
+    const controller = new SimulationController({ worker })
+    const base = makeSmallLaunchInput({ settings: { stepFrequencyHz: 10 } })
+    const input: SimulationLaunchInput = {
+      ...base,
+      period: {
+        start: '2026-05-01T09:00',
+        end: '2026-05-01T09:01',
+      },
+      schedule: {
+        ...base.schedule,
+        records: [base.schedule.records[0]!],
+      },
+    }
+    let resetPromise:
+      | ReturnType<SimulationController['reset']>
+      | undefined
+    let progressCompleteCount = 0
+    const stop = controller.subscribe((event) => {
+      if (
+        event.type === 'preparationProgress' &&
+        event.message.progress.phase === 'complete'
+      ) {
+        progressCompleteCount += 1
+        if (!resetPromise) resetPromise = controller.reset()
+      }
+    })
+    const launched = await controller.launch(input)
+    expect(launched.ok).toBe(true)
+    if (!launched.ok) return
+    worker.manualTimer.advance(0)
+    expect(progressCompleteCount).toBe(1)
+    expect(resetPromise).toBeDefined()
+    const resetResult = await resetPromise!
+    expect(resetResult).toMatchObject({ ok: true, status: 'paused' })
+    expect(controller.status).toBe('paused')
+    expect(controller.getState().error).toBeNull()
+    const snapshot = controller.getState().lastSnapshot!
+    expect(snapshot.status).toBe('paused')
+    expect(snapshot.step).toBe(0)
+    expect(snapshot.modelTimeMs).toBe(
+      tryParseLocalDateTime('2026-05-01T09:00'),
+    )
+    const runMessages = worker.received.filter(
+      (message) =>
+        'runId' in message && message.runId === launched.runId,
+    )
+    expect(
+      runMessages.some((message) => message.kind === 'error'),
+    ).toBe(false)
+    const prepared = runMessages.filter(
+      (message) => message.kind === 'prepared',
+    )
+    expect(prepared).toHaveLength(1)
+    expect(prepared[0]).toMatchObject({ status: 'paused' })
+    expect(
+      runMessages
+        .filter((message) => message.kind === 'snapshot')
+        .every(
+          (message) =>
+            message.kind === 'snapshot' &&
+            message.status === 'paused' &&
+            message.step === 0,
+        ),
+    ).toBe(true)
+
+    worker.manualTimer.advance(500)
+    await controller.requestSnapshot()
+    expect(controller.status).toBe('paused')
+    expect(controller.getState().lastSnapshot?.step).toBe(0)
+    expect(controller.getState().lastSnapshot?.status).toBe('paused')
+    stop()
     controller.dispose()
   })
 
