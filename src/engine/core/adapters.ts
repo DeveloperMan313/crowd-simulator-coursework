@@ -109,11 +109,13 @@ class NavigationSystemAdapter implements SimulationNavigationAdapter {
     startPosition: Vec2,
     agentRadiusM?: number,
   ): number | null {
-    return this.system.getRouteLength(
-      goalPointId,
-      { x: startPosition.x, y: startPosition.y },
-      agentRadiusM,
-    )
+    const point = { x: startPosition.x, y: startPosition.y }
+    // Фактический радиус передаётся третьим аргументом: он различает
+    // общий подход максимального диска и допустимость подхода агента.
+    if (agentRadiusM === undefined) {
+      return this.system.getRouteLength(goalPointId, point)
+    }
+    return this.system.getRouteLength(goalPointId, point, agentRadiusM)
   }
 
   resetCounters(): void {

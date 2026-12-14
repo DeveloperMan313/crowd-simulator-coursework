@@ -6,7 +6,10 @@ import {
   type SimulationStepObservation,
 } from './index'
 import { SimulationRun } from './simulation-run'
-import { createSimulationPhysics } from './adapters'
+import {
+  createSimulationPhysics,
+  prepareSimulationNavigation,
+} from './adapters'
 import {
   makeSmallApproachLaunchInput,
   makeSmallLaunchInput,
@@ -325,14 +328,52 @@ describe('ядро последовательного расчёта', () => {
 
     const startSmall = { x: 1, y: 4 }
     expect(small?.position).toEqual(startSmall)
+    expect(run.captureStateSnapshot().unreachableCount).toBe(1)
+    expect(run.captureStateSnapshot().unreachableAgentIds).toEqual([0])
+    expect(small?.status).toBe('unreachable')
     const beforeLarge = large!.position
     for (let index = 0; index < 20; index += 1) run.step()
     const after = run.captureStateSnapshot()
-    expect(after.unreachableCount).toBe(0)
+    expect(after.unreachableCount).toBe(1)
+    expect(after.unreachableAgentIds).toEqual([0])
     run.selectAgent('small')
-    expect(run.getSelectedAgentDetails()?.position).toEqual(startSmall)
+    const smallAfter = run.getSelectedAgentDetails()
+    expect(smallAfter?.position).toEqual(startSmall)
+    expect(smallAfter?.status).toBe('unreachable')
+    expect(smallAfter?.goalPointId).toBe('narrow-room')
+    expect(smallAfter?.route?.status).toBe('unreachable')
+    expect(smallAfter?.route?.reason).toBe(
+      'agent_too_small_for_common_approach',
+    )
     run.selectAgent('large')
     expect(run.getSelectedAgentDetails()?.position).not.toEqual(beforeLarge)
+  })
+
+  it('передаёт фактический радиус в getRouteLength адаптера навигации', () => {
+    const input = makeSmallApproachLaunchInput()
+    const iterator = prepareSimulationNavigation({
+      map: input.map,
+      activeParticipants: [{ radiusM: 0.8 }, { radiusM: 0.2 }],
+      goalPointIds: ['narrow-room'],
+      cellSizeM: 0.2,
+    })
+    let next = iterator.next()
+    while (!next.done) next = iterator.next()
+    const adapter = next.value
+    const start = { x: 1, y: 4 }
+
+    const smallRoute = adapter.getRoute('narrow-room', start, 0.2)
+    const largeRoute = adapter.getRoute('narrow-room', start, 0.8)
+    expect(smallRoute.status).toBe('unreachable')
+    expect(smallRoute.reason).toBe('agent_too_small_for_common_approach')
+    expect(largeRoute.status).toBe('ok')
+
+    const smallLength = adapter.getRouteLength('narrow-room', start, 0.2)
+    const largeLength = adapter.getRouteLength('narrow-room', start, 0.8)
+    const defaultLength = adapter.getRouteLength('narrow-room', start)
+    expect(smallLength).toBeNull()
+    expect(largeLength).toBeCloseTo(largeRoute.lengthM, 9)
+    expect(defaultLength).toBeCloseTo(largeLength!, 9)
   })
 
   it('выбрасывает RangeError подготовки при радиусе, не помещающемся в карту', () => {
