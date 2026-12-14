@@ -310,6 +310,10 @@ interface NormalizedEdgeState {
   intervals: EdgeInterval[]
 }
 
+function clonePoint(point: Vec2): Vec2 {
+  return { x: point.x, y: point.y }
+}
+
 function rawClosedEdges(vertices: readonly Vec2[]): GeometrySegment[] {
   const edges: GeometrySegment[] = []
   if (vertices.length < 2 || !vertices.every(isSupportedPoint)) return edges
@@ -317,7 +321,7 @@ function rawClosedEdges(vertices: readonly Vec2[]): GeometrySegment[] {
     const start = vertices[index]!
     const end = vertices[(index + 1) % vertices.length]!
     if (start.x === end.x && start.y === end.y) continue
-    edges.push({ start, end })
+    edges.push({ start: clonePoint(start), end: clonePoint(end) })
   }
   return edges
 }
@@ -333,7 +337,7 @@ function addEdgeSplit(edge: NormalizedEdgeState, point: Vec2): void {
   const distance = projectEdgeDistance(edge, point)
   if (!Number.isFinite(distance)) return
   if (distance <= edge.tolerance || distance >= edge.length - edge.tolerance) return
-  edge.splits.push({ distance, point })
+  edge.splits.push({ distance, point: clonePoint(point) })
 }
 
 function normalizeClosedEdges(edges: readonly GeometrySegment[]): GeometrySegment[] {
@@ -350,14 +354,14 @@ function normalizeClosedEdges(edges: readonly GeometrySegment[]): GeometrySegmen
     if (!Number.isFinite(ux) || !Number.isFinite(uy)) continue
     const stateIndex = states.length
     states.push({
-      segment: { start: segment.start, end: segment.end },
+      segment: { start: clonePoint(segment.start), end: clonePoint(segment.end) },
       length,
       ux,
       uy,
       tolerance: Math.max(GEOMETRY_EPSILON, length * 1e-12),
       splits: [
-        { distance: 0, point: segment.start },
-        { distance: length, point: segment.end },
+        { distance: 0, point: clonePoint(segment.start) },
+        { distance: length, point: clonePoint(segment.end) },
       ],
       intervals: [{ start: 0, end: length, index: stateIndex }],
     })
@@ -438,8 +442,8 @@ function normalizeClosedEdges(edges: readonly GeometrySegment[]): GeometrySegmen
       }
       if (coveringCount % 2 === 0 || firstCoveringIndex !== stateIndex) continue
       effective.push({
-        start: startSplit.point,
-        end: endSplit.point,
+        start: clonePoint(startSplit.point),
+        end: clonePoint(endSplit.point),
       })
     }
   }

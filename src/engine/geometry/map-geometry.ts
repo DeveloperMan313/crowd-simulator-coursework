@@ -122,7 +122,12 @@ function prepareObstacle(obstacle: MapObstacle): PreparedObstacle {
     const openSegments: GeometrySegment[] = []
     if (vertices.length >= 2) {
       for (let index = 0; index < vertices.length - 1; index += 1) {
-        openSegments.push({ start: vertices[index]!, end: vertices[index + 1]! })
+        const start = vertices[index]!
+        const end = vertices[index + 1]!
+        openSegments.push({
+          start: { x: start.x, y: start.y },
+          end: { x: end.x, y: end.y },
+        })
       }
     }
     segments = openSegments
@@ -283,7 +288,11 @@ export function distanceToObstacle(
   }
 
   const prepared = prepareObstacle(obstacle)
-  if (obstacle.closed && prepared.segments.length > 0 && isPointInFilledSegments(point, prepared.segments, tolerance)) {
+  if (
+    obstacle.closed &&
+    prepared.segments.length > 0 &&
+    isPointInFilledSegments(point, prepared.segments, tolerance)
+  ) {
     return 0
   }
   if (prepared.segments.length === 0) return Number.POSITIVE_INFINITY

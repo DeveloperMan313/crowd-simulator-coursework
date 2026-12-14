@@ -380,6 +380,74 @@ describe('геометрия карты и допустимость точек',
     }
   })
 
+  it('не зависит от ссылок на отсоединённые вершины при кэшировании', () => {
+    const openMap = makeMap({
+      obstacles: [
+        {
+          id: 'wall',
+          closed: false,
+          vertices: [
+            { x: 5, y: 10 },
+            { x: 15, y: 10 },
+          ],
+        },
+      ],
+      points: [{ id: 'door', name: 'Дверь', position: { x: 10, y: 10 } }],
+    })
+    const wall = openMap.obstacles[0]!
+    expect(checkPath(openMap, { x: 10, y: 8 }, { x: 10, y: 12 }, 0.25).reason).toBe('WALL')
+
+    const retired = wall.vertices
+    wall.vertices = retired.map((vertex) => ({ ...vertex }))
+    retired.forEach((vertex) => {
+      vertex.y = 18
+    })
+    expect(checkPath(openMap, { x: 10, y: 8 }, { x: 10, y: 12 }, 0.25).reason).toBe(
+      'WALL',
+    )
+    expect(isPathAllowed(openMap, { x: 10, y: 16 }, { x: 10, y: 20 }, 0.25)).toBe(true)
+    expect(validateMapGeometry(openMap).valid).toBe(false)
+    expect(
+      checkPath(MapSchema.parse(openMap), { x: 10, y: 8 }, { x: 10, y: 12 }, 0.25)
+        .reason,
+    ).toBe('WALL')
+
+    const closedMap = makeMap({
+      obstacles: [
+        {
+          id: 'square',
+          closed: true,
+          vertices: [
+            { x: 5, y: 5 },
+            { x: 10, y: 5 },
+            { x: 10, y: 10 },
+            { x: 5, y: 10 },
+          ],
+        },
+      ],
+    })
+    const closed = closedMap.obstacles[0]!
+    expect(isPointAllowed(closedMap, { x: 7, y: 7 })).toBe(false)
+    expect(isPointInFilledPolygon({ x: 7, y: 7 }, closed.vertices)).toBe(true)
+
+    const oldVertices = [...closed.vertices]
+    closed.vertices.splice(0, closed.vertices.length, ...closed.vertices.map((at) => ({ ...at })))
+    oldVertices.forEach((at) => {
+      at.x += 12
+    })
+    expect(checkPointPlacement(closedMap, { x: 7, y: 7 }).reason).toBe('OBSTACLE')
+    expect(isPointAllowed(closedMap, { x: 19, y: 7 })).toBe(true)
+    expect(isPointInFilledPolygon({ x: 7, y: 7 }, closed.vertices)).toBe(true)
+
+    closed.closed = false
+    expect(isPointAllowed(closedMap, { x: 7, y: 7 })).toBe(true)
+    expect(checkPointPlacement(closedMap, { x: 10, y: 7 }).reason).toBe('WALL')
+    closed.closed = true
+    expect(checkPointPlacement(closedMap, { x: 7, y: 7 }).reason).toBe('OBSTACLE')
+    closed.vertices.length = 2
+    expect(validateMapGeometry(closedMap).valid).toBe(false)
+  })
+
   it('сохраняет открытые стены и объединение разных заполненных контуров', () => {
     const map = makeMap({
       obstacles: [
