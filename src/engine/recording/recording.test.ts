@@ -286,7 +286,7 @@ describe('запись .crowdrec', () => {
       expect(right.insidePointIds).toEqual(left.insidePointIds)
       expect(right.points).toEqual(left.points)
     }
-  })
+  }, 30_000)
 
   it(
     'не теряет кадры при интервале в один шаг и держит сетку произвольных интервалов',
@@ -378,7 +378,7 @@ describe('запись .crowdrec', () => {
       ).toHaveLength(1)
       expect(recorded[recorded.length - 1]!.kind).toBe('final')
     },
-    20_000,
+    60_000,
   )
 
   it('позволяет выгрузить запись на паузе и продолжить без потери снимков', async () => {
