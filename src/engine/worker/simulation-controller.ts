@@ -219,7 +219,15 @@ export class SimulationController {
         validation: failedValidation('DISPOSED', 'Контроллер остановлен'),
       })
     }
-    const validation = validateSimulationLaunch(input)
+    let validation: SimulationLaunchValidation
+    try {
+      validation = validateSimulationLaunch(input)
+    } catch (error) {
+      validation = failedValidation(
+        'INVALID_DATA',
+        error instanceof Error ? error.message : String(error),
+      )
+    }
     if (!validation.ready) {
       this.state = { ...this.state, validation }
       this.emit({

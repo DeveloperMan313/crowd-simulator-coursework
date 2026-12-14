@@ -102,6 +102,33 @@ describe('проверка и снимок запуска', () => {
     ).toBe(true)
   })
 
+  it('отклоняет settings: null структурированно, без TypeError', () => {
+    const input = makeSmallLaunchInput()
+    const malformed = {
+      ...input,
+      settings: null,
+    } as unknown as SimulationLaunchInput
+    expect(() => validateSimulationLaunch(malformed)).not.toThrow()
+    const validation = validateSimulationLaunch(malformed)
+    expect(validation.ready).toBe(false)
+    expect(
+      validation.issues.some(
+        (issue) =>
+          issue.code === 'INVALID_SETTINGS' && issue.field === 'settings',
+      ),
+    ).toBe(true)
+    const result = createSimulationLaunchSnapshot(malformed)
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.validation.ready).toBe(false)
+      expect(
+        result.validation.issues.some(
+          (issue) => issue.code === 'INVALID_SETTINGS',
+        ),
+      ).toBe(true)
+    }
+  })
+
   it('берёт запас пути из расписания, а явная правка действует только на запуск', () => {
     const input = makeSmallLaunchInput()
     const snapshot = createSimulationLaunchSnapshot({

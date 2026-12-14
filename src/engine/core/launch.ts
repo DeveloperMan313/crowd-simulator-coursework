@@ -24,6 +24,10 @@ function cloneData<T>(value: T): T {
   return structuredClone(value)
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
 function findFrozenValue<T>(value: T): T {
   if (value && typeof value === 'object' && !Object.isFrozen(value)) {
     for (const key of Object.keys(value as Record<string, unknown>)) {
@@ -137,9 +141,10 @@ function parseLaunch(input: SimulationLaunchInput): {
 
   let settings: ModelSettings | null = null
   let appliedSettings: AppliedSimulationSettings | null = null
-  const rawSettings =
+  const rawSettings: unknown =
     input.settings === undefined ? {} : cloneData(input.settings)
-  const hasMarginOverride = rawSettings.pathTimeMargin !== undefined
+  const hasMarginOverride =
+    isRecord(rawSettings) && rawSettings.pathTimeMargin !== undefined
   const settingsResult = ModelSettingsSchema.safeParse(rawSettings)
   if (!settingsResult.success) {
     issueList.push(
