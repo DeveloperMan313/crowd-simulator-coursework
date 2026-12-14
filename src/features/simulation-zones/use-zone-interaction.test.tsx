@@ -1,4 +1,5 @@
 import { act, cleanup, renderHook } from '@testing-library/react'
+import { useLayoutEffect } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ZoneAnalyticsConfig } from '@/engine/analytics'
 import type { Vec2 } from '@/models/common'
@@ -393,6 +394,161 @@ describe('крючок интерактивной правки зон', () => {
     })
     expect(onUpdateZone).not.toHaveBeenCalled()
     expect(onCreateZone).not.toHaveBeenCalled()
+  })
+
+  it('не предлагает подтверждение при клике без движения по дробному и узкому маркеру', () => {
+    for (const rect of [
+      { x: 10.1, y: 0, width: 5.2, height: 2 },
+      { x: 0, y: 0, width: 0.0005, height: 2 },
+    ]) {
+      const zone = { ...zoneA, rect }
+      const onUpdateZone = vi.fn()
+      const { result, unmount } = renderHook(() =>
+        useZoneInteraction({
+          phase: 'paused',
+          zones: [zone],
+          selectedZoneId: 'zone-a',
+          mode: 'select',
+          view,
+          currentModelTimeMs: 5_000,
+          onSelectZone: vi.fn(),
+          onCreateZone: vi.fn(),
+          onUpdateZone,
+        }),
+      )
+      const seScreen = worldToScreen(
+        { x: rect.x + rect.width, y: rect.y + rect.height },
+        view.camera,
+        view.viewport,
+      )
+      const seWorld = { x: rect.x + rect.width, y: rect.y + rect.height }
+      act(() => {
+        result.current.toolHandlers.onPointerDown?.(
+          makeEvent(seWorld, { screen: seScreen }),
+        )
+        result.current.toolHandlers.onPointerUp?.(
+          makeEvent(seWorld, { screen: seScreen }),
+        )
+      })
+      expect(result.current.pendingAction).toBeNull()
+      expect(onUpdateZone).not.toHaveBeenCalled()
+      unmount()
+    }
+  })
+
+  it('не коммитит resize в layout-эффекте перехода paused → setup', () => {
+    const onUpdateZone = vi.fn()
+    let emitPointerUp = false
+    const { result, rerender } = renderHook(
+      ({ phase }: { phase: SimulationZonesPhase }) => {
+        const api = useZoneInteraction({
+          phase,
+          zones: [zoneA],
+          selectedZoneId: 'zone-a',
+          mode: 'select',
+          view,
+          currentModelTimeMs: 5_000,
+          onSelectZone: vi.fn(),
+          onCreateZone: vi.fn(),
+          onUpdateZone,
+        })
+        useLayoutEffect(() => {
+          if (phase === 'setup' && emitPointerUp) {
+            emitPointerUp = false
+            api.toolHandlers.onPointerUp?.(makeEvent({ x: 12, y: 8 }))
+          }
+        }, [phase, api.toolHandlers])
+        return api
+      },
+      { initialProps: { phase: 'paused' as SimulationZonesPhase } },
+    )
+    const seScreen = worldToScreen(
+      { x: 10, y: 5 },
+      view.camera,
+      view.viewport,
+    )
+    act(() => {
+      result.current.toolHandlers.onPointerDown?.(
+        makeEvent({ x: 10, y: 5 }, { screen: seScreen }),
+      )
+      result.current.toolHandlers.onPointerMove?.(
+        makeEvent({ x: 12, y: 8 }),
+      )
+    })
+    expect(result.current.resizePreview?.rect.width).toBe(12)
+    emitPointerUp = true
+    rerender({ phase: 'setup' })
+    expect(onUpdateZone).not.toHaveBeenCalled()
+    expect(result.current.pendingAction).toBeNull()
+    expect(result.current.resizePreview).toBeNull()
+  })
+
+  it('старые confirm/cancel после повторной паузы не применяют и не очищают новое действие', () => {
+    const onUpdateZone = vi.fn()
+    const { result, rerender } = renderHook(
+      ({ phase }: { phase: SimulationZonesPhase }) =>
+        useZoneInteraction({
+          phase,
+          zones: [zoneA],
+          selectedZoneId: 'zone-a',
+          mode: 'select',
+          view,
+          currentModelTimeMs: 5_000,
+          onSelectZone: vi.fn(),
+          onCreateZone: vi.fn(),
+          onUpdateZone,
+        }),
+      { initialProps: { phase: 'paused' as SimulationZonesPhase } },
+    )
+    const seScreen = worldToScreen(
+      { x: 10, y: 5 },
+      view.camera,
+      view.viewport,
+    )
+    act(() => {
+      drag(
+        result.current.toolHandlers,
+        { x: 10, y: 5 },
+        { x: 12, y: 8 },
+        seScreen,
+      )
+    })
+    expect(result.current.pendingAction?.zone.rect.width).toBe(12)
+    const oldConfirm = result.current.confirmPendingAction
+    const oldCancel = result.current.cancelPendingAction
+
+    rerender({ phase: 'running' })
+    rerender({ phase: 'paused' })
+    expect(result.current.pendingAction).toBeNull()
+
+    act(() => {
+      drag(
+        result.current.toolHandlers,
+        { x: 10, y: 5 },
+        { x: 13, y: 8 },
+        seScreen,
+      )
+    })
+    expect(result.current.pendingAction?.zone.rect.width).toBe(13)
+
+    act(() => {
+      oldConfirm()
+      oldCancel()
+    })
+    expect(onUpdateZone).not.toHaveBeenCalled()
+    expect(result.current.pendingAction?.zone.rect.width).toBe(13)
+
+    act(() => {
+      result.current.confirmPendingAction()
+    })
+    expect(onUpdateZone).toHaveBeenCalledTimes(1)
+    expect(onUpdateZone).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: 'zone-a',
+        rect: { x: 0, y: 0, width: 13, height: 8 },
+      }),
+      5_000,
+    )
   })
 
   it('во время движения не редактирует зоны и передаёт события базовым обработчикам', () => {

@@ -44,6 +44,12 @@ const PHASE_LABELS: Record<SimulationZonesPhase, string> = {
   completed: 'Расчёт завершён — только просмотр',
 }
 
+interface PendingZoneActionEntry {
+  readonly id: number
+  readonly action: ZonePendingAction
+  readonly phaseEpoch: number
+}
+
 function PanelSection({
   title,
   children,
@@ -164,10 +170,10 @@ export function ZonesPanel({
     selectedZone ? zoneToDraftFields(selectedZone) : EMPTY_FIELDS,
   )
   const [errors, setErrors] = useState<ZoneFieldErrors>({})
-  const [pendingState, setPendingState] = useState<{
-    readonly action: ZonePendingAction
-    readonly phaseEpoch: number
-  } | null>(null)
+  const [pendingState, setPendingState] =
+    useState<PendingZoneActionEntry | null>(null)
+  const pendingRef = useRef<PendingZoneActionEntry | null>(null)
+  const nextPendingIdRef = useRef(0)
 
   const phaseRef = useRef({ phase, epoch: 0 })
   if (phaseRef.current.phase !== phase) {
@@ -195,8 +201,33 @@ export function ZonesPanel({
     setErrors({})
   }, [selectedKey])
 
-  useEffect(() => {
+  const stagePendingAction = (
+    action: ZonePendingAction,
+    phaseEpoch: number,
+  ): void => {
+    const entry: PendingZoneActionEntry = {
+      id: nextPendingIdRef.current + 1,
+      action,
+      phaseEpoch,
+    }
+    nextPendingIdRef.current = entry.id
+    pendingRef.current = entry
+    setPendingState(entry)
+  }
+
+  const clearPendingAction = (expectedId?: number): boolean => {
+    const current = pendingRef.current
+    if (expectedId !== undefined && current?.id !== expectedId) return false
+    pendingRef.current = null
     setPendingState(null)
+    return true
+  }
+
+  useEffect(() => {
+    const entry = pendingRef.current
+    if (entry && entry.phaseEpoch !== phaseRef.current.epoch) {
+      clearPendingAction(entry.id)
+    }
   }, [phase])
 
   const setField = (key: ZoneFieldKey, value: string): void => {
@@ -211,11 +242,14 @@ export function ZonesPanel({
 
   const activePendingAction =
     pendingState &&
+    pendingState.id === pendingRef.current?.id &&
     pendingState.phaseEpoch === phaseRef.current.epoch &&
     editable &&
     requiresConfirmation
       ? pendingState.action
       : null
+  const boundPendingId =
+    activePendingAction && pendingState ? pendingState.id : null
 
   const handleSave = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault()
@@ -232,10 +266,10 @@ export function ZonesPanel({
     setErrors({})
     if (sameZoneConfig(config, selectedZone)) return
     if (zoneEditRequiresConfirmation(phaseRef.current.phase)) {
-      setPendingState({
-        action: { kind: 'update', zone: config },
-        phaseEpoch: phaseRef.current.epoch,
-      })
+      stagePendingAction(
+        { kind: 'update', zone: config },
+        phaseRef.current.epoch,
+      )
       return
     }
     void onUpdateZone(config, currentModelTimeMs)
@@ -250,36 +284,47 @@ export function ZonesPanel({
       return
     }
     if (zoneEditRequiresConfirmation(phaseRef.current.phase)) {
-      setPendingState({
-        action: { kind: 'delete', zone: selectedZone },
-        phaseEpoch: phaseRef.current.epoch,
-      })
+      stagePendingAction(
+        { kind: 'delete', zone: selectedZone },
+        phaseRef.current.epoch,
+      )
       return
     }
     void onDeleteZone(selectedZone.id, currentModelTimeMs)
   }
 
   const confirmPending = (): void => {
-    const action = activePendingAction
-    if (!action || busy) return
+    const expectedId = boundPendingId
+    if (expectedId === null || busy) return
+    const entry = pendingRef.current
+    if (!entry || entry.id !== expectedId) return
+    if (entry.phaseEpoch !== phaseRef.current.epoch) return
     const currentPhase = phaseRef.current.phase
     if (
       !canEditZonesInPhase(currentPhase) ||
       !zoneEditRequiresConfirmation(currentPhase)
     ) {
-      setPendingState(null)
       return
     }
-    setPendingState(null)
-    if (action.kind === 'delete') {
-      void onDeleteZone(action.zone.id, currentModelTimeMs)
+    if (!clearPendingAction(expectedId)) return
+    if (entry.action.kind === 'delete') {
+      void onDeleteZone(entry.action.zone.id, currentModelTimeMs)
       return
     }
-    if (action.kind === 'create') {
-      void onCreateZone?.(action.zone, currentModelTimeMs)
+    if (entry.action.kind === 'create') {
+      void onCreateZone?.(entry.action.zone, currentModelTimeMs)
       return
     }
-    void onUpdateZone(action.zone, currentModelTimeMs)
+    void onUpdateZone(entry.action.zone, currentModelTimeMs)
+  }
+
+  const cancelPending = (): void => {
+    const expectedId = boundPendingId
+    if (expectedId === null) return
+    const entry = pendingRef.current
+    if (!entry || entry.id !== expectedId) return
+    if (entry.phaseEpoch !== phaseRef.current.epoch) return
+    clearPendingAction(expectedId)
   }
 
   const handleExport = (): void => {
@@ -628,7 +673,7 @@ export function ZonesPanel({
         pending={activePendingAction}
         busy={busy}
         onConfirm={confirmPending}
-        onCancel={() => setPendingState(null)}
+        onCancel={cancelPending}
       />
     </aside>
   )

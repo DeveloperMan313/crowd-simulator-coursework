@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type {
   ZoneAnalyticsConfig,
   ZoneAnalyticsSummary,
@@ -25,6 +25,12 @@ export const DEFAULT_NEW_ZONE_OBSERVATION_WINDOW = Object.freeze({
   from: '0000-01-01T00:00',
   to: '0000-01-01T00:01',
 })
+
+interface PendingZoneActionEntry {
+  readonly id: number
+  readonly action: ZonePendingAction
+  readonly phaseEpoch: number
+}
 
 export interface UseZoneInteractionOptions {
   readonly phase: SimulationZonesPhase
@@ -75,10 +81,10 @@ export function useZoneInteraction(
   const [resizePreview, setResizePreview] = useState<ZoneResizePreview | null>(
     null,
   )
-  const [pendingState, setPendingState] = useState<{
-    readonly action: ZonePendingAction
-    readonly phaseEpoch: number
-  } | null>(null)
+  const [pendingState, setPendingState] =
+    useState<PendingZoneActionEntry | null>(null)
+  const pendingRef = useRef<PendingZoneActionEntry | null>(null)
+  const nextPendingIdRef = useRef(0)
 
   const optionsRef = useRef(options)
   optionsRef.current = options
@@ -97,6 +103,28 @@ export function useZoneInteraction(
     }
   }
 
+  const stagePendingAction = (
+    action: ZonePendingAction,
+    phaseEpoch: number,
+  ): void => {
+    const entry: PendingZoneActionEntry = {
+      id: nextPendingIdRef.current + 1,
+      action,
+      phaseEpoch,
+    }
+    nextPendingIdRef.current = entry.id
+    pendingRef.current = entry
+    setPendingState(entry)
+  }
+
+  const clearPendingAction = (expectedId?: number): boolean => {
+    const current = pendingRef.current
+    if (expectedId !== undefined && current?.id !== expectedId) return false
+    pendingRef.current = null
+    setPendingState(null)
+    return true
+  }
+
   const toolHandlers = useMemo(() => {
     const delegate: CanvasToolHandlers = {
       onPointerDown: (event) => baseRef.current?.onPointerDown?.(event),
@@ -111,6 +139,7 @@ export function useZoneInteraction(
       getMode: () => optionsRef.current.mode,
       getView: () => optionsRef.current.view,
       isEditable: () => canEditZonesInPhase(optionsRef.current.phase),
+      getPhaseGeneration: () => phaseRef.current.epoch,
       isPanActive: () => optionsRef.current.isPanActive?.() === true,
       onSelectZone: (zoneId) => optionsRef.current.onSelectZone(zoneId),
       onCreateRect: (rect) => {
@@ -130,10 +159,10 @@ export function useZoneInteraction(
               observationWindow: window,
             })
         if (zoneEditRequiresConfirmation(current.phase)) {
-          setPendingState({
-            action: { kind: 'create', zone: config },
-            phaseEpoch: phaseRef.current.epoch,
-          })
+          stagePendingAction(
+            { kind: 'create', zone: config },
+            phaseRef.current.epoch,
+          )
           return
         }
         void current.onCreateZone(config, current.currentModelTimeMs)
@@ -153,10 +182,10 @@ export function useZoneInteraction(
           },
         }
         if (zoneEditRequiresConfirmation(current.phase)) {
-          setPendingState({
-            action: { kind: 'update', zone: updated },
-            phaseEpoch: phaseRef.current.epoch,
-          })
+          stagePendingAction(
+            { kind: 'update', zone: updated },
+            phaseRef.current.epoch,
+          )
           return
         }
         void current.onUpdateZone(updated, current.currentModelTimeMs)
@@ -167,42 +196,59 @@ export function useZoneInteraction(
     })
   }, [])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     toolHandlers.cancelActiveInteraction()
     setDraftRect(null)
     setResizePreview(null)
-    setPendingState(null)
+    clearPendingAction()
   }, [phase, toolHandlers])
 
   const pendingAction =
     pendingState &&
+    pendingState.id === pendingRef.current?.id &&
     pendingState.phaseEpoch === phaseRef.current.epoch &&
     editable &&
     requiresConfirmation
       ? pendingState.action
       : null
+  const boundPendingId =
+    pendingAction && pendingState ? pendingState.id : null
 
   const confirmPendingAction = (): void => {
-    const action = pendingAction
-    if (!action || action.kind === 'delete') return
+    const expectedId = boundPendingId
+    if (expectedId === null) return
+    const entry = pendingRef.current
+    if (!entry || entry.id !== expectedId) return
+    if (entry.phaseEpoch !== phaseRef.current.epoch) return
     const current = optionsRef.current
     if (
       !canEditZonesInPhase(current.phase) ||
       !zoneEditRequiresConfirmation(current.phase)
     ) {
-      setPendingState(null)
       return
     }
-    setPendingState(null)
-    if (action.kind === 'create') {
-      void current.onCreateZone(action.zone, current.currentModelTimeMs)
+    if (entry.action.kind === 'delete') return
+    if (!clearPendingAction(expectedId)) return
+    if (entry.action.kind === 'create') {
+      void current.onCreateZone(
+        entry.action.zone,
+        current.currentModelTimeMs,
+      )
       return
     }
-    void current.onUpdateZone(action.zone, current.currentModelTimeMs)
+    void current.onUpdateZone(
+      entry.action.zone,
+      current.currentModelTimeMs,
+    )
   }
 
   const cancelPendingAction = (): void => {
-    setPendingState(null)
+    const expectedId = boundPendingId
+    if (expectedId === null) return
+    const entry = pendingRef.current
+    if (!entry || entry.id !== expectedId) return
+    if (entry.phaseEpoch !== phaseRef.current.epoch) return
+    clearPendingAction(expectedId)
   }
 
   return {
