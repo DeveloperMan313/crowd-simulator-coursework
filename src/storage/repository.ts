@@ -60,15 +60,24 @@ export type ReadListResult<T> =
   | { ok: true; entities: T[] }
   | { ok: false; entities: T[]; diagnostics: StorageDiagnostic[] }
 
-export interface ImportOptions {
-  /** Без явного решения при совпадении ID импорт не пишет данные. */
-  conflict?: 'replace' | 'cancel'
-  /**
-   * Снимок существующей записи, который был показан пользователю при решении
-   * о замене. null означает подтверждённое отсутствие записи после удаления.
-   */
-  expectedExisting?: StoredEntity | null
-}
+export type ImportOptions =
+  | {
+      /** Без явного решения при совпадении ID импорт не пишет данные. */
+      conflict?: undefined
+      expectedExisting?: undefined
+    }
+  | {
+      conflict: 'cancel'
+      expectedExisting?: undefined
+    }
+  | {
+      conflict: 'replace'
+      /**
+       * Снимок существующей записи, который был показан пользователю при решении
+       * о замене. Явный null означает подтверждённое отсутствие записи после удаления.
+       */
+      expectedExisting: StoredEntity | null
+    }
 
 export type ImportConflictReason = 'exists' | 'changed' | 'deleted'
 
@@ -221,8 +230,6 @@ function parseStoredRecord<T extends { id: string }>(
 }
 
 export class LocalRepository {
-  private readonly conflictSnapshots = new Map<string, StoredEntity | null>()
-
   constructor(readonly db: CrowdSimulatorDatabase) {}
 
   private async readOne<T extends { id: string }>(
@@ -412,18 +419,12 @@ export class LocalRepository {
     }
   }
 
-  private conflictSnapshotKey(document: ExchangeDocument): string {
-    const entity = document.data as StoredEntity
-    return `${document.kind}:${entity.id}:${stableStringify(entity)}`
-  }
-
   private async importParsedDocument(
     document: ExchangeDocument,
     options: ImportOptions,
   ): Promise<ImportResult> {
     const table = this.tableFor(document.kind)
     const entity = document.data as StoredEntity
-    const snapshotKey = this.conflictSnapshotKey(document)
 
     if (document.kind === 'map') {
       const geometry = validateMapGeometry(document.data)
@@ -473,16 +474,8 @@ export class LocalRepository {
         async (): Promise<TransactionOutcome> => {
           const current = (await table.get(entity.id)) as StoredEntity | undefined
 
-          let expected: StoredEntity | null | undefined
-          if (Object.prototype.hasOwnProperty.call(options, 'expectedExisting')) {
-            expected = options.expectedExisting ?? null
-          } else if (this.conflictSnapshots.has(snapshotKey)) {
-            expected = this.conflictSnapshots.get(snapshotKey) ?? null
-          }
-
           if (options.conflict === undefined) {
             if (current !== undefined) {
-              this.conflictSnapshots.set(snapshotKey, current)
               return { status: 'conflict', existing: current, reason: 'exists' }
             }
             await table.put(entity)
@@ -494,22 +487,19 @@ export class LocalRepository {
           }
 
           // options.conflict === 'replace'
+          const expected = Object.prototype.hasOwnProperty.call(options, 'expectedExisting')
+            ? (options as { expectedExisting?: StoredEntity | null }).expectedExisting
+            : undefined
+
           if (expected === undefined) {
             if (current !== undefined) {
-              this.conflictSnapshots.set(snapshotKey, current)
               return { status: 'conflict', existing: current, reason: 'exists' }
             }
-            await table.put(entity)
-            const diagnostics = await this.collectDiagnosticsAfterImport(
-              document.kind,
-              entity.id,
-            )
-            return { status: 'imported', diagnostics }
+            return { status: 'conflict', existing: null, reason: 'deleted' }
           }
 
           if (expected === null) {
             if (current !== undefined) {
-              this.conflictSnapshots.set(snapshotKey, current)
               return { status: 'conflict', existing: current, reason: 'changed' }
             }
             await table.put(entity)
@@ -521,12 +511,10 @@ export class LocalRepository {
           }
 
           if (current === undefined) {
-            this.conflictSnapshots.set(snapshotKey, null)
             return { status: 'conflict', existing: null, reason: 'deleted' }
           }
 
           if (!snapshotsEqual(current, expected)) {
-            this.conflictSnapshots.set(snapshotKey, current)
             return { status: 'conflict', existing: current, reason: 'changed' }
           }
 
@@ -561,7 +549,6 @@ export class LocalRepository {
       }
     }
 
-    this.conflictSnapshots.delete(snapshotKey)
     return {
       status: 'imported',
       document,

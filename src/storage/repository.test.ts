@@ -13,7 +13,7 @@ import {
   validateScheduleContext,
 } from '@/models/validation'
 import { createDatabase, type CrowdSimulatorDatabase } from './db'
-import { LocalRepository, StorageCorruptionError } from './repository'
+import { LocalRepository, StorageCorruptionError, type ImportOptions } from './repository'
 import {
   GROUP_ID,
   MAP_ID,
@@ -181,7 +181,10 @@ describe('IndexedDB через Dexie', () => {
     expect(await repo.getMap(MAP_ID)).toEqual(originalMap)
     expect(await repo.getSchedule(SCHEDULE_ID)).toEqual(schedule)
 
-    const replaced = await repo.importJson(replacementJson, { conflict: 'replace' })
+    const replaced = await repo.importJson(replacementJson, {
+      conflict: 'replace',
+      expectedExisting: originalMap,
+    })
     expect(replaced.status).toBe('imported')
     if (replaced.status === 'imported') {
       expect(replaced.diagnostics.map((item) => item.code)).toContain('MISSING_DESTINATION_POINT')
@@ -278,14 +281,18 @@ describe('IndexedDB через Dexie', () => {
 
   it('после замены группы с меньшим составом сохраняет расписание и сообщает о нехватке участников', async () => {
     const { repo } = newRepository()
-    await repo.saveGroup(makeGroup())
+    const originalGroup = makeGroup()
+    await repo.saveGroup(originalGroup)
     await repo.saveSchedule(makeSchedule({ count: 3 }))
 
     const smallGroup = makeGroup({ memberCount: 1 })
     const json = serializeExchangeDocument(createGroupDocument(smallGroup))
     const conflict = await repo.importJson(json)
     expect(conflict.status).toBe('conflict')
-    const result = await repo.importJson(json, { conflict: 'replace' })
+    const result = await repo.importJson(json, {
+      conflict: 'replace',
+      expectedExisting: originalGroup,
+    })
 
     expect(result.status).toBe('imported')
     if (result.status === 'imported') {
@@ -376,7 +383,10 @@ describe('IndexedDB через Dexie', () => {
 
     const badDate = makeSchedule()
     badDate.experiment.start = '2026-02-30T10:00'
-    const badDateResult = await repo.importJson(makeDocumentJson(badDate), { conflict: 'replace' })
+    const badDateResult = await repo.importJson(makeDocumentJson(badDate), {
+      conflict: 'replace',
+      expectedExisting: original,
+    })
     expect(badDateResult.status).toBe('rejected')
     if (badDateResult.status === 'rejected') {
       expect(badDateResult.error.code).toBe('INVALID_FORMAT')
@@ -384,7 +394,10 @@ describe('IndexedDB через Dexie', () => {
 
     const badTime = makeSchedule()
     badTime.records[0]!.interval.start = '25:00'
-    const badTimeResult = await repo.importJson(makeDocumentJson(badTime), { conflict: 'replace' })
+    const badTimeResult = await repo.importJson(makeDocumentJson(badTime), {
+      conflict: 'replace',
+      expectedExisting: original,
+    })
     expect(badTimeResult.status).toBe('rejected')
     if (badTimeResult.status === 'rejected') {
       expect(badTimeResult.error.code).toBe('INVALID_FORMAT')
@@ -455,7 +468,10 @@ describe('IndexedDB через Dexie', () => {
       .spyOn(prototype, 'collectDiagnosticsAfterImport')
       .mockRejectedValueOnce(new Error('Сбой диагностики при замене'))
     try {
-      const replaced = await repo.importJson(replacementJson, { conflict: 'replace' })
+      const replaced = await repo.importJson(replacementJson, {
+        conflict: 'replace',
+        expectedExisting: original,
+      })
       expect(replaced.status).toBe('rejected')
       if (replaced.status === 'rejected') {
         expect(replaced.error.code).toBe('DIAGNOSTICS_FAILED')
@@ -516,7 +532,10 @@ describe('IndexedDB через Dexie', () => {
     expect(await first.repo.getMap(MAP_ID)).toEqual(elsewhere)
 
     await second.repo.deleteMap(MAP_ID)
-    const deleted = await first.repo.importJson(incomingJson, { conflict: 'replace' })
+    const deleted = await first.repo.importJson(incomingJson, {
+      conflict: 'replace',
+      expectedExisting: elsewhere,
+    })
     expect(deleted.status).toBe('conflict')
     if (deleted.status === 'conflict') {
       expect(deleted.reason).toBe('deleted')
@@ -526,9 +545,142 @@ describe('IndexedDB через Dexie', () => {
 
     const confirmAfterDelete = await first.repo.importJson(incomingJson, {
       conflict: 'replace',
+      expectedExisting: null,
     })
     expect(confirmAfterDelete.status).toBe('imported')
     expect((await first.repo.getMap(MAP_ID))?.name).toBe('Incoming')
+  })
+
+  it('не разрешает замену без явного expectedExisting даже при отсутствии записи', async () => {
+    const { repo } = newRepository()
+    const original = makeMap()
+    await repo.saveMap(original)
+    const incoming = makeMap()
+    incoming.name = 'Incoming'
+    const incomingJson = makeDocumentJson(incoming)
+
+    const conflict = await repo.importJson(incomingJson)
+    expect(conflict.status).toBe('conflict')
+    if (conflict.status === 'conflict') expect(conflict.existing).toEqual(original)
+
+    const missing = await repo.importJson(
+      incomingJson,
+      { conflict: 'replace' } as unknown as ImportOptions,
+    )
+    expect(missing.status).toBe('conflict')
+    if (missing.status === 'conflict') {
+      expect(missing.reason).toBe('exists')
+      expect(missing.existing).toEqual(original)
+    }
+    expect(await repo.getMap(MAP_ID)).toEqual(original)
+
+    await repo.deleteMap(MAP_ID)
+    const missingDeleted = await repo.importJson(
+      incomingJson,
+      { conflict: 'replace' } as unknown as ImportOptions,
+    )
+    expect(missingDeleted.status).toBe('conflict')
+    if (missingDeleted.status === 'conflict') {
+      expect(missingDeleted.reason).toBe('deleted')
+      expect(missingDeleted.existing).toBeNull()
+    }
+    expect(await repo.getMap(MAP_ID)).toBeUndefined()
+  })
+
+  it('два старых подтверждения не затирают изменение и не восстанавливают удалённую запись', async () => {
+    const name = uniqueDbName('stale-confirm-two-connections')
+    const first = newRepository(name)
+    const second = newRepository(name)
+
+    const original = makeMap()
+    await first.repo.saveMap(original)
+    const incoming = makeMap()
+    incoming.name = 'Incoming'
+    const incomingJson = makeDocumentJson(incoming)
+
+    const [conflictOne, conflictTwo] = await Promise.all([
+      first.repo.importJson(incomingJson),
+      second.repo.importJson(incomingJson),
+    ])
+    expect(conflictOne.status).toBe('conflict')
+    expect(conflictTwo.status).toBe('conflict')
+
+    const elsewhere = makeMap()
+    elsewhere.name = 'Saved elsewhere'
+    await second.repo.saveMap(elsewhere)
+
+    const changedResults = await Promise.all([
+      first.repo.importJson(incomingJson, {
+        conflict: 'replace',
+        expectedExisting: original,
+      }),
+      first.repo.importJson(incomingJson, {
+        conflict: 'replace',
+        expectedExisting: original,
+      }),
+    ])
+    for (const result of changedResults) {
+      expect(result.status).toBe('conflict')
+      if (result.status === 'conflict') {
+        expect(result.reason).toBe('changed')
+        expect(result.existing).toEqual(elsewhere)
+      }
+    }
+    expect(await first.repo.getMap(MAP_ID)).toEqual(elsewhere)
+    expect(await second.repo.getMap(MAP_ID)).toEqual(elsewhere)
+
+    await second.repo.deleteMap(MAP_ID)
+    const deletedResults = await Promise.all([
+      first.repo.importJson(incomingJson, {
+        conflict: 'replace',
+        expectedExisting: original,
+      }),
+      first.repo.importJson(incomingJson, {
+        conflict: 'replace',
+        expectedExisting: original,
+      }),
+    ])
+    for (const result of deletedResults) {
+      expect(result.status).toBe('conflict')
+      if (result.status === 'conflict') {
+        expect(result.reason).toBe('deleted')
+        expect(result.existing).toBeNull()
+      }
+    }
+    expect(await first.repo.getMap(MAP_ID)).toBeUndefined()
+    expect(await second.repo.getMap(MAP_ID)).toBeUndefined()
+  })
+
+  it('позднее подтверждение после успешной замены и удаления не восстанавливает запись', async () => {
+    const name = uniqueDbName('late-confirm-after-delete')
+    const first = newRepository(name)
+    const second = newRepository(name)
+
+    const original = makeMap()
+    await first.repo.saveMap(original)
+    const incoming = makeMap()
+    incoming.name = 'Incoming'
+    const incomingJson = makeDocumentJson(incoming)
+
+    const replaced = await first.repo.importJson(incomingJson, {
+      conflict: 'replace',
+      expectedExisting: original,
+    })
+    expect(replaced.status).toBe('imported')
+    expect(await second.repo.getMap(MAP_ID)).toEqual(incoming)
+
+    await second.repo.deleteMap(MAP_ID)
+    const lateConfirm = await first.repo.importJson(incomingJson, {
+      conflict: 'replace',
+      expectedExisting: original,
+    })
+    expect(lateConfirm.status).toBe('conflict')
+    if (lateConfirm.status === 'conflict') {
+      expect(lateConfirm.reason).toBe('deleted')
+      expect(lateConfirm.existing).toBeNull()
+    }
+    expect(await first.repo.getMap(MAP_ID)).toBeUndefined()
+    expect(await second.repo.getMap(MAP_ID)).toBeUndefined()
   })
 
   it('экспортирует аналитику без записи и замены в IndexedDB', async () => {
