@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   createSimulationLaunchSnapshot,
+  DEFAULT_RECORDING_INTERVAL_SECONDS,
   SIMULATION_SPEEDS,
   validateSimulationLaunch,
   type SimulationLaunchInput,
@@ -51,10 +52,11 @@ import {
   conflictReasonMessage,
   createDefaultSimulationRepository,
   downloadAnalyticsJson,
+  downloadRecordingFile,
   loadSimulationData,
   parseSimulationImportJson,
-  saveSimulationSetup,
   simulationAnalyticsFileName,
+  simulationRecordingFileName,
 } from './simulation-documents'
 import {
   createDefaultSettingsDraft,
@@ -78,6 +80,11 @@ export interface UseSimulationWorkspaceOptions {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : 'неизвестная ошибка'
+}
+
+function parseRecordingIntervalInput(value: string): number {
+  if (value.trim() === '') return Number.NaN
+  return Number(value)
 }
 
 function sameZoneConfig(a: ZoneAnalyticsConfig, b: ZoneAnalyticsConfig): boolean {
@@ -123,6 +130,9 @@ export function useSimulationWorkspace(
     createDefaultSettingsDraft(DEFAULT_PATH_TIME_MARGIN),
   )
   const [renderEnabled, setRenderEnabled] = useState(true)
+  const [recordingIntervalDraft, setRecordingIntervalDraft] = useState(
+    String(DEFAULT_RECORDING_INTERVAL_SECONDS),
+  )
   const [setupZones, setSetupZones] = useState<readonly ZoneAnalyticsConfig[]>(
     [],
   )
@@ -233,6 +243,10 @@ export function useSimulationWorkspace(
     () => parseModelSettingsDraft(settingsDraft),
     [settingsDraft],
   )
+  const recordingIntervalSeconds = useMemo(
+    () => parseRecordingIntervalInput(recordingIntervalDraft),
+    [recordingIntervalDraft],
+  )
 
   const launchInput = useMemo<SimulationLaunchInput | null>(() => {
     if (!selectedMap || !selectedSchedule) return null
@@ -243,6 +257,7 @@ export function useSimulationWorkspace(
       period: { start: periodStart, end: periodEnd },
       settings: parsedSettings,
       renderEnabled,
+      recordingIntervalSeconds,
       zones: setupZones,
     }
   }, [
@@ -253,6 +268,7 @@ export function useSimulationWorkspace(
     periodEnd,
     parsedSettings,
     renderEnabled,
+    recordingIntervalSeconds,
     setupZones,
   ])
 
@@ -350,6 +366,10 @@ export function useSimulationWorkspace(
   const analyticsModelTimeMs = activeSession
     ? (analyticsView?.modelTimeMs ?? modelTimeMs)
     : modelTimeMs
+  const recordingIntervalApplied =
+    activeSession?.recordingIntervalSeconds ??
+    controllerState?.recordingIntervalSeconds ??
+    DEFAULT_RECORDING_INTERVAL_SECONDS
   const canLaunch = Boolean(
     controller &&
       launchInput &&
@@ -425,6 +445,11 @@ export function useSimulationWorkspace(
   const setRenderEnabledSafe = useCallback((enabled: boolean) => {
     if (activeSessionRef.current) return
     setRenderEnabled(enabled)
+  }, [])
+
+  const updateRecordingInterval = useCallback((value: string) => {
+    if (activeSessionRef.current) return
+    setRecordingIntervalDraft(value)
   }, [])
 
   const upsertSetupZone = useCallback((config: ZoneAnalyticsConfig) => {
@@ -547,6 +572,79 @@ export function useSimulationWorkspace(
     },
     [controller, controllerRef, status, refreshState, removeSetupZone],
   )
+
+  const exportRecordingFile = useCallback(
+    async (): Promise<
+      | {
+          readonly ok: true
+          readonly fileName: string
+          readonly snapshotCount: number
+          readonly intervalSeconds: number
+          readonly finalized: boolean
+        }
+      | { readonly ok: false; readonly message: string }
+    > => {
+      const activeController = controllerRef.current
+      const session = activeSessionRef.current
+      if (!activeController || !session) {
+        return { ok: false, message: 'Нет активного эксперимента' }
+      }
+      try {
+        const result = await activeController.exportRecording()
+        if (!mountedRef.current || controllerRef.current !== activeController) {
+          return { ok: false, message: 'Контроллер эксперимента остановлен' }
+        }
+        if (!result.ok) {
+          return {
+            ok: false,
+            message:
+              result.message ??
+              'Экспорт записи доступен на паузе или после завершения',
+          }
+        }
+        const fileName = simulationRecordingFileName(session.schedule.id)
+        try {
+          downloadRecordingFile(fileName, result.bytes)
+        } catch (error) {
+          return {
+            ok: false,
+            message: `Не удалось скачать файл записи: ${errorMessage(error)}`,
+          }
+        }
+        return {
+          ok: true,
+          fileName,
+          snapshotCount: result.snapshotCount,
+          intervalSeconds: result.intervalSeconds,
+          finalized: result.finalized,
+        }
+      } catch (error) {
+        return {
+          ok: false,
+          message: `Не удалось экспортировать запись: ${errorMessage(error)}`,
+        }
+      }
+    },
+    [controllerRef],
+  )
+
+  const downloadCurrentRecording = useCallback(async (): Promise<void> => {
+    setActionPending('recording')
+    try {
+      const outcome = await exportRecordingFile()
+      if (!mountedRef.current) return
+      if (!outcome.ok) {
+        setNotice({ tone: 'error', message: outcome.message })
+        return
+      }
+      setNotice({
+        tone: 'success',
+        message: `Запись .crowdrec сохранена: ${outcome.fileName} (${outcome.snapshotCount} снимков, интервал ${outcome.intervalSeconds} с, ${outcome.finalized ? 'финальная' : 'промежуточная'})`,
+      })
+    } finally {
+      if (mountedRef.current) setActionPending(null)
+    }
+  }, [exportRecordingFile])
 
   const exportAnalytics = useCallback(async (): Promise<void> => {
     const activeController = controllerRef.current
@@ -808,6 +906,9 @@ export function useSimulationWorkspace(
       settings: launchInput.settings,
       renderEnabled: session.renderEnabled,
       ...(session.zones !== undefined ? { zones: session.zones } : {}),
+      ...(session.recordingIntervalSeconds !== undefined
+        ? { recordingIntervalSeconds: session.recordingIntervalSeconds }
+        : {}),
     }
 
     setActionPending('launch')
@@ -952,26 +1053,36 @@ export function useSimulationWorkspace(
   }, [])
 
   const cancelReset = useCallback(() => {
-    if (actionPending === 'reset') return
+    if (actionPending === 'reset' || actionPending === 'recording-reset') {
+      return
+    }
     setResetDialogOpen(false)
     setResetSaveError(null)
     setResetSavedMessage(null)
   }, [actionPending])
 
-  const saveBeforeReset = useCallback(() => {
-    const session = activeSessionRef.current
-    if (!session) return
-    try {
-      const fileName = saveSimulationSetup(session, liveSnapshot)
-      setResetSaveError(null)
-      setResetSavedMessage(`Настройки запуска сохранены в файл ${fileName}`)
-    } catch (error) {
-      setResetSavedMessage(null)
-      setResetSaveError(
-        `Не удалось сохранить настройки: ${errorMessage(error)}. Сброс не выполнен.`,
-      )
+  const saveBeforeReset = useCallback(async (): Promise<void> => {
+    if (actionPending === 'reset' || actionPending === 'recording-reset') {
+      return
     }
-  }, [liveSnapshot])
+    if (!activeSessionRef.current) return
+    setActionPending('recording-reset')
+    try {
+      const outcome = await exportRecordingFile()
+      if (!mountedRef.current) return
+      if (!outcome.ok) {
+        setResetSavedMessage(null)
+        setResetSaveError(`${outcome.message}. Эксперимент не сброшен.`)
+        return
+      }
+      setResetSaveError(null)
+      setResetSavedMessage(
+        `Запись .crowdrec сохранена: ${outcome.fileName} (${outcome.snapshotCount} снимков, интервал ${outcome.intervalSeconds} с, ${outcome.finalized ? 'финальная' : 'промежуточная'})`,
+      )
+    } finally {
+      if (mountedRef.current) setActionPending(null)
+    }
+  }, [actionPending, exportRecordingFile])
 
   const confirmReset = useCallback(async (): Promise<void> => {
     const session = activeSessionRef.current
@@ -1182,6 +1293,10 @@ export function useSimulationWorkspace(
     periodEnd,
     settingsDraft,
     renderEnabled,
+    recordingIntervalDraft,
+    recordingIntervalSeconds,
+    recordingIntervalApplied,
+    updateRecordingInterval,
     zones,
     zoneSummaries,
     zonesPhase,
@@ -1203,6 +1318,7 @@ export function useSimulationWorkspace(
     wrapCanvasToolHandlers,
     analyticsModelTimeMs,
     exportAnalytics,
+    downloadCurrentRecording,
     validation,
     missingGroupIds,
     launchInput,

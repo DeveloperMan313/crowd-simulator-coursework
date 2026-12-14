@@ -80,18 +80,22 @@ export function SimulationImportConflictDialog({
 interface ResetDialogProps {
   readonly open: boolean
   readonly busy: boolean
+  readonly savingRecording: boolean
+  readonly canSaveRecording: boolean
   readonly statusLabel: string
   readonly modelTimeLabel: string
   readonly saveError: string | null
   readonly savedMessage: string | null
-  readonly onSave: () => void
-  readonly onConfirm: () => void
+  readonly onSave: () => void | Promise<void>
+  readonly onConfirm: () => void | Promise<void>
   readonly onCancel: () => void
 }
 
 export function SimulationResetDialog({
   open,
   busy,
+  savingRecording,
+  canSaveRecording,
   statusLabel,
   modelTimeLabel,
   saveError,
@@ -100,6 +104,7 @@ export function SimulationResetDialog({
   onConfirm,
   onCancel,
 }: ResetDialogProps) {
+  const controlsDisabled = busy || savingRecording
   return (
     <ModalDialog
       open={open}
@@ -117,10 +122,17 @@ export function SimulationResetDialog({
       testId="reset-confirm-dialog"
     >
       <p className="text-xs text-muted-foreground">
-        Перед сбросом можно скачать JSON с зафиксированными исходными данными,
-        применёнными параметрами и текущим модельным временем. Отмена сохраняет
-        эксперимент без изменений; ошибка сохранения не выполняет сброс.
+        Перед сбросом можно скачать реальную запись эксперимента .crowdrec с
+        постоянной записью и текущими снимками. Скачивание доступно на паузе или
+        после завершения. Отмена сохраняет эксперимент без изменений; сбой
+        экспорта не выполняет сброс.
       </p>
+      {!canSaveRecording && (
+        <p className="text-xs text-muted-foreground">
+          Чтобы сохранить запись перед сбросом, поставьте расчёт на паузу или
+          дождитесь завершения периода.
+        </p>
+      )}
       {savedMessage && (
         <p
           role="status"
@@ -144,7 +156,7 @@ export function SimulationResetDialog({
           type="button"
           size="sm"
           variant="outline"
-          disabled={busy}
+          disabled={controlsDisabled}
           onClick={onCancel}
         >
           Отмена
@@ -153,17 +165,22 @@ export function SimulationResetDialog({
           type="button"
           size="sm"
           variant="secondary"
-          disabled={busy}
-          onClick={onSave}
+          disabled={controlsDisabled || !canSaveRecording}
+          title={
+            canSaveRecording
+              ? 'Скачать запись .crowdrec'
+              : 'Доступно на паузе или после завершения'
+          }
+          onClick={() => void onSave()}
         >
-          Сохранить настройки JSON
+          {savingRecording ? 'Сохранение записи…' : 'Сохранить запись .crowdrec'}
         </Button>
         <Button
           type="button"
           size="sm"
           variant="destructive"
-          disabled={busy}
-          onClick={onConfirm}
+          disabled={controlsDisabled}
+          onClick={() => void onConfirm()}
         >
           Сбросить
         </Button>

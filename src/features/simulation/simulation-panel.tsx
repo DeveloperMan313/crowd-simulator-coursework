@@ -87,6 +87,8 @@ export function SimulationPanel({
     modelStep,
     notice,
     preparationProgress,
+    recordingIntervalApplied,
+    recordingIntervalDraft,
     renderEnabled,
     schedulesForMap,
     selectedMap,
@@ -112,13 +114,17 @@ export function SimulationPanel({
     const issue = issues.find((item) => item.field === field)
     return issue ? issue.message : null
   }
-  const analyticsExportAvailable =
+  const recordingIntervalError =
+    fieldIssue('recordingIntervalSeconds') ??
+    (fieldIssue('settings.recordingIntervalSeconds') ?? null)
+  const recordingExportAvailable =
     activeSession !== null && (status === 'paused' || status === 'completed')
-  const analyticsExportDisabled =
-    !analyticsExportAvailable ||
+  const recordingExportDisabled =
+    !recordingExportAvailable ||
     actionPending !== null ||
     busy ||
     !controller
+  const analyticsExportDisabled = recordingExportDisabled
   const generalIssues = issues.filter(
     (issue) =>
       !issue.field ||
@@ -408,6 +414,41 @@ export function SimulationPanel({
             точек карты; глобальные значения по умолчанию 500 чел. и 2 чел/с
             используются только при создании точки.
           </p>
+        </PanelSection>
+
+        <PanelSection title="Запись эксперимента">
+          <Field
+            label="Интервал снимков записи, с"
+            error={recordingIntervalError}
+          >
+            <input
+              aria-label="Интервал снимков записи, с"
+              aria-invalid={Boolean(recordingIntervalError)}
+              className={inputClass}
+              type="number"
+              min="0"
+              step="any"
+              value={recordingIntervalDraft}
+              onChange={(event) =>
+                workspace.updateRecordingInterval(event.target.value)
+              }
+              disabled={configLocked}
+            />
+          </Field>
+          <p className="text-[10px] text-muted-foreground">
+            Постоянная запись .crowdrec ведётся в ходе расчёта независимо от
+            отрисовки; интервал задаётся в секундах модельного времени и не
+            меняется при смене скорости. Скачивание доступно на паузе или после
+            завершения.
+          </p>
+          {activeSession && (
+            <p
+              data-testid="simulation-recording-info"
+              className="text-[10px] text-muted-foreground"
+            >
+              Применённый интервал записи: {recordingIntervalApplied} с модели.
+            </p>
+          )}
         </PanelSection>
       </fieldset>
 
@@ -703,9 +744,26 @@ export function SimulationPanel({
                 className="space-y-1.5 rounded-md border bg-muted/30 p-2 text-[10px] text-muted-foreground"
               >
                 <div className="font-medium text-foreground">
-                  Результаты аналитики
+                  Результаты и запись
                 </div>
                 <div className="flex flex-wrap gap-1.5">
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="secondary"
+                    data-testid="simulation-recording-download"
+                    onClick={() => void workspace.downloadCurrentRecording()}
+                    disabled={recordingExportDisabled}
+                    title={
+                      recordingExportAvailable
+                        ? 'Скачать .crowdrec'
+                        : 'Скачивание записи доступно на паузе или после завершения'
+                    }
+                  >
+                    {actionPending === 'recording'
+                      ? 'Сохранение записи…'
+                      : 'Скачать запись .crowdrec'}
+                  </Button>
                   <Button
                     type="button"
                     size="xs"
@@ -714,7 +772,7 @@ export function SimulationPanel({
                     onClick={() => void workspace.exportAnalytics()}
                     disabled={analyticsExportDisabled}
                     title={
-                      analyticsExportAvailable
+                      recordingExportAvailable
                         ? 'Экспортировать аналитику JSON'
                         : 'Экспорт аналитики доступен на паузе или после завершения'
                     }
@@ -724,9 +782,16 @@ export function SimulationPanel({
                       : 'Экспортировать аналитику JSON'}
                   </Button>
                 </div>
-                <div data-testid="simulation-zone-count">
-                  Зон аналитики в запуске: {workspace.zones.length}
+                <div>
+                  Запись ведётся постоянно с интервалом{' '}
+                  {recordingIntervalApplied} с модели.
                 </div>
+                {activeSession && (
+                  <div data-testid="simulation-zone-count">
+                    Зон аналитики в запуске: {workspace.zones.length} ·
+                    интервал записи {recordingIntervalApplied} с
+                  </div>
+                )}
               </div>
             )}
 

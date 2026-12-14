@@ -17,10 +17,13 @@ export {
   type ScheduleMembersInput,
 } from './simulation-agents'
 export {
-  createSimulationSetupDocument,
+  downloadAnalyticsJson,
+  downloadBinaryFile,
+  downloadRecordingFile,
   loadSimulationData,
   parseSimulationImportJson,
-  saveSimulationSetup,
+  simulationAnalyticsFileName,
+  simulationRecordingFileName,
   type StoredSimulationData,
 } from './simulation-documents'
 export {

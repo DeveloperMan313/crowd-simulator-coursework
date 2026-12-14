@@ -49,6 +49,9 @@ export function SimulationWorkspace({
     !workspace.activeSession.renderEnabled
   const zonesEditable =
     workspace.zonesPhase === 'setup' || workspace.zonesPhase === 'paused'
+  const recordingExportAvailable =
+    workspace.activeSession !== null &&
+    (workspace.status === 'paused' || workspace.status === 'completed')
 
   useEffect(() => {
     if (workspace.status !== 'paused') setShowPausedSnapshot(false)
@@ -205,6 +208,8 @@ export function SimulationWorkspace({
       <SimulationResetDialog
         open={workspace.resetDialogOpen}
         busy={workspace.actionPending === 'reset' || workspace.busy}
+        savingRecording={workspace.actionPending === 'recording-reset'}
+        canSaveRecording={recordingExportAvailable}
         statusLabel={statusLabel}
         modelTimeLabel={workspace.modelTimeLabel}
         saveError={workspace.resetSaveError}

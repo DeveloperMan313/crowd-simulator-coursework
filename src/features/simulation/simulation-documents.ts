@@ -1,5 +1,3 @@
-import type { SimulationLaunchSnapshot } from '@/engine/core'
-import type { SnapshotMessage } from '@/engine/worker'
 import { triggerJsonDownload } from '@/features/group-editor/group-document-adapter'
 import { parseMapImportJson } from '@/features/map-editor-ui/map-document-adapter'
 import { parseScheduleImportJson } from '@/features/schedule-editor/schedule-document-adapter'
@@ -106,67 +104,49 @@ export function existingDocumentLabel(
   return existing.name ? `${existing.name} · ${existing.id}` : existing.id
 }
 
-export function simulationSetupFileName(scheduleId: string): string {
-  const safe = scheduleId.replace(/[^A-Za-z0-9_-]/g, '_')
-  return `simulation-setup-${safe}.json`
-}
-
-export interface SimulationSetupDocument {
-  readonly kind: 'simulation-setup'
-  readonly version: 1
-  readonly data: {
-    readonly map: MapEntity
-    readonly schedule: ScheduleEntity
-    readonly groups: readonly GroupEntity[]
-    readonly period: SimulationLaunchSnapshot['period']
-    readonly appliedSettings: SimulationLaunchSnapshot['appliedSettings']
-    readonly renderEnabled: boolean
-    readonly modelTimeMs: number | null
-    readonly step: number | null
-  }
-}
-
-export function createSimulationSetupDocument(
-  session: SimulationLaunchSnapshot,
-  snapshot: SnapshotMessage | null,
-): { document: SimulationSetupDocument; json: string; fileName: string } {
-  const document: SimulationSetupDocument = {
-    kind: 'simulation-setup',
-    version: 1,
-    data: {
-      map: session.map,
-      schedule: session.schedule,
-      groups: session.groups,
-      period: session.period,
-      appliedSettings: session.appliedSettings,
-      renderEnabled: session.renderEnabled,
-      modelTimeMs: snapshot?.modelTimeMs ?? null,
-      step: snapshot?.step ?? null,
-    },
-  }
-  return {
-    document,
-    json: JSON.stringify(document, null, 2),
-    fileName: simulationSetupFileName(session.schedule.id),
-  }
-}
-
-export function saveSimulationSetup(
-  session: SimulationLaunchSnapshot,
-  snapshot: SnapshotMessage | null,
-): string {
-  const { json, fileName } = createSimulationSetupDocument(session, snapshot)
-  triggerJsonDownload(fileName, json)
-  return fileName
-}
-
 function sanitizeFileNamePart(value: string): string {
   const safe = value.replace(/[^A-Za-z0-9_-]/g, '_')
   return safe.length > 0 ? safe : 'simulation'
 }
 
+export function simulationRecordingFileName(scheduleId: string): string {
+  return `recording-${sanitizeFileNamePart(scheduleId)}.crowdrec`
+}
+
 export function simulationAnalyticsFileName(scheduleId: string): string {
   return `analytics-${sanitizeFileNamePart(scheduleId)}.json`
+}
+
+/** Реальное скачивание бинарного файла через Blob/objectURL. */
+export function downloadBinaryFile(
+  fileName: string,
+  bytes: ArrayBuffer,
+  mimeType: string,
+): void {
+  if (
+    typeof document === 'undefined' ||
+    typeof URL === 'undefined' ||
+    typeof URL.createObjectURL !== 'function'
+  ) {
+    throw new Error('Скачивание файла недоступно в текущем окружении')
+  }
+  const blob = new Blob([bytes], { type: mimeType })
+  const url = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = fileName
+  anchor.style.display = 'none'
+  document.body.appendChild(anchor)
+  anchor.click()
+  anchor.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 0)
+}
+
+export function downloadRecordingFile(
+  fileName: string,
+  bytes: ArrayBuffer,
+): void {
+  downloadBinaryFile(fileName, bytes, 'application/octet-stream')
 }
 
 export function downloadAnalyticsJson(fileName: string, json: string): void {

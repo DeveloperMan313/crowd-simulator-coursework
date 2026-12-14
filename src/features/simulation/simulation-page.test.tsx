@@ -772,7 +772,7 @@ describe('страница /simulation', () => {
     window.dispatchEvent(unloadActive)
     expect(unloadActive.defaultPrevented).toBe(true)
     expect(
-      within(resetDialog).getByText(/Перед сбросом можно скачать JSON/),
+      within(resetDialog).getByText(/Перед сбросом можно скачать реальную запись/),
     ).toBeInTheDocument()
     fireEvent.click(within(resetDialog).getByRole('button', { name: 'Отмена' }))
     await waitFor(() =>
@@ -804,11 +804,13 @@ describe('страница /simulation', () => {
     const saveDialog = screen.getByTestId('reset-confirm-dialog')
     fireEvent.click(
       within(saveDialog).getByRole('button', {
-        name: 'Сохранить настройки JSON',
+        name: 'Сохранить запись .crowdrec',
       }),
     )
-    expect(screen.getByTestId('reset-save-status')).toHaveTextContent(
-      'simulation-setup-schedule-1.json',
+    await waitFor(() =>
+      expect(screen.getByTestId('reset-save-status')).toHaveTextContent(
+        'recording-schedule-1.crowdrec',
+      ),
     )
     expect(createObjectUrl).toHaveBeenCalled()
     expect(anchorClick).toHaveBeenCalled()
@@ -1007,6 +1009,20 @@ describe('страница /simulation', () => {
       'data-unreachable-goals',
       '0',
     )
+
+    const completedDownload = installDownloadStub()
+    expect(screen.getByTestId('simulation-analytics-export')).toBeEnabled()
+    fireEvent.click(screen.getByTestId('simulation-recording-download'))
+    await waitFor(() =>
+      expect(screen.getByTestId('simulation-notice')).toHaveTextContent(
+        'recording-schedule-1.crowdrec',
+      ),
+    )
+    expect(completedDownload.blobs.length).toBeGreaterThan(0)
+    expect(completedDownload.blobs[0]!.size).toBeGreaterThan(0)
+    expect(completedDownload.anchors.at(-1)?.download).toBe(
+      'recording-schedule-1.crowdrec',
+    )
   }, 40000)
 
   it('создаёт зоны, экспортирует аналитику, правит зону на паузе с подтверждением и сохраняет остальные метрики', async () => {
@@ -1054,7 +1070,7 @@ describe('страница /simulation', () => {
           message,
         ): message is {
           kind: 'launch'
-          input: { zones: unknown[] }
+          input: { zones: unknown[]; recordingIntervalSeconds: number }
         } =>
           typeof message === 'object' &&
           message !== null &&
@@ -1062,6 +1078,7 @@ describe('страница /simulation', () => {
           message.kind === 'launch',
       )!
       expect(launchMessage.input.zones).toHaveLength(2)
+      expect(launchMessage.input.recordingIntervalSeconds).toBe(1)
 
       await advanceTimer(worker, 0)
       await waitFor(() =>
@@ -1216,6 +1233,152 @@ describe('страница /simulation', () => {
     } finally {
       restoreLayout()
     }
+  }, 40000)
+
+  it('пишет .crowdrec с заданным интервалом, скачивает запись и не сбрасывает эксперимент при сбое экспорта', async () => {
+    await seedData()
+    render(<SimulationPage createController={createTestControllerFactory()} />)
+    await chooseMapAndSchedule()
+    fireEvent.change(screen.getByLabelText('Частота шагов, Гц'), {
+      target: { value: '1' },
+    })
+    fireEvent.change(screen.getByLabelText('Интервал снимков записи, с'), {
+      target: { value: '0' },
+    })
+    await waitFor(() =>
+      expect(screen.getByTestId('simulation-launch-button')).toBeDisabled(),
+    )
+    expect(
+      screen.getByLabelText('Интервал снимков записи, с'),
+    ).toHaveAttribute('aria-invalid', 'true')
+    fireEvent.change(screen.getByLabelText('Интервал снимков записи, с'), {
+      target: { value: '0.5' },
+    })
+    await waitFor(() =>
+      expect(screen.getByTestId('simulation-launch-button')).toBeEnabled(),
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Запустить' }))
+    await waitFor(() =>
+      expect(screen.getByTestId('simulation-status')).toHaveAttribute(
+        'data-status',
+        'preparing',
+      ),
+    )
+    const worker = trackedWorkers[0]!
+    const launchMessage = worker.posted.find(
+      (
+        message,
+      ): message is {
+        kind: 'launch'
+        input: { recordingIntervalSeconds: number }
+      } =>
+        typeof message === 'object' &&
+        message !== null &&
+        'kind' in message &&
+        message.kind === 'launch',
+    )!
+    expect(launchMessage.input.recordingIntervalSeconds).toBe(0.5)
+
+    await advanceTimer(worker, 0)
+    await waitFor(() =>
+      expect(screen.getByTestId('simulation-status')).toHaveAttribute(
+        'data-status',
+        'running',
+      ),
+    )
+    await advanceTimer(worker, 1000)
+    await waitFor(() =>
+      expect(screen.getByTestId('simulation-time')).toHaveAttribute(
+        'data-step',
+        '1',
+      ),
+    )
+    fireEvent.click(screen.getByTestId('simulation-pause-button'))
+    await waitFor(() =>
+      expect(screen.getByTestId('simulation-status')).toHaveAttribute(
+        'data-status',
+        'paused',
+      ),
+    )
+    expect(screen.getByTestId('simulation-recording-info')).toHaveTextContent(
+      '0.5',
+    )
+
+    const download = installDownloadStub()
+    fireEvent.click(screen.getByTestId('simulation-recording-download'))
+    await waitFor(() =>
+      expect(screen.getByTestId('simulation-notice')).toHaveTextContent(
+        'recording-schedule-1.crowdrec',
+      ),
+    )
+    expect(download.blobs).toHaveLength(1)
+    expect(download.blobs[0]!.size).toBeGreaterThan(50)
+    expect(download.blobs[0]!.type).toBe('application/octet-stream')
+    expect(download.anchors.at(-1)?.download).toBe(
+      'recording-schedule-1.crowdrec',
+    )
+
+    fireEvent.click(screen.getByTestId('simulation-reset-button'))
+    const dialog = await screen.findByTestId('reset-confirm-dialog')
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true,
+      value: vi.fn(() => {
+        throw new Error('disk full')
+      }),
+    })
+    fireEvent.click(
+      within(dialog).getByRole('button', {
+        name: 'Сохранить запись .crowdrec',
+      }),
+    )
+    await waitFor(() =>
+      expect(screen.getByTestId('reset-save-error')).toHaveTextContent(
+        'Эксперимент не сброшен',
+      ),
+    )
+    expect(screen.getByTestId('simulation-status')).toHaveAttribute(
+      'data-status',
+      'paused',
+    )
+    expect(screen.getByTestId('reset-confirm-dialog')).toBeInTheDocument()
+
+    const retryDownload = installDownloadStub()
+    fireEvent.click(
+      within(dialog).getByRole('button', {
+        name: 'Сохранить запись .crowdrec',
+      }),
+    )
+    await waitFor(() =>
+      expect(screen.getByTestId('reset-save-status')).toHaveTextContent(
+        'recording-schedule-1.crowdrec',
+      ),
+    )
+    expect(retryDownload.blobs).toHaveLength(1)
+    expect(screen.getByTestId('simulation-status')).toHaveAttribute(
+      'data-status',
+      'paused',
+    )
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Отмена' }))
+    await waitFor(() =>
+      expect(screen.queryByTestId('reset-confirm-dialog')).toBeNull(),
+    )
+    expect(screen.getByTestId('simulation-status')).toHaveAttribute(
+      'data-status',
+      'paused',
+    )
+
+    fireEvent.click(screen.getByTestId('simulation-reset-button'))
+    const resetAgain = await screen.findByTestId('reset-confirm-dialog')
+    fireEvent.click(
+      within(resetAgain).getByRole('button', { name: 'Сбросить' }),
+    )
+    await waitFor(() =>
+      expect(screen.getByTestId('simulation-status')).toHaveAttribute(
+        'data-status',
+        'idle',
+      ),
+    )
+    expect(screen.getByLabelText('Сохранённые карты')).toBeEnabled()
   }, 40000)
 
   it('требует подтверждения актуального снимка при конфликте импорта', async () => {
