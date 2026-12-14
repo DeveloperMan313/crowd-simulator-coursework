@@ -5,7 +5,9 @@ import type { MapEditorOptions } from './types'
 
 /** Минимальная часть Zustand-хранилища, нужная редактору карт. */
 export interface MapEditorZustandStore {
-  getState(): Pick<EditorState, 'maps' | 'updateMapDraft'>
+  getState(): Pick<EditorState, 'maps' | 'updateMapDraft'> & {
+    mapsGeneration?: number
+  }
   subscribe(listener: () => void): () => void
 }
 
@@ -24,6 +26,7 @@ export function createZustandMapEditorBinding(
       store.getState().updateMapDraft(() => map)
     },
     isDirty: () => store.getState().maps.dirty,
+    getGeneration: () => store.getState().mapsGeneration,
   }
 }
 

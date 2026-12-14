@@ -24,8 +24,6 @@ import {
 import { hitTestMap } from './hit-test'
 import { measureSelection, type ObstacleMeasurement } from './measurement'
 import {
-  DOUBLE_CLICK_DISTANCE_PIXELS,
-  DOUBLE_CLICK_INTERVAL_MS,
   DEFAULT_GRID_STEP_METERS,
   DEFAULT_HIT_TOLERANCE_PIXELS,
   type MapEditorDragState,
@@ -47,6 +45,17 @@ export interface MapEditorBinding {
   getMap(): MapEntity | null
   setMap(map: MapEntity): void
   isDirty?(): boolean
+  /**
+   * Поколение слота: меняется при явном открытии, сбросе или закрытии.
+   * Позволяет отличить повторное открытие тех же данных от сохранения в том же слоте.
+   */
+  getGeneration?(): number | undefined
+}
+
+type PointerCaptureElement = EventTarget & {
+  setPointerCapture?: (pointerId: number) => void
+  hasPointerCapture?: (pointerId: number) => boolean
+  releasePointerCapture?: (pointerId: number) => void
 }
 
 export interface MapEditorSnapshot {
@@ -77,12 +86,6 @@ interface DragSession {
   startMap: MapEntity
 }
 
-interface ClickRecord {
-  time: number
-  screenX: number
-  screenY: number
-}
-
 let fallbackIdCounter = 0
 
 function defaultGenerateId(prefix: string, existingIds: ReadonlySet<string>): string {
@@ -105,9 +108,23 @@ function cloneMap(map: MapEntity): MapEntity {
   return structuredClone(map)
 }
 
+function canonicalizeJson(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalizeJson)
+  if (value !== null && typeof value === 'object') {
+    const record = value as Record<string, unknown>
+    const result: Record<string, unknown> = {}
+    for (const key of Object.keys(record).sort()) {
+      result[key] = canonicalizeJson(record[key])
+    }
+    return result
+  }
+  return value
+}
+
+/** Сравнение содержимого карты без зависимости от порядка ключей. */
 function mapsEqual(a: MapEntity, b: MapEntity): boolean {
   if (a === b) return true
-  return JSON.stringify(a) === JSON.stringify(b)
+  return JSON.stringify(canonicalizeJson(a)) === JSON.stringify(canonicalizeJson(b))
 }
 
 function isEditableTarget(target: EventTarget | null | undefined): boolean {
@@ -164,14 +181,64 @@ export class MapEditorController {
   private currentViewZoom: number
   private currentDrag: DragSession | null = null
   private currentIssue: MapEditorIssue | null = null
-  private lastObstacleClick: ClickRecord | null = null
+
+  private obstacleDoubleClickTarget: EventTarget | null = null
+  private dragCaptureElement: PointerCaptureElement | null = null
+  private dragCapturePointerId: number | null = null
+  private dragWindowListenersAttached = false
 
   private lastObservedMap: MapEntity | null = null
+  private lastObservedGeneration: number | undefined
   private lastWrittenMap: MapEntity | null = null
   private cachedValidationMap: MapEntity | null = null
   private cachedValidation: MapValidationReport | null = null
 
   readonly toolHandlers: CanvasToolHandlers
+
+  private readonly handleNativeDoubleClick = (event: Event): void => {
+    if ((event as MouseEvent).defaultPrevented) return
+    if (this.currentMode !== 'create-obstacle') return
+    if (this.handleDoubleClick()) event.preventDefault?.()
+  }
+
+  private readonly handleDragWindowBlur = (): void => {
+    if (this.currentDrag) this.cancelDrag()
+  }
+
+  private readonly handleDragVisibilityChange = (): void => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      if (this.currentDrag) this.cancelDrag()
+    }
+  }
+
+  private readonly handleDragWindowPointerUp = (event: PointerEvent): void => {
+    const drag = this.currentDrag
+    if (!drag) return
+    if (drag.pointerId !== null && drag.pointerId !== event.pointerId) return
+    if (event.button !== 0) return
+    this.endDrag()
+  }
+
+  private readonly handleDragWindowPointerCancel = (event: PointerEvent): void => {
+    const drag = this.currentDrag
+    if (!drag) return
+    if (drag.pointerId !== null && drag.pointerId !== event.pointerId) return
+    this.cancelDrag()
+  }
+
+  private readonly handleDragLostPointerCapture = (event: Event): void => {
+    const drag = this.currentDrag
+    if (!drag) return
+    const pointerId = (event as PointerEvent).pointerId
+    if (
+      typeof pointerId === 'number' &&
+      this.dragCapturePointerId !== null &&
+      pointerId !== this.dragCapturePointerId
+    ) {
+      return
+    }
+    this.cancelDrag()
+  }
 
   constructor(binding: MapEditorBinding, options: MapEditorOptions = {}) {
     this.binding = binding
@@ -187,6 +254,7 @@ export class MapEditorController {
     const initialMap = this.binding.getMap()
     this.lastObservedMap = initialMap
     this.lastWrittenMap = initialMap
+    this.lastObservedGeneration = this.binding.getGeneration?.()
 
     this.toolHandlers = {
       onPointerDown: (event) => this.handlePointerDown(event),
@@ -366,12 +434,12 @@ export class MapEditorController {
     if (this.currentDrag) this.cancelDrag()
     const value = closed ?? this.closedSetting
     this.closedSetting = value
+    this.detachObstacleDoubleClickListener()
     this.currentMode = 'create-obstacle'
     this.currentObstacleDraft = { closed: value, vertices: [] }
     this.currentPointTool = null
     this.currentSelection = null
     this.currentIssue = null
-    this.lastObstacleClick = null
     this.notify()
   }
 
@@ -405,7 +473,6 @@ export class MapEditorController {
     if (this.currentMode !== 'create-obstacle' || !this.currentObstacleDraft) {
       return 'none'
     }
-    this.lastObstacleClick = null
     if (this.currentObstacleDraft.vertices.length === 0) {
       this.cancelObstacleDraft()
       return 'cancelled'
@@ -417,6 +484,28 @@ export class MapEditorController {
     this.clearIssueSilently()
     this.notify()
     return 'removed'
+  }
+
+  /**
+   * Завершает черновик по реальному браузерному событию dblclick.
+   * Второй pointerdown двойного щелчка уже добавил вершину, поэтому
+   * совпадающие хвостовые вершины схлопываются до одной.
+   */
+  handleDoubleClick = (): boolean => {
+    this.synchronize()
+    const draft = this.currentObstacleDraft
+    if (this.currentMode !== 'create-obstacle' || !draft) return false
+    let vertices = draft.vertices
+    while (vertices.length >= 2) {
+      const last = vertices[vertices.length - 1]!
+      const previous = vertices[vertices.length - 2]!
+      if (!samePoint(last, previous)) break
+      vertices = vertices.slice(0, -1)
+    }
+    if (vertices.length !== draft.vertices.length) {
+      this.currentObstacleDraft = { ...draft, vertices }
+    }
+    return this.finishObstacleDraft()
   }
 
   finishObstacleDraft = (): boolean => {
@@ -460,7 +549,7 @@ export class MapEditorController {
     this.currentObstacleDraft = null
     this.currentPointTool = null
     this.currentSelection = { kind: 'obstacle', obstacleId: id, vertexIndex: null }
-    this.lastObstacleClick = null
+    this.detachObstacleDoubleClickListener()
     this.commitMapChange(next)
     return true
   }
@@ -473,7 +562,7 @@ export class MapEditorController {
     this.currentMode = 'select'
     this.currentObstacleDraft = null
     this.currentPointTool = null
-    this.lastObstacleClick = null
+    this.detachObstacleDoubleClickListener()
     this.clearIssueSilently()
     this.notify()
     return true
@@ -494,7 +583,7 @@ export class MapEditorController {
     this.currentPointTool = { name: parsed.data }
     this.currentObstacleDraft = null
     this.currentSelection = null
-    this.lastObstacleClick = null
+    this.detachObstacleDoubleClickListener()
     this.clearIssueSilently()
     this.notify()
     return true
@@ -546,7 +635,7 @@ export class MapEditorController {
     this.currentMode = 'select'
     this.currentPointTool = null
     this.currentSelection = { kind: 'point', pointId: id }
-    this.lastObstacleClick = null
+    this.detachObstacleDoubleClickListener()
     this.commitMapChange(next)
     return { ok: true, point }
   }
@@ -679,6 +768,7 @@ export class MapEditorController {
     }
     this.currentSelection = selection
     this.currentIssue = null
+    this.attachDragWindowListeners()
     this.notify()
     return true
   }
@@ -791,6 +881,7 @@ export class MapEditorController {
       this.futureMaps = []
     }
     this.currentDrag = null
+    this.detachDragDom()
     this.currentIssue = null
     this.pruneSelection(current)
     this.notify()
@@ -807,6 +898,7 @@ export class MapEditorController {
       this.writeMap(cloneMap(drag.startMap))
     }
     this.currentDrag = null
+    this.detachDragDom()
     this.currentIssue = null
     this.pruneSelection(this.binding.getMap())
     this.notify()
@@ -815,6 +907,7 @@ export class MapEditorController {
 
   deleteSelected = (): boolean => {
     this.synchronize()
+    if (this.currentDrag) return false
     const selection = this.currentSelection
     if (!selection) return false
     if (selection.kind === 'point') {
@@ -828,6 +921,7 @@ export class MapEditorController {
 
   deletePoint = (pointId: string): boolean => {
     this.synchronize()
+    if (this.currentDrag) return false
     const map = this.map
     if (!map) return false
     if (!map.points.some((point) => point.id === pointId)) return false
@@ -844,6 +938,7 @@ export class MapEditorController {
 
   deleteObstacle = (obstacleId: string): boolean => {
     this.synchronize()
+    if (this.currentDrag) return false
     const map = this.map
     if (!map) return false
     if (!map.obstacles.some((obstacle) => obstacle.id === obstacleId)) return false
@@ -863,6 +958,7 @@ export class MapEditorController {
 
   deleteObstacleVertex = (obstacleId: string, vertexIndex: number): boolean => {
     this.synchronize()
+    if (this.currentDrag) return false
     const map = this.map
     if (!map) return false
     const obstacle = map.obstacles.find((item) => item.id === obstacleId)
@@ -911,6 +1007,7 @@ export class MapEditorController {
     options: { shiftKey?: boolean } = {},
   ): boolean => {
     this.synchronize()
+    if (this.currentDrag) return false
     const map = this.map
     if (!map || !isFinitePoint(world)) return false
     const obstacle = map.obstacles.find((item) => item.id === obstacleId)
@@ -1155,7 +1252,6 @@ export class MapEditorController {
     const restored = cloneMap(previous)
     this.writeMap(restored)
     this.currentIssue = null
-    this.lastObstacleClick = null
     this.pruneSelection(restored)
     this.notify()
     return true
@@ -1171,7 +1267,6 @@ export class MapEditorController {
     const restored = cloneMap(next)
     this.writeMap(restored)
     this.currentIssue = null
-    this.lastObstacleClick = null
     this.pruneSelection(restored)
     this.notify()
     return true
@@ -1240,7 +1335,7 @@ export class MapEditorController {
     }
 
     if (key === 'Delete' || key === 'Backspace') {
-      if (!this.currentSelection) return false
+      if (!this.currentSelection || this.currentDrag) return false
       event.preventDefault?.()
       this.deleteSelected()
       return true
@@ -1257,27 +1352,10 @@ export class MapEditorController {
         return
       }
       if (event.button !== 0) return
-      const rawTime = event.originalEvent?.timeStamp
-      const time =
-        typeof rawTime === 'number' && Number.isFinite(rawTime) ? rawTime : Date.now()
-      const detail = (event.originalEvent as { detail?: number } | undefined)?.detail
-      const last = this.lastObstacleClick
-      const isDouble =
-        (typeof detail === 'number' && detail >= 2) ||
-        (last !== null &&
-          Math.abs(time - last.time) <= DOUBLE_CLICK_INTERVAL_MS &&
-          Math.hypot(event.screen.x - last.screenX, event.screen.y - last.screenY) <=
-            DOUBLE_CLICK_DISTANCE_PIXELS)
-      if (isDouble) {
-        this.lastObstacleClick = null
-        this.finishObstacleDraft()
-        return
-      }
-      this.lastObstacleClick = {
-        time,
-        screenX: event.screen.x,
-        screenY: event.screen.y,
-      }
+      const original = event.originalEvent as
+        | (PointerEvent & { currentTarget?: EventTarget | null })
+        | undefined
+      this.attachObstacleDoubleClickListener(original?.currentTarget ?? null)
       this.addObstacleVertex(event.world, { shiftKey: event.shiftKey })
       return
     }
@@ -1300,7 +1378,12 @@ export class MapEditorController {
         : hit.kind === 'point'
           ? { kind: 'point', pointId: hit.pointId }
           : { kind: 'obstacle', obstacleId: hit.obstacleId }
-    this.beginDrag(target, event.world, { pointerId: event.pointerId })
+    if (this.beginDrag(target, event.world, { pointerId: event.pointerId })) {
+      const original = event.originalEvent as
+        | (PointerEvent & { currentTarget?: EventTarget | null })
+        | undefined
+      this.attachDragPointerCapture(original?.currentTarget ?? null, event.pointerId)
+    }
   }
 
   private handlePointerMove(event: CanvasPointerEvent): void {
@@ -1308,6 +1391,10 @@ export class MapEditorController {
     const drag = this.currentDrag
     if (!drag) return
     if (drag.pointerId !== null && drag.pointerId !== event.pointerId) return
+    if (event.buttons === 0) {
+      this.endDrag()
+      return
+    }
     this.updateDrag(event.world, { shiftKey: event.shiftKey })
   }
 
@@ -1317,6 +1404,7 @@ export class MapEditorController {
     if (!drag) return
     if (drag.pointerId !== null && drag.pointerId !== event.pointerId) return
     if (event.button !== 0) return
+    this.updateDrag(event.world, { shiftKey: event.shiftKey })
     this.endDrag()
   }
 
@@ -1326,6 +1414,92 @@ export class MapEditorController {
     if (!drag) return
     if (drag.pointerId !== null && drag.pointerId !== event.pointerId) return
     this.cancelDrag()
+  }
+
+  private attachObstacleDoubleClickListener(target: EventTarget | null): void {
+    if (!target || typeof target.addEventListener !== 'function') return
+    if (this.obstacleDoubleClickTarget === target) return
+    this.detachObstacleDoubleClickListener()
+    this.obstacleDoubleClickTarget = target
+    target.addEventListener('dblclick', this.handleNativeDoubleClick)
+  }
+
+  private detachObstacleDoubleClickListener(): void {
+    const target = this.obstacleDoubleClickTarget
+    if (!target) return
+    this.obstacleDoubleClickTarget = null
+    target.removeEventListener('dblclick', this.handleNativeDoubleClick)
+  }
+
+  private attachDragPointerCapture(target: EventTarget | null, pointerId: number): void {
+    this.detachDragCaptureElement()
+    if (target) {
+      const element = target as PointerCaptureElement
+      this.dragCaptureElement = element
+      element.addEventListener('lostpointercapture', this.handleDragLostPointerCapture)
+      if (typeof element.setPointerCapture === 'function') {
+        try {
+          element.setPointerCapture(pointerId)
+        } catch {
+          // Синтетические события и тестовая среда могут не поддерживать захват.
+        }
+      }
+    }
+    this.dragCapturePointerId = pointerId
+  }
+
+  private detachDragCaptureElement(): void {
+    const element = this.dragCaptureElement
+    const pointerId = this.dragCapturePointerId
+    this.dragCaptureElement = null
+    this.dragCapturePointerId = null
+    if (!element) return
+    element.removeEventListener('lostpointercapture', this.handleDragLostPointerCapture)
+    if (
+      pointerId !== null &&
+      typeof element.hasPointerCapture === 'function' &&
+      typeof element.releasePointerCapture === 'function'
+    ) {
+      try {
+        if (element.hasPointerCapture(pointerId)) {
+          element.releasePointerCapture(pointerId)
+        }
+      } catch {
+        // Захват мог быть уже потерян браузером.
+      }
+    }
+  }
+
+  private attachDragWindowListeners(): void {
+    if (this.dragWindowListenersAttached) return
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+      return
+    }
+    this.dragWindowListenersAttached = true
+    window.addEventListener('blur', this.handleDragWindowBlur)
+    window.addEventListener('pointerup', this.handleDragWindowPointerUp)
+    window.addEventListener('pointercancel', this.handleDragWindowPointerCancel)
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.handleDragVisibilityChange)
+    }
+  }
+
+  private detachDragWindowListeners(): void {
+    if (!this.dragWindowListenersAttached) return
+    this.dragWindowListenersAttached = false
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('blur', this.handleDragWindowBlur)
+      window.removeEventListener('pointerup', this.handleDragWindowPointerUp)
+      window.removeEventListener('pointercancel', this.handleDragWindowPointerCancel)
+    }
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.handleDragVisibilityChange)
+    }
+  }
+
+  private detachDragDom(): void {
+    this.detachDragWindowListeners()
+    this.detachDragCaptureElement()
   }
 
   private applySnapping(
@@ -1362,6 +1536,7 @@ export class MapEditorController {
   }
 
   private commitMapChange(next: MapEntity): boolean {
+    if (this.currentDrag) return false
     const current = this.binding.getMap()
     const hadIssue = this.currentIssue !== null
     this.currentIssue = null
@@ -1418,17 +1593,22 @@ export class MapEditorController {
 
   private synchronize(): boolean {
     const stored = this.binding.getMap()
+    const generation = this.binding.getGeneration?.()
+    if (generation !== undefined && generation !== this.lastObservedGeneration) {
+      this.resetForExternalMap(stored, generation)
+      return true
+    }
     if (stored === this.lastObservedMap) return false
 
     if (stored !== null && this.lastWrittenMap !== null) {
       if (stored === this.lastWrittenMap) {
         this.lastObservedMap = stored
-            return false
+        return false
       }
       if (stored.id === this.lastWrittenMap.id && mapsEqual(stored, this.lastWrittenMap)) {
         this.lastObservedMap = stored
         this.lastWrittenMap = stored
-            return false
+        return false
       }
     }
     if (
@@ -1439,14 +1619,18 @@ export class MapEditorController {
     ) {
       this.lastObservedMap = stored
       this.lastWrittenMap = stored
-        return false
+      return false
     }
+    if (stored === null && this.lastObservedMap === null) return false
 
-    this.resetForExternalMap(stored)
+    this.resetForExternalMap(stored, generation)
     return true
   }
 
-  private resetForExternalMap(map: MapEntity | null): void {
+  private resetForExternalMap(
+    map: MapEntity | null,
+    generation: number | undefined = this.lastObservedGeneration,
+  ): void {
     this.pastMaps = []
     this.futureMaps = []
     this.currentMode = 'select'
@@ -1454,10 +1638,12 @@ export class MapEditorController {
     this.currentPointTool = null
     this.currentSelection = null
     this.currentDrag = null
+    this.detachDragDom()
+    this.detachObstacleDoubleClickListener()
     this.currentIssue = null
-    this.lastObstacleClick = null
     this.lastObservedMap = map
     this.lastWrittenMap = map
+    this.lastObservedGeneration = generation
     this.cachedValidationMap = null
     this.cachedValidation = null
   }

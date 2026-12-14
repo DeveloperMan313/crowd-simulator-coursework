@@ -1,6 +1,7 @@
 import { act, cleanup, renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { Vec2 } from '@/models/common'
+import { MapSchema, type MapEntity } from '@/models/map'
 import type { CanvasPointerEvent } from '@/renderer/camera-controller'
 import { useEditorStore } from '@/state/editorStore'
 import { makeMap, MAP_ID } from '@/test/fixtures'
@@ -112,5 +113,105 @@ describe('подключение редактора карт к Zustand и MapCa
     })
     expect(editor.mode).toBe('select')
     expect(editor.obstacleDraft).toBeNull()
+  })
+
+  it('явное повторное открытие того же содержимого начинает свежий сеанс', async () => {
+    useEditorStore.getState().openMapDraft(makeMap())
+    const { result } = renderHook(() => useMapEditor({ attachKeyboard: false }))
+    const editor = result.current
+
+    act(() => {
+      editor.updatePointName('point-start', 'Правка')
+    })
+    await act(async () => {
+      const saved = await useEditorStore.getState().saveMapDraft({
+        saveMap: async (map) => MapSchema.parse(map),
+      })
+      expect(saved.status).toBe('saved')
+    })
+    expect(editor.canUndo).toBe(true)
+
+    act(() => {
+      editor.startObstacleTool(false)
+      editor.addObstacleVertex({ x: 10, y: 10 })
+      editor.addObstacleVertex({ x: 20, y: 10 })
+    })
+    const reopened = structuredClone(useEditorStore.getState().maps.draft!)
+    act(() => {
+      useEditorStore.getState().openMapDraft(reopened)
+    })
+
+    expect(result.current.mode).toBe('select')
+    expect(result.current.obstacleDraft).toBeNull()
+    expect(result.current.selection).toBeNull()
+    expect(result.current.canUndo).toBe(false)
+    expect(result.current.canRedo).toBe(false)
+    expect(result.current.hasUnsavedChanges).toBe(false)
+  })
+
+  it('сохранение в том же слоте с иным порядком ключей сохраняет историю и черновик контура', async () => {
+    const map = makeMap()
+    const reordered: MapEntity = {
+      points: map.points,
+      obstacles: map.obstacles,
+      bounds: map.bounds,
+      name: map.name,
+      id: map.id,
+    }
+    useEditorStore.getState().openMapDraft(reordered)
+    const { result } = renderHook(() => useMapEditor({ attachKeyboard: false }))
+    const editor = result.current
+
+    act(() => {
+      editor.updatePointName('point-start', 'Правка')
+    })
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const saving = useEditorStore.getState().saveMapDraft({
+      saveMap: async (submitted) => {
+        await gate
+        return MapSchema.parse(submitted)
+      },
+    })
+    act(() => {
+      editor.startObstacleTool(false)
+      editor.addObstacleVertex({ x: 10, y: 10 })
+      editor.addObstacleVertex({ x: 20, y: 10 })
+    })
+    const draftBeforeSave = useEditorStore.getState().maps.draft!
+    expect(editor.obstacleDraft?.vertices).toHaveLength(2)
+
+    await act(async () => {
+      release()
+      expect((await saving).status).toBe('saved')
+    })
+
+    expect(useEditorStore.getState().maps.draft).toEqual(draftBeforeSave)
+    expect(Object.keys(useEditorStore.getState().maps.draft!)).not.toEqual(
+      Object.keys(draftBeforeSave),
+    )
+    expect(result.current.mode).toBe('create-obstacle')
+    expect(result.current.obstacleDraft?.vertices).toHaveLength(2)
+    expect(result.current.canUndo).toBe(false)
+    expect(result.current.hasUnsavedChanges).toBe(false)
+    expect(Object.keys(useEditorStore.getState().maps.draft!)).toEqual([
+      'id',
+      'name',
+      'bounds',
+      'obstacles',
+      'points',
+    ])
+
+    act(() => {
+      expect(result.current.cancelObstacleDraft()).toBe(true)
+    })
+    expect(result.current.canUndo).toBe(true)
+    act(() => {
+      expect(result.current.undo()).toBe(true)
+    })
+    expect(result.current.map?.points[0]?.name).toBe('Вход')
+    expect(result.current.hasUnsavedChanges).toBe(true)
   })
 })

@@ -33,10 +33,13 @@ function createHarness(initial: MapEntity | null): Harness {
 
 interface PointerOptions {
   button?: number
+  buttons?: number
   shiftKey?: boolean
   timeStamp?: number
   pointerId?: number
   screen?: Vec2
+  detail?: number
+  currentTarget?: EventTarget | null
 }
 
 function pointerEvent(world: Vec2, options: PointerOptions = {}): CanvasPointerEvent {
@@ -45,7 +48,7 @@ function pointerEvent(world: Vec2, options: PointerOptions = {}): CanvasPointerE
   return {
     pointerId: options.pointerId ?? 1,
     button: options.button ?? 0,
-    buttons: options.button === 2 ? 2 : 1,
+    buttons: options.buttons ?? (options.button === 2 ? 2 : 1),
     clientX: screen.x,
     clientY: screen.y,
     screen,
@@ -56,6 +59,8 @@ function pointerEvent(world: Vec2, options: PointerOptions = {}): CanvasPointerE
     metaKey: false,
     originalEvent: {
       timeStamp,
+      detail: options.detail ?? 0,
+      currentTarget: options.currentTarget ?? null,
       preventDefault: () => {},
     } as unknown as PointerEvent,
   }
@@ -170,7 +175,7 @@ describe('инструмент «Новое препятствие»', () => {
     expect(editor.map?.obstacles.at(-1)?.closed).toBe(true)
   })
 
-  it('двойной клик завершает контур без лишней вершины', () => {
+  it('нативный двойной клик завершает контур без дубликата, а близкие одиночные клики — нет', () => {
     const harness = createHarness(makeMap())
     const editor = createMapEditor(harness.binding)
     editor.startObstacleTool(true)
@@ -179,7 +184,12 @@ describe('инструмент «Новое препятствие»', () => {
     click(editor, { x: 20, y: 10 }, { timeStamp: 1000 })
     click(editor, { x: 20, y: 20 }, { timeStamp: 2000 })
     expect(editor.obstacleDraft?.vertices).toHaveLength(3)
-    click(editor, { x: 20, y: 20 }, { timeStamp: 2050 })
+    // Второй pointerdown двойного щелчка добавил совпадающую вершину.
+    click(editor, { x: 20, y: 20 }, { timeStamp: 2050, detail: 2 })
+    // До реального события dblclick контур ещё продолжается.
+    expect(editor.mode).toBe('create-obstacle')
+    expect(editor.obstacleDraft?.vertices).toHaveLength(4)
+    expect(editor.handleDoubleClick()).toBe(true)
 
     expect(editor.mode).toBe('select')
     expect(editor.obstacleDraft).toBeNull()
@@ -189,6 +199,29 @@ describe('инструмент «Новое препятствие»', () => {
       { x: 20, y: 10 },
       { x: 20, y: 20 },
     ])
+
+    const otherHarness = createHarness(makeMap())
+    const otherEditor = createMapEditor(otherHarness.binding)
+    otherEditor.startObstacleTool(false)
+    click(otherEditor, { x: 20, y: 20 }, { timeStamp: 100, screen: { x: 0, y: 0 } })
+    click(otherEditor, { x: 35, y: 35 }, { timeStamp: 110, screen: { x: 100, y: 0 }, detail: 2 })
+    click(otherEditor, { x: 41, y: 35 }, { timeStamp: 120, screen: { x: 106, y: 0 } })
+    expect(otherEditor.mode).toBe('create-obstacle')
+    expect(otherEditor.obstacleDraft?.vertices).toHaveLength(3)
+  })
+
+  it('игнорирует dblclick вне черновика и не завершает по detail у pointerdown', () => {
+    const harness = createHarness(makeMap())
+    const editor = createMapEditor(harness.binding)
+    expect(editor.handleDoubleClick()).toBe(false)
+
+    editor.startObstacleTool(false)
+    click(editor, { x: 10, y: 10 }, { detail: 2 })
+    expect(editor.mode).toBe('create-obstacle')
+    expect(editor.obstacleDraft?.vertices).toHaveLength(1)
+
+    editor.cancelObstacleDraft()
+    expect(editor.handleDoubleClick()).toBe(false)
   })
 
   it('разрешает самопересечения и пересечения с другими препятствиями', () => {
@@ -585,5 +618,136 @@ describe('выбор, перемещение и правка объектов', 
     expect(editor.canRedo).toBe(false)
     expect(editor.canUndo).toBe(false)
     expect(editor.map?.name).toBe('Другая версия')
+  })
+})
+
+
+describe('перенос: финальная позиция, потеря захвата и изоляция истории', () => {
+  it('учитывает финальную позицию и Shift на pointerup', () => {
+    const harness = createHarness(makeMap())
+    const editor = createMapEditor(harness.binding)
+    editor.setViewZoom(10)
+
+    click(editor, { x: 5, y: 5 })
+    expect(editor.updateDrag({ x: 7.4, y: 8.6 })).toBe(true)
+    expect(editor.map?.points[0]?.position).toEqual({ x: 7, y: 9 })
+    editor.toolHandlers.onPointerUp?.(
+      pointerEvent({ x: 7.4, y: 8.6 }, { shiftKey: true }),
+    )
+    expect(editor.map?.points[0]?.position).toEqual({ x: 7.4, y: 8.6 })
+    expect(editor.snapToGrid).toBe(true)
+    expect(editor.dragging).toBeNull()
+    expect(editor.canUndo).toBe(true)
+    expect(editor.undo()).toBe(true)
+    expect(editor.map?.points[0]?.position).toEqual({ x: 5, y: 5 })
+  })
+
+  it('завершает перенос при hover без нажатой кнопки и не двигает объект', () => {
+    const harness = createHarness(makeMap())
+    const editor = createMapEditor(harness.binding)
+    click(editor, { x: 20, y: 20 })
+    expect(editor.updateDrag({ x: 24, y: 23 })).toBe(true)
+    editor.toolHandlers.onPointerMove?.(
+      pointerEvent({ x: 27, y: 24 }, { buttons: 0 }),
+    )
+    expect(editor.dragging).toBeNull()
+    expect(editor.map?.points.find((point) => point.id === 'point-room')?.position).toEqual({
+      x: 24,
+      y: 23,
+    })
+    expect(editor.canUndo).toBe(true)
+  })
+
+  it('отменяет перенос при blur, потере захвата и pointercancel без залипания', () => {
+    const harness = createHarness(makeMap())
+    const editor = createMapEditor(harness.binding)
+
+    click(editor, { x: 20, y: 20 })
+    expect(editor.updateDrag({ x: 24, y: 23 })).toBe(true)
+    window.dispatchEvent(new Event('blur'))
+    expect(editor.dragging).toBeNull()
+    expect(editor.map?.points.find((point) => point.id === 'point-room')?.position).toEqual({
+      x: 20,
+      y: 20,
+    })
+    expect(editor.canUndo).toBe(false)
+
+    const element = document.createElement('div')
+    const setPointerCapture = vi.fn()
+    const releasePointerCapture = vi.fn()
+    Object.assign(element, {
+      setPointerCapture,
+      hasPointerCapture: () => true,
+      releasePointerCapture,
+    })
+    const down = pointerEvent(
+      { x: 20, y: 20 },
+      { currentTarget: element, pointerId: 7 },
+    )
+    editor.toolHandlers.onPointerDown?.(down)
+    expect(setPointerCapture).toHaveBeenCalledWith(7)
+    expect(editor.updateDrag({ x: 24, y: 23 })).toBe(true)
+    const lost = new Event('lostpointercapture')
+    Object.defineProperty(lost, 'pointerId', { value: 7 })
+    element.dispatchEvent(lost)
+    expect(editor.dragging).toBeNull()
+    expect(editor.map?.points.find((point) => point.id === 'point-room')?.position).toEqual({
+      x: 20,
+      y: 20,
+    })
+    expect(releasePointerCapture).toHaveBeenCalledWith(7)
+    expect(editor.canUndo).toBe(false)
+
+    click(editor, { x: 20, y: 20 })
+    expect(editor.updateDrag({ x: 24, y: 23 })).toBe(true)
+    editor.toolHandlers.onPointerCancel?.(pointerEvent({ x: 24, y: 23 }, { pointerId: 1 }))
+    expect(editor.dragging).toBeNull()
+    expect(editor.map?.points.find((point) => point.id === 'point-room')?.position).toEqual({
+      x: 20,
+      y: 20,
+    })
+  })
+
+  it('не удаляет объект и не ломает историю Delete/undo в середине переноса', () => {
+    const harness = createHarness(makeMap())
+    const editor = createMapEditor(harness.binding)
+    editor.setViewZoom(10)
+
+    click(editor, { x: 20, y: 20 })
+    expect(editor.updateDrag({ x: 24, y: 23 })).toBe(true)
+    const preventDelete = vi.fn()
+    expect(
+      editor.handleKeyDown({ key: 'Delete', preventDefault: preventDelete }),
+    ).toBe(false)
+    expect(preventDelete).not.toHaveBeenCalled()
+    expect(editor.map?.points.some((point) => point.id === 'point-room')).toBe(true)
+
+    const preventUndo = vi.fn()
+    expect(
+      editor.handleKeyDown({ key: 'z', ctrlKey: true, preventDefault: preventUndo }),
+    ).toBe(false)
+    expect(editor.map?.points.find((point) => point.id === 'point-room')?.position).toEqual({
+      x: 24,
+      y: 23,
+    })
+
+    expect(editor.updateDrag({ x: 26, y: 22 })).toBe(true)
+    editor.toolHandlers.onPointerUp?.(pointerEvent({ x: 26, y: 22 }))
+    expect(editor.map?.points.find((point) => point.id === 'point-room')?.position).toEqual({
+      x: 26,
+      y: 22,
+    })
+
+    expect(editor.undo()).toBe(true)
+    expect(editor.map?.points.find((point) => point.id === 'point-room')?.position).toEqual({
+      x: 20,
+      y: 20,
+    })
+    expect(editor.canUndo).toBe(false)
+    expect(editor.redo()).toBe(true)
+    expect(editor.map?.points.find((point) => point.id === 'point-room')?.position).toEqual({
+      x: 26,
+      y: 22,
+    })
   })
 })

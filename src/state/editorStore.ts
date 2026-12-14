@@ -22,6 +22,8 @@ export type SaveDraftResult<T> =
 
 export interface EditorState {
   maps: DraftSlot<MapEntity>
+  /** Поколение слота карты: меняется при явном открытии, сбросе и закрытии. */
+  mapsGeneration: number
   groups: DraftSlot<GroupEntity>
   schedules: DraftSlot<ScheduleEntity>
   pendingImport: ImportConflict | null
@@ -183,28 +185,30 @@ function applySaveResult<T>(
 
 export const useEditorStore = create<EditorState>()((set, get) => ({
   maps: emptySlot<MapEntity>(),
+  mapsGeneration: 0,
   groups: emptySlot<GroupEntity>(),
   schedules: emptySlot<ScheduleEntity>(),
   pendingImport: null,
 
   openMapDraft: (map) => {
-    startDraftGeneration('maps')
-    set({ maps: openSlot(map) })
+    const generation = startDraftGeneration('maps')
+    set({ maps: openSlot(map), mapsGeneration: generation })
   },
   updateMapDraft: (updater) =>
     set((state) => ({ maps: updateSlot(state.maps, updater) })),
   revertMapDraft: () => {
-    startDraftGeneration('maps')
+    const generation = startDraftGeneration('maps')
     set((state) => ({
       maps:
         state.maps.original === null
           ? emptySlot<MapEntity>()
           : openSlot(state.maps.original),
+      mapsGeneration: generation,
     }))
   },
   clearMapDraft: () => {
-    startDraftGeneration('maps')
-    set({ maps: emptySlot<MapEntity>() })
+    const generation = startDraftGeneration('maps')
+    set({ maps: emptySlot<MapEntity>(), mapsGeneration: generation })
   },
   saveMapDraft: async (repository) => {
     const { draft } = get().maps
