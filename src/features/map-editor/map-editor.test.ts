@@ -780,6 +780,65 @@ describe('перенос: финальная позиция, потеря зах
     })
   })
 
+  it('dispose отменяет перенос, снимает захват и подписки, blur больше не меняет карту', () => {
+    const harness = createHarness(makeMap())
+    const editor = createMapEditor(harness.binding)
+    const element = document.createElement('div')
+    const setPointerCapture = vi.fn()
+    const releasePointerCapture = vi.fn()
+    Object.assign(element, {
+      setPointerCapture,
+      hasPointerCapture: () => true,
+      releasePointerCapture,
+    })
+    const removeWindowListener = vi.spyOn(window, 'removeEventListener')
+    try {
+      editor.toolHandlers.onPointerDown?.(
+        pointerEvent({ x: 20, y: 20 }, { currentTarget: element, pointerId: 9 }),
+      )
+      expect(editor.updateDrag({ x: 24, y: 23 })).toBe(true)
+      expect(editor.map?.points[1]?.position).toEqual({ x: 24, y: 23 })
+
+      editor.dispose()
+      expect(editor.dragging).toBeNull()
+      expect(editor.map?.points[1]?.position).toEqual({ x: 20, y: 20 })
+      expect(editor.canUndo).toBe(false)
+      expect(releasePointerCapture).toHaveBeenCalledWith(9)
+      expect(removeWindowListener).toHaveBeenCalledWith('blur', expect.any(Function))
+      expect(removeWindowListener).toHaveBeenCalledWith('pointerup', expect.any(Function))
+      expect(removeWindowListener).toHaveBeenCalledWith('pointercancel', expect.any(Function))
+
+      window.dispatchEvent(new Event('blur'))
+      expect(editor.map?.points[1]?.position).toEqual({ x: 20, y: 20 })
+      expect(editor.canUndo).toBe(false)
+    } finally {
+      removeWindowListener.mockRestore()
+    }
+  })
+
+  it('dispose снимает подписку dblclick с контейнера черновика', () => {
+    const harness = createHarness(makeMap())
+    const editor = createMapEditor(harness.binding)
+    const target = document.createElement('div')
+    const removeListener = vi.spyOn(target, 'removeEventListener')
+
+    editor.startObstacleTool(false)
+    click(editor, { x: 10, y: 10 }, { currentTarget: target })
+    click(editor, { x: 20, y: 10 }, { currentTarget: target })
+    editor.dispose()
+
+    expect(removeListener).toHaveBeenCalledWith('dblclick', expect.any(Function))
+    expect(editor.mode).toBe('select')
+    expect(editor.obstacleDraft).toBeNull()
+
+    editor.startObstacleTool(false)
+    editor.addObstacleVertex({ x: 10, y: 10 })
+    editor.addObstacleVertex({ x: 20, y: 10 })
+    target.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
+    expect(editor.mode).toBe('create-obstacle')
+    expect(editor.obstacleDraft?.vertices).toHaveLength(2)
+  })
+
   it('не удаляет объект и не ломает историю Delete/undo в середине переноса', () => {
     const harness = createHarness(makeMap())
     const editor = createMapEditor(harness.binding)

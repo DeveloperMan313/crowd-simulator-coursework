@@ -115,6 +115,37 @@ describe('подключение редактора карт к Zustand и MapCa
     expect(editor.obstacleDraft).toBeNull()
   })
 
+  it('при размонтировании синхронно отменяет перенос и не пишет по позднему blur', () => {
+    useEditorStore.getState().openMapDraft(makeMap())
+    const { result, unmount } = renderHook(() => useMapEditor({ attachKeyboard: false }))
+    const editor = result.current
+
+    act(() => {
+      editor.toolHandlers.onPointerDown?.(pointerEvent({ x: 20, y: 20 }))
+      editor.updateDrag({ x: 24, y: 23 })
+    })
+    expect(useEditorStore.getState().maps.draft?.points[1]?.position).toEqual({
+      x: 24,
+      y: 23,
+    })
+
+    act(() => {
+      unmount()
+    })
+    expect(useEditorStore.getState().maps.draft?.points[1]?.position).toEqual({
+      x: 20,
+      y: 20,
+    })
+    expect(editor.dragging).toBeNull()
+
+    window.dispatchEvent(new Event('blur'))
+    expect(useEditorStore.getState().maps.draft?.points[1]?.position).toEqual({
+      x: 20,
+      y: 20,
+    })
+    expect(useEditorStore.getState().maps.dirty).toBe(false)
+  })
+
   it('явное повторное открытие того же содержимого начинает свежий сеанс', async () => {
     useEditorStore.getState().openMapDraft(makeMap())
     const { result } = renderHook(() => useMapEditor({ attachKeyboard: false }))

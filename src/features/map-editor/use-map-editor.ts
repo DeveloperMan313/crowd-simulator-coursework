@@ -51,6 +51,12 @@ export function useMapEditor(options: UseMapEditorOptions = {}): MapEditorContro
     }
   }, [editor, options.attachKeyboard])
 
+  useEffect(() => {
+    return () => {
+      editor.dispose()
+    }
+  }, [editor])
+
   // Синхронизируем сброс истории до того, как потребитель прочитает геттеры.
   void editor.map
   return editor

@@ -391,6 +391,35 @@ export class MapEditorController {
     }
   }
 
+  /**
+   * Синхронно снимает временные DOM-подписки и захваты, отменяет активный
+   * перенос и освобождает подписчиков. Безопасно вызывать из cleanup эффекта
+   * React, в том числе при StrictMode: контроллер остаётся пригодным для
+   * повторной подписки после условного remount.
+   */
+  dispose = (): void => {
+    this.synchronize()
+    const drag = this.currentDrag
+    if (drag) {
+      const current = this.binding.getMap()
+      if (current !== null && !mapsEqual(drag.startMap, current)) {
+        this.writeMap(cloneMap(drag.startMap))
+      }
+      this.currentDrag = null
+      this.pruneSelection(this.binding.getMap())
+    } else {
+      this.currentDrag = null
+    }
+    this.detachDragDom()
+    this.detachObstacleDoubleClickListener()
+    this.lastObstaclePointerVertexCount = null
+    this.currentMode = 'select'
+    this.currentObstacleDraft = null
+    this.currentPointTool = null
+    this.currentIssue = null
+    this.listeners.clear()
+  }
+
   observeStorageChange = (): void => {
     if (this.synchronize()) this.notify()
   }
