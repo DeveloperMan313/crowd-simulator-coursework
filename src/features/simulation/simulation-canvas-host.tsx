@@ -23,6 +23,12 @@ export function SimulationCanvasHost({
   agents,
   schedule,
   onSelectAgent,
+  selectedPointId,
+  onSelectPoint,
+  flowField,
+  flowFieldEnabled,
+  onFlowFieldEnabledChange,
+  flowFieldUnavailableReason,
   onViewChange,
   wrapToolHandlers,
   canvasReady = true,
@@ -46,6 +52,12 @@ export function SimulationCanvasHost({
       agents={agents}
       schedule={schedule ?? null}
       onSelectAgent={onSelectAgent}
+      selectedPointId={selectedPointId}
+      onSelectPoint={onSelectPoint}
+      flowField={flowField}
+      flowFieldEnabled={flowFieldEnabled}
+      onFlowFieldEnabledChange={onFlowFieldEnabledChange}
+      flowFieldUnavailableReason={flowFieldUnavailableReason}
       onViewChange={onViewChange}
       wrapToolHandlers={wrapToolHandlers}
       className={className ?? 'h-full w-full'}

@@ -9,6 +9,7 @@ import {
   formatOccupancy,
   occupancyRatio,
   pickAgentAtWorldPoint,
+  pickMapPointAtWorldPoint,
 } from './geometry'
 import {
   describeScheduleRule,
@@ -221,6 +222,32 @@ describe('выбор агента через общие мировые коор�
       pickAgentAtWorldPoint(agents, frame, { x: Number.NaN, y: 0 }, 10),
     ).toBeNull()
     expect(pickAgentAtWorldPoint(agents, null, { x: 10, y: 10 }, 10)).toBeNull()
+  })
+})
+
+describe('выбор точки карты через общие мировые координаты', () => {
+  const map = makeMap()
+
+  it('учитывает зум, DPR и выбирает ближайшую точку среди пересекающихся допусков', () => {
+    const viewport = { cssWidth: 800, cssHeight: 600, dpr: 2 }
+    const camera = { center: { x: 12, y: 13 }, zoom: 40 }
+    const screen = worldToScreen({ x: 20, y: 20 }, camera, viewport)
+    const world = screenToWorld(screen, camera, viewport)
+    expect(pickMapPointAtWorldPoint(map, world, camera.zoom)).toBe(
+      'point-room',
+    )
+    // Допуск 10 CSS px при зуме 40 — 0.25 м; точка чуть дальше не выбирается.
+    expect(
+      pickMapPointAtWorldPoint(map, { x: 20.3, y: 20 }, camera.zoom),
+    ).toBeNull()
+    expect(pickMapPointAtWorldPoint(map, { x: 5.1, y: 5.1 }, 10)).toBe(
+      'point-start',
+    )
+    expect(pickMapPointAtWorldPoint(map, { x: 90, y: 90 }, 10)).toBeNull()
+    expect(
+      pickMapPointAtWorldPoint(map, { x: Number.NaN, y: 5 }, 10),
+    ).toBeNull()
+    expect(pickMapPointAtWorldPoint(null, { x: 5, y: 5 }, 10)).toBeNull()
   })
 })
 

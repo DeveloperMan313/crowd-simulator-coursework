@@ -40,6 +40,8 @@ export interface SimulationLayerData {
   readonly frame: SimulationFrame | null
   readonly agents: readonly Agent[]
   readonly selectedAgent: SelectedAgentDetails | null
+  /** Opt-in выбор точки карты; слой подсвечивает её кольцом. */
+  readonly selectedPointId?: string | null
 }
 
 export type SimulationLayerDataSource = () => SimulationLayerData
@@ -69,6 +71,7 @@ export class SimulationSceneLayer implements MapCanvasLayer {
   private readonly routeGraphics = new Graphics()
   private readonly selectionGraphics = new Graphics()
   private readonly velocityGraphics = new Graphics()
+  private readonly pointSelectionGraphics = new Graphics()
   private readonly labels = new Container()
   private readonly agentTexture: Texture
   private readonly agentsContainer: ParticleContainer
@@ -78,6 +81,8 @@ export class SimulationSceneLayer implements MapCanvasLayer {
   private lastFrame: SimulationFrame | null | undefined
   private lastAgents: readonly Agent[] | null = null
   private lastSelected: SelectedAgentDetails | null | undefined
+  private lastSelectedPointId: string | null | undefined
+  private lastMap: MapCanvasLayerRenderContext['map'] | undefined
   private lastCamera: CameraState | null = null
   private lastViewport: CanvasViewport | null = null
   private lastPalette: CanvasPalette | null = null
@@ -103,6 +108,7 @@ export class SimulationSceneLayer implements MapCanvasLayer {
       this.agentsContainer,
       this.selectionGraphics,
       this.velocityGraphics,
+      this.pointSelectionGraphics,
       this.labels,
     )
   }
@@ -121,11 +127,18 @@ export class SimulationSceneLayer implements MapCanvasLayer {
       this.lastViewport.cssHeight !== context.viewport.cssHeight ||
       this.lastViewport.dpr !== context.viewport.dpr
     const agentsChanged = this.lastAgents !== data.agents
+    const selectedPointId = data.selectedPointId ?? null
+    const selectedPointChanged =
+      this.lastSelectedPointId === undefined ||
+      this.lastSelectedPointId !== selectedPointId
+    const mapChanged = this.lastMap !== context.map
     const dataChanged =
       this.lastFrame === undefined ||
       this.lastFrame !== data.frame ||
       agentsChanged ||
-      this.lastSelected !== data.selectedAgent
+      this.lastSelected !== data.selectedAgent ||
+      selectedPointChanged ||
+      mapChanged
 
     if (!paletteChanged && !cameraChanged && !viewportChanged && !dataChanged) {
       return
@@ -134,6 +147,8 @@ export class SimulationSceneLayer implements MapCanvasLayer {
     this.lastFrame = data.frame
     this.lastAgents = data.agents
     this.lastSelected = data.selectedAgent
+    this.lastSelectedPointId = selectedPointId
+    this.lastMap = context.map
     this.lastCamera = {
       center: { ...context.camera.center },
       zoom: context.camera.zoom,
@@ -161,6 +176,15 @@ export class SimulationSceneLayer implements MapCanvasLayer {
 
     this.updateAgents(data, originX, originY, palette, agentsChanged, paletteChanged)
     this.drawOccupancy(data.frame, originX, originY, zoom, palette)
+    this.drawSelectedPoint(
+      context.map,
+      data.frame,
+      selectedPointId,
+      originX,
+      originY,
+      zoom,
+      palette,
+    )
     this.drawSelectedAgent(data.selectedAgent, originX, originY, zoom, palette)
   }
 
@@ -178,6 +202,7 @@ export class SimulationSceneLayer implements MapCanvasLayer {
     this.routeGraphics.clear()
     this.selectionGraphics.clear()
     this.velocityGraphics.clear()
+    this.pointSelectionGraphics.clear()
     for (const label of this.labelPool.values()) {
       label.visible = false
     }
@@ -354,6 +379,37 @@ export class SimulationSceneLayer implements MapCanvasLayer {
     for (const [pointId, label] of this.labelPool) {
       if (!seen.has(pointId)) label.visible = false
     }
+  }
+
+  private drawSelectedPoint(
+    map: MapCanvasLayerRenderContext['map'],
+    frame: SimulationFrame | null,
+    selectedPointId: string | null,
+    originX: number,
+    originY: number,
+    zoom: number,
+    palette: CanvasPalette,
+  ): void {
+    const graphics = this.pointSelectionGraphics
+    graphics.clear()
+    if (!selectedPointId) return
+    const mapPoint = map?.points.find((point) => point.id === selectedPointId)
+    const livePoint = frame?.points.find(
+      (point) => point.pointId === selectedPointId,
+    )
+    const position = mapPoint?.position ?? livePoint?.position
+    if (!position || !Number.isFinite(position.x) || !Number.isFinite(position.y)) {
+      return
+    }
+    if (palette.selection.a <= 0) return
+    const radius = (OCCUPANCY_RADIUS_PX + 5) / zoom
+    graphics
+      .circle(position.x - originX, position.y - originY, radius)
+      .stroke({
+        width: SELECTION_STROKE_PX / zoom,
+        color: rgbaToNumber(palette.selection),
+        alpha: palette.selection.a,
+      })
   }
 
   private drawSelectedAgent(

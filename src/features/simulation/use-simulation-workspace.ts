@@ -19,6 +19,10 @@ import type {
   SimulationController,
   SimulationControllerSnapshotView,
 } from '@/engine/worker'
+import {
+  getFlowFieldViewField,
+  useFlowFieldView,
+} from '@/engine/flow-field-view'
 import type { Diagnostic } from '@/models/diagnostics'
 import type { FormatIssue } from '@/models/documents'
 import type { GroupEntity } from '@/models/group'
@@ -137,6 +141,7 @@ export function useSimulationWorkspace(
     [],
   )
   const [selectedZoneId, setSelectedZoneId] = useState<string | null>(null)
+  const [selectedPointId, setSelectedPointId] = useState<string | null>(null)
   const [zoneMode, setZoneMode] = useState<ZoneToolMode>('select')
   const [canvasView, setCanvasView] = useState<MapCanvasViewChange | null>(null)
   const [zoneBusy, setZoneBusy] = useState(false)
@@ -312,6 +317,72 @@ export function useSimulationWorkspace(
     [activeSession, selectedMap, selectedSchedule, storedGroups],
   )
 
+  const flowFieldView = useFlowFieldView(canvasMap, selectedPointId)
+  useEffect(() => {
+    setSelectedPointId(null)
+  }, [canvasMap?.id, activeSession])
+
+  const requestedFlowFieldsRef = useRef(new Set<string>())
+  const selectedFlowFieldMeta =
+    selectedPointId && canvasMap
+      ? getFlowFieldViewField(canvasMap, selectedPointId)
+      : null
+  const selectedFlowFieldStatus = selectedFlowFieldMeta?.directionsStatus ?? null
+  const controllerRunId = controllerState?.runId ?? null
+  const canvasMapId = canvasMap?.id ?? null
+  useEffect(() => {
+    const activeController = controller
+    if (
+      !activeController ||
+      !activeSession ||
+      !selectedPointId ||
+      !controllerRunId ||
+      selectedFlowFieldStatus !== 'deferred'
+    ) {
+      return
+    }
+    const requestKey = `${controllerRunId}:${canvasMapId ?? ''}:${selectedPointId}`
+    if (requestedFlowFieldsRef.current.has(requestKey)) return
+    requestedFlowFieldsRef.current.add(requestKey)
+    void activeController
+      .requestFlowField(selectedPointId)
+      .then((result) => {
+        if (!result.ok) {
+          requestedFlowFieldsRef.current.delete(requestKey)
+        }
+      })
+      .catch(() => {
+        requestedFlowFieldsRef.current.delete(requestKey)
+      })
+  }, [
+    controller,
+    controllerRunId,
+    activeSession,
+    selectedPointId,
+    canvasMapId,
+    selectedFlowFieldStatus,
+  ])
+
+  const selectedPointForFlowField = selectedPointId
+    ? (canvasMap?.points.find((point) => point.id === selectedPointId) ?? null)
+    : null
+  const flowFieldUnavailableReason =
+    !selectedPointId || flowFieldView
+      ? null
+      : !canvasMap
+        ? 'Поле потоков недоступно: карта не выбрана.'
+        : !activeSession
+          ? 'Поле потоков недоступно: эксперимент ещё не запущен.'
+          : status === 'preparing'
+            ? 'Поле потоков недоступно: поле ещё рассчитывается.'
+            : !selectedPointForFlowField
+              ? 'Поле потоков недоступно: выбранная точка отсутствует на карте.'
+              : selectedFlowFieldMeta?.status === 'unreachable'
+                ? 'Поле потоков недоступно: цель недостижима.'
+                : selectedFlowFieldStatus === 'deferred'
+                  ? 'Поле потоков недоступно: поле ещё загружается.'
+                  : 'Поле потоков недоступно: для выбранной точки нет рассчитанного поля.'
+
   const totalSteps = useMemo(() => {
     if (!activeSession) return 0
     const startMs = tryParseLocalDateTime(activeSession.period.start)
@@ -394,6 +465,7 @@ export function useSimulationWorkspace(
   const selectMap = useCallback(
     (mapId: string) => {
       if (activeSessionRef.current) return
+      setSelectedPointId(null)
       setSelectedMapId(mapId)
       setSelectedScheduleId('')
       setPeriodStart('')
@@ -911,6 +983,7 @@ export function useSimulationWorkspace(
         : {}),
     }
 
+    setSelectedPointId(null)
     setActionPending('launch')
     setNotice(null)
     const launchPromise = controller.launch(workerInput)
@@ -1132,6 +1205,7 @@ export function useSimulationWorkspace(
       const preservedZones =
         analyticsView?.zones ?? session.zones ?? setupZones
       setSetupZones(preservedZones)
+      setSelectedPointId(null)
       setActiveSession(null)
       setSpeedState(1)
       setResetDialogOpen(false)
@@ -1170,6 +1244,7 @@ export function useSimulationWorkspace(
 
   const selectAgent = useCallback(
     (agentId: string | null): void => {
+      if (agentId !== null) setSelectedPointId(null)
       const activeController = controller
       if (!activeController || !activeSessionRef.current) return
       void activeController
@@ -1199,6 +1274,10 @@ export function useSimulationWorkspace(
     },
     [controller, controllerRef],
   )
+
+  const selectPoint = useCallback((pointId: string | null): void => {
+    setSelectedPointId(pointId)
+  }, [])
 
   const zoneDelegateRef = useRef<CanvasToolHandlers>({})
   const zoneBaseDelegate = useMemo<CanvasToolHandlers>(
@@ -1342,6 +1421,10 @@ export function useSimulationWorkspace(
     snapshot: liveSnapshot,
     snapshotView,
     selectedAgent: snapshotView?.selectedAgent ?? null,
+    selectedPointId,
+    selectPoint,
+    flowFieldView,
+    flowFieldUnavailableReason,
     canvasMap,
     canvasAgents,
     appliedSettings,

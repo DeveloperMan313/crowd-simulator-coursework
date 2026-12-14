@@ -113,6 +113,12 @@ export function SimulationWorkspace({
                   workspace.selectedSchedule
                 }
                 onSelectAgent={workspace.selectAgent}
+                selectedPointId={workspace.selectedPointId}
+                onSelectPoint={workspace.selectPoint}
+                flowField={workspace.flowFieldView}
+                flowFieldUnavailableReason={
+                  workspace.flowFieldUnavailableReason
+                }
                 onViewChange={workspace.updateCanvasView}
                 wrapToolHandlers={workspace.wrapCanvasToolHandlers}
               />

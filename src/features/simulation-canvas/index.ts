@@ -11,11 +11,13 @@ export {
 export type { SimulationCanvasAgent } from './types'
 export {
   AGENT_HIT_TOLERANCE_PX,
+  POINT_HIT_RADIUS_PX,
   VELOCITY_VECTOR_SECONDS,
   computeVelocityArrow,
   formatOccupancy,
   occupancyRatio,
   pickAgentAtWorldPoint,
+  pickMapPointAtWorldPoint,
   type VelocityArrow,
 } from './geometry'
 export {

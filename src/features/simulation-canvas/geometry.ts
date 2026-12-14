@@ -1,8 +1,10 @@
 import type { Agent } from '@/models/group'
 import type { Vec2 } from '@/models/common'
+import type { MapEntity } from '@/models/map'
 import type { SimulationFrame } from './snapshot'
 
 export const AGENT_HIT_TOLERANCE_PX = 4
+export const POINT_HIT_RADIUS_PX = 10
 export const VELOCITY_VECTOR_SECONDS = 1
 
 export interface VelocityArrow {
@@ -15,6 +17,36 @@ export interface VelocityArrow {
 
 export interface RouteLine {
   readonly points: readonly Vec2[]
+}
+
+
+/**
+ * Выбор точки карты по мировым координатам через общий контракт камеры.
+ * Допуск задан в CSS-пикселях и переводится в метры текущим зумом.
+ */
+export function pickMapPointAtWorldPoint(
+  map: MapEntity | null | undefined,
+  world: Vec2,
+  zoom: number,
+): string | null {
+  if (!map) return null
+  if (!Number.isFinite(world.x) || !Number.isFinite(world.y)) return null
+  const safeZoom = Number.isFinite(zoom) && zoom > 0 ? zoom : 1
+  const maxDistance = POINT_HIT_RADIUS_PX / safeZoom
+  let bestId: string | null = null
+  let bestDistance = Number.POSITIVE_INFINITY
+  for (const point of map.points) {
+    const x = point.position.x
+    const y = point.position.y
+    if (!Number.isFinite(x) || !Number.isFinite(y)) continue
+    const distance = Math.hypot(world.x - x, world.y - y)
+    if (distance > maxDistance) continue
+    if (distance < bestDistance) {
+      bestDistance = distance
+      bestId = point.id
+    }
+  }
+  return bestId
 }
 
 export function visibleAgentCount(

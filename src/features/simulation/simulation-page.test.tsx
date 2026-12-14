@@ -24,6 +24,7 @@ import {
   SimulationWorkerRuntime,
   type SimulationWorkerTimer,
 } from '@/engine/worker'
+import { clearFlowFieldViews } from '@/engine/flow-field-view'
 import {
   createMapDocument,
   createScheduleDocument,
@@ -138,7 +139,7 @@ class InProcessWorker implements SimulationWorkerLike {
   private messageListeners = new Set<(event: MessageEvent) => void>()
   private errorListeners = new Set<(event: ErrorEvent) => void>()
 
-  constructor() {
+  constructor(options: { readonly flowFieldSnapshotBudgetBytes?: number } = {}) {
     this.runtime = new SimulationWorkerRuntime({
       postMessage: (message, transferables) => {
         const cloned =
@@ -160,6 +161,9 @@ class InProcessWorker implements SimulationWorkerLike {
         snapshotIntervalMs: 0,
         maxPreparationStepsPerSlice: 64,
         maxStepsPerSlice: 1,
+        ...(options.flowFieldSnapshotBudgetBytes !== undefined
+          ? { flowFieldSnapshotBudgetBytes: options.flowFieldSnapshotBudgetBytes }
+          : {}),
       },
     })
   }
@@ -322,6 +326,31 @@ function dragOnCanvas(
   host.dispatchEvent(pointer('pointerdown', start, 1))
   host.dispatchEvent(pointer('pointermove', end, 1))
   host.dispatchEvent(pointer('pointerup', end, 0))
+}
+
+function clickCanvasAt(world: { x: number; y: number }): void {
+  const host = screen.getByRole('application')
+  const viewport = { cssWidth: 800, cssHeight: 600, dpr: 1 }
+  const camera = { center: { x: 50, y: 50 }, zoom: 5.36 }
+  const point = worldToScreen(world, camera, viewport)
+  const pointer = (
+    type: string,
+    buttons: number,
+  ): PointerEvent =>
+    new PointerEvent(type, {
+      bubbles: true,
+      cancelable: true,
+      pointerId: 1,
+      pointerType: 'mouse',
+      button: 0,
+      buttons,
+      clientX: point.x,
+      clientY: point.y,
+    })
+  act(() => {
+    host.dispatchEvent(pointer('pointerdown', 1))
+    host.dispatchEvent(pointer('pointerup', 0))
+  })
 }
 
 let trackedWorkers: InProcessWorker[] = []
@@ -1526,5 +1555,170 @@ describe('страница /simulation', () => {
       expect(router.state.location.pathname).toBe('/groups'),
     )
     expect(globalWorkerInstances[0]?.terminated).toBe(true)
+  }, 40000)
+
+  it('выбирает точку карты до старта и в расчёте, сбрасывает выбор и запрашивает deferred поле', async () => {
+    const restoreLayout = installCanvasLayout(800, 600)
+    clearFlowFieldViews()
+    try {
+      const { repo } = await seedData()
+      await repo.saveMap({ ...makeMap({ id: 'map-2' }), name: 'Другой этаж' })
+      const createController = () => {
+        const worker = new InProcessWorker({
+          flowFieldSnapshotBudgetBytes: 0,
+        })
+        trackedWorkers.push(worker)
+        return new SimulationController({ worker })
+      }
+      render(<SimulationPage createController={createController} />)
+      const mapSelect = await waitForMapOptions()
+      await waitFor(() =>
+        expect(
+          Array.from(mapSelect.options).some(
+            (option) => option.value === 'map-2',
+          ),
+        ).toBe(true),
+      )
+      await chooseMapAndSchedule()
+      await waitFor(() =>
+        expect(screen.getByTestId('simulation-canvas')).toBeInTheDocument(),
+      )
+
+      // До старта: карточка точки из данных карты, галочка недоступна.
+      clickCanvasAt({ x: 20, y: 20 })
+      const info = await screen.findByTestId('simulation-point-info')
+      expect(info).toHaveAttribute('data-point-id', ROOM_POINT_ID)
+      expect(info).toHaveTextContent('Зал')
+      expect(info).toHaveTextContent(`ID: ${ROOM_POINT_ID}`)
+      expect(info).toHaveTextContent('Координаты: 20.00; 20.00 м')
+      expect(info).toHaveTextContent('Занятость: 0/120')
+      expect(info).toHaveTextContent('Пропускная способность: 1.50 чел/с')
+      expect(
+        screen.getByRole('checkbox', { name: 'Поле потоков' }),
+      ).toBeDisabled()
+      expect(
+        screen.getByTestId('simulation-point-flow-field-unavailable'),
+      ).toHaveTextContent('эксперимент ещё не запущен')
+
+      clickCanvasAt({ x: 80, y: 80 })
+      await waitFor(() =>
+        expect(screen.queryByTestId('simulation-point-info')).toBeNull(),
+      )
+
+      // Смена карты снимает выбор точки.
+      clickCanvasAt({ x: 20, y: 20 })
+      await screen.findByTestId('simulation-point-info')
+      fireEvent.change(mapSelect, { target: { value: 'map-2' } })
+      await waitFor(() =>
+        expect(screen.queryByTestId('simulation-point-info')).toBeNull(),
+      )
+      fireEvent.change(mapSelect, { target: { value: MAP_ID } })
+      const scheduleSelect = screen.getByLabelText(
+        'Сохранённые расписания',
+      ) as HTMLSelectElement
+      await waitFor(() =>
+        expect(
+          Array.from(scheduleSelect.options).some(
+            (option) => option.value === SCHEDULE_ID,
+          ),
+        ).toBe(true),
+      )
+      fireEvent.change(scheduleSelect, { target: { value: SCHEDULE_ID } })
+      await waitFor(() =>
+        expect(screen.getByLabelText('Начало запуска')).toHaveValue(
+          '2026-05-01T08:00',
+        ),
+      )
+
+      // Запуск сбрасывает выбранную точку.
+      clickCanvasAt({ x: 20, y: 20 })
+      await screen.findByTestId('simulation-point-info')
+      fireEvent.click(screen.getByTestId('simulation-launch-button'))
+      await waitFor(() =>
+        expect(screen.queryByTestId('simulation-point-info')).toBeNull(),
+      )
+      await waitFor(() =>
+        expect(screen.getByTestId('simulation-status')).toHaveAttribute(
+          'data-status',
+          'preparing',
+        ),
+      )
+      const worker = trackedWorkers[0]!
+      let guard = 0
+      while (
+        screen.getByTestId('simulation-status').getAttribute('data-status') !==
+          'running' &&
+        guard < 200
+      ) {
+        const ran = await act(async () => {
+          const result = worker.timer.runNextDueTask()
+          await flushMicrotasks()
+          return result
+        })
+        if (!ran) break
+        guard += 1
+      }
+      expect(screen.getByTestId('simulation-status')).toHaveAttribute(
+        'data-status',
+        'running',
+      )
+
+      // Во время движения точка выбирается, а deferred поле запрашивается один раз.
+      clickCanvasAt({ x: 20, y: 20 })
+      const liveInfo = await screen.findByTestId('simulation-point-info')
+      expect(liveInfo).toHaveAttribute('data-occupancy', '0')
+      expect(liveInfo).toHaveAttribute('data-capacity', '120')
+      await waitFor(() =>
+        expect(
+          worker.posted.filter(
+            (message) =>
+              typeof message === 'object' &&
+              message !== null &&
+              'kind' in message &&
+              message.kind === 'requestFlowField' &&
+              'goalPointId' in message &&
+              message.goalPointId === ROOM_POINT_ID,
+          ),
+        ).toHaveLength(1),
+      )
+      await flushMicrotasks()
+      await waitFor(() =>
+        expect(
+          screen.getByRole('checkbox', { name: 'Поле потоков' }),
+        ).toBeEnabled(),
+      )
+      const requestCount = worker.posted.filter(
+        (message) =>
+          typeof message === 'object' &&
+          message !== null &&
+          'kind' in message &&
+          message.kind === 'requestFlowField',
+      ).length
+      expect(requestCount).toBe(1)
+      fireEvent.click(screen.getByRole('checkbox', { name: 'Поле потоков' }))
+      expect(screen.getByRole('checkbox', { name: 'Поле потоков' })).toBeChecked()
+      expect(screen.getByTestId('simulation-point-info')).toHaveAttribute(
+        'data-flow-field-checked',
+        'true',
+      )
+      // Повторные снимки не теряют выбранную точку.
+      await advanceTimer(worker, 100)
+      expect(screen.getByTestId('simulation-point-info')).toHaveAttribute(
+        'data-point-id',
+        ROOM_POINT_ID,
+      )
+      expect(
+        worker.posted.filter(
+          (message) =>
+            typeof message === 'object' &&
+            message !== null &&
+            'kind' in message &&
+            message.kind === 'requestFlowField',
+        ).length,
+      ).toBe(1)
+    } finally {
+      clearFlowFieldViews()
+      restoreLayout()
+    }
   }, 40000)
 })

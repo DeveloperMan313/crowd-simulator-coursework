@@ -577,6 +577,63 @@ describe('слой визуализации SimulationSceneLayer', () => {
     expect(mockState.texts).toHaveLength(1)
   })
 
+  it('подсвечивает выбранную точку карты кольцом выбора и сбрасывает его', () => {
+    const palette = makePalette()
+    const map = {
+      id: 'map-1',
+      name: 'Карта',
+      bounds: { x: 0, y: 0, width: 20, height: 20 },
+      obstacles: [],
+      points: [
+        {
+          id: 'point-a',
+          name: 'Точка A',
+          position: { x: 10, y: 10 },
+          room: { capacity: 10, throughput: 2 },
+        },
+      ],
+    }
+    const frame = normalizeSimulationSnapshot(makeSnapshot()).frame
+    const harness = createLayer({
+      frame,
+      agents,
+      selectedAgent: null,
+      selectedPointId: 'point-a',
+    })
+    const context = {
+      ...makeContext(palette, { center: { x: 12, y: 8 }, zoom: 10 }),
+      map,
+    }
+    harness.layer.render(context)
+    const calls = graphicsCalls()
+    const selectionCall = calls.find(
+      (call) =>
+        call.method === 'circle' &&
+        call.args[0] === 10 - 12 &&
+        call.args[1] === 10 - 8 &&
+        Math.abs((call.args[2] as number) - 1.6) < 1e-9,
+    )
+    expect(selectionCall).toBeDefined()
+    const stroke = calls.find(
+      (call) =>
+        call.method === 'stroke' &&
+        (call.args[0] as { color?: number }).color === 0x112233,
+    )
+    expect(stroke).toBeDefined()
+
+    const beforeClear = graphicsCalls().filter((call) => call.method === 'clear').length
+    harness.setData({
+      frame,
+      agents,
+      selectedAgent: null,
+      selectedPointId: null,
+    })
+    harness.layer.render(context)
+    expect(
+      graphicsCalls().filter((call) => call.method === 'clear').length,
+    ).toBeGreaterThan(beforeClear)
+  })
+
   it('освобождает ресурсы слоя при уничтожении', () => {
     const palette = makePalette()
     const snapshot = normalizeSimulationSnapshot(makeSnapshot())
