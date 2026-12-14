@@ -4,6 +4,8 @@ import { Button } from '@/components/ui/button'
 import { getFilterExpressionError } from '@/models/filter'
 import type { RecurrenceRule, ScheduleRecord } from '@/models/schedule'
 import {
+  datePartOfLocalDateTime,
+  epochDayFromDate,
   isValidLocalDate,
   isValidLocalDateTime,
   isValidLocalTime,
@@ -22,7 +24,10 @@ import {
   shiftAutoExperimentEnd,
   updateRecord,
 } from './schedule-operations'
-import { buildScheduleCalendarPreview } from './schedule-calendar'
+import {
+  buildScheduleCalendarPreview,
+  suggestInitialCalendarPage,
+} from './schedule-calendar'
 import { deriveSchedulePeriodFromRecords } from './schedule-period'
 import {
   analyzeScheduleDraft,
@@ -107,6 +112,16 @@ export function ScheduleWorkspace({
   const [manualPeriodDraftId, setManualPeriodDraftId] = useState<string | null>(
     null,
   )
+  const [calendarPageOverride, setCalendarPageOverride] = useState<
+    number | null
+  >(null)
+  const [calendarJumpDate, setCalendarJumpDate] = useState('')
+  const [calendarJumpError, setCalendarJumpError] = useState<string | null>(null)
+
+  useEffect(() => {
+    setCalendarPageOverride(null)
+    setCalendarJumpError(null)
+  }, [draft?.id, draft?.experiment.start, draft?.experiment.end])
 
   // Поля имени и периода привязаны прямо к черновику: правка не теряется при
   // общем сохранении, уходе или импорте с тем же ID.
@@ -129,9 +144,17 @@ export function ScheduleWorkspace({
         : null,
     [draft, map, groups],
   )
+  const requestedCalendarPage =
+    calendarPageOverride ??
+    (draft ? suggestInitialCalendarPage(draft) : 0)
   const preview = useMemo(
-    () => (draft ? buildScheduleCalendarPreview(draft) : null),
-    [draft],
+    () =>
+      draft
+        ? buildScheduleCalendarPreview(draft, {
+            page: requestedCalendarPage,
+          })
+        : null,
+    [draft, requestedCalendarPage],
   )
   const periodSuggestion = useMemo(
     () => (draft ? deriveSchedulePeriodFromRecords(draft) : null),
@@ -296,6 +319,44 @@ export function ScheduleWorkspace({
     updateDraft((schedule) => removeRecord(schedule, recordId))
   }
 
+  const goToCalendarPage = (page: number): void => {
+    if (!preview) return
+    const next = Math.min(
+      preview.pageCount - 1,
+      Math.max(0, Math.trunc(page)),
+    )
+    setCalendarPageOverride(next)
+  }
+
+  const handleCalendarJump = (event: FormEvent<HTMLFormElement>): void => {
+    event.preventDefault()
+    if (!preview || preview.totalDays === 0) {
+      setCalendarJumpError('Период запуска некорректен')
+      return
+    }
+    const raw = calendarJumpDate.trim()
+    if (!isValidLocalDate(raw)) {
+      setCalendarJumpError('Укажите дату в формате ГГГГ-ММ-ДД')
+      return
+    }
+    const periodStartDay = epochDayFromDate(
+      datePartOfLocalDateTime(draft.experiment.start),
+    )
+    const periodEndDay = epochDayFromDate(
+      datePartOfLocalDateTime(draft.experiment.end),
+    )
+    const targetDay = epochDayFromDate(raw)
+    if (targetDay < periodStartDay || targetDay > periodEndDay) {
+      setCalendarJumpError('Дата вне периода запуска')
+      return
+    }
+    const page = Math.floor(
+      (targetDay - periodStartDay) / preview.pageSize,
+    )
+    setCalendarJumpError(null)
+    setCalendarPageOverride(Math.min(preview.pageCount - 1, Math.max(0, page)))
+  }
+
   const handleRecordGroupChange = (recordId: string, groupId: string): void => {
     updateDraft((schedule) => setRecordGroup(schedule, recordId, groupId))
   }
@@ -414,8 +475,10 @@ export function ScheduleWorkspace({
               <input
                 aria-label="Начало эксперимента"
                 className={inputClass}
-                type="datetime-local"
-                step="60"
+                type="text"
+                placeholder="ГГГГ-ММ-ДДTЧЧ:ММ"
+                autoComplete="off"
+                spellCheck={false}
                 value={draft.experiment.start}
                 onChange={(event) =>
                   handlePeriodStartChange(event.target.value)
@@ -427,8 +490,10 @@ export function ScheduleWorkspace({
                 aria-label="Конец эксперимента"
                 aria-invalid={Boolean(periodError)}
                 className={inputClass}
-                type="datetime-local"
-                step="60"
+                type="text"
+                placeholder="ГГГГ-ММ-ДДTЧЧ:ММ"
+                autoComplete="off"
+                spellCheck={false}
                 value={draft.experiment.end}
                 onChange={(event) =>
                   handlePeriodEndChange(event.target.value)
@@ -732,11 +797,13 @@ export function ScheduleWorkspace({
                           <input
                             aria-label={`Дата записи ${record.id}`}
                             className={inputClass}
-                            type="date"
+                            type="text"
+                            placeholder="ГГГГ-ММ-ДД"
+                            autoComplete="off"
+                            spellCheck={false}
                             value={record.rule.date}
                             onChange={(event) => {
                               const value = event.target.value
-                              if (!isValidLocalDate(value)) return
                               handleRuleUpdate(record.id, () => ({
                                 kind: 'date',
                                 date: value,
@@ -792,11 +859,13 @@ export function ScheduleWorkspace({
                             <input
                               aria-label={`Начало диапазона ${record.id}`}
                               className={inputClass}
-                              type="date"
+                              type="text"
+                              placeholder="ГГГГ-ММ-ДД"
+                              autoComplete="off"
+                              spellCheck={false}
                               value={record.rule.startDate}
                               onChange={(event) => {
                                 const value = event.target.value
-                                if (!isValidLocalDate(value)) return
                                 handleRuleUpdate(record.id, (rule) =>
                                   rule.kind === 'dateRange'
                                     ? { ...rule, startDate: value }
@@ -810,11 +879,13 @@ export function ScheduleWorkspace({
                             <input
                               aria-label={`Конец диапазона ${record.id}`}
                               className={inputClass}
-                              type="date"
+                              type="text"
+                              placeholder="ГГГГ-ММ-ДД"
+                              autoComplete="off"
+                              spellCheck={false}
                               value={record.rule.endDate}
                               onChange={(event) => {
                                 const value = event.target.value
-                                if (!isValidLocalDate(value)) return
                                 handleRuleUpdate(record.id, (rule) =>
                                   rule.kind === 'dateRange'
                                     ? { ...rule, endDate: value }
@@ -895,12 +966,80 @@ export function ScheduleWorkspace({
         </div>
 
         {preview.truncated && (
-          <p
-            className="rounded-md border bg-muted/40 px-2 py-1 text-[11px] text-muted-foreground"
+          <div
+            className="space-y-2 rounded-md border bg-muted/40 px-2 py-1.5 text-[11px] text-muted-foreground"
             data-testid="day-tiles-truncated"
           >
-            Показаны первые {preview.days.length} дней из {preview.totalDays}.
-          </p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span data-testid="day-tiles-page">
+                Страница {preview.page + 1} из {preview.pageCount} · дни{' '}
+                {preview.pageStartDate} — {preview.pageEndDate} · всего дней:{' '}
+                {preview.totalDays}
+              </span>
+              <div className="flex flex-wrap items-center gap-1">
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={preview.page <= 0}
+                  onClick={() => goToCalendarPage(preview.page - 1)}
+                >
+                  Назад
+                </Button>
+                <label className="flex items-center gap-1">
+                  <span>Стр.</span>
+                  <input
+                    aria-label="Страница плиток дней"
+                    className="h-6 w-14 rounded-md border border-input bg-background px-1 text-center text-xs text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40"
+                    type="number"
+                    min="1"
+                    max={preview.pageCount}
+                    value={preview.page + 1}
+                    onChange={(event) => {
+                      const value = Number(event.target.value)
+                      if (Number.isFinite(value)) goToCalendarPage(value - 1)
+                    }}
+                  />
+                  <span>из {preview.pageCount}</span>
+                </label>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={preview.page >= preview.pageCount - 1}
+                  onClick={() => goToCalendarPage(preview.page + 1)}
+                >
+                  Вперёд
+                </Button>
+              </div>
+            </div>
+            <form
+              className="flex flex-wrap items-center gap-1.5"
+              onSubmit={handleCalendarJump}
+            >
+              <input
+                aria-label="Дата перехода"
+                className="h-7 w-40 rounded-md border border-input bg-background px-2 text-xs text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40"
+                type="text"
+                placeholder="ГГГГ-ММ-ДД"
+                autoComplete="off"
+                spellCheck={false}
+                value={calendarJumpDate}
+                onChange={(event) => {
+                  setCalendarJumpDate(event.target.value)
+                  setCalendarJumpError(null)
+                }}
+              />
+              <Button type="submit" size="xs" variant="outline">
+                Перейти к дате
+              </Button>
+              {calendarJumpError && (
+                <span role="alert" className="text-[10px] text-destructive">
+                  {calendarJumpError}
+                </span>
+              )}
+            </form>
+          </div>
         )}
 
         {preview.days.length === 0 ? (

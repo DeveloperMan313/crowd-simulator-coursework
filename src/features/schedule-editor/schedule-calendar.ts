@@ -3,6 +3,8 @@ import {
   dateFromEpochDay,
   datePartOfLocalDateTime,
   epochDayFromDate,
+  isValidLocalDate,
+  isValidLocalDateTime,
   isValidLocalTime,
   timeToMinutes,
   tryParseLocalDateTime,
@@ -31,41 +33,100 @@ export interface ScheduleCalendarPreview {
   days: ScheduleDayTile[]
   totalDays: number
   truncated: boolean
+  page: number
+  pageCount: number
+  pageSize: number
+  pageStartDate: string
+  pageEndDate: string
+}
+
+export interface ScheduleCalendarPreviewOptions {
+  maxDays?: number
+  page?: number
 }
 
 /**
- * Собирает плитки дней для отображения. Даты и применение правил вычисляются
+ * Для загруженного длинного расписания с конечными правилами открывает страницу
+ * с самой ранней датой записи, чтобы первая страница не была пустой.
+ */
+export function suggestInitialCalendarPage(
+  schedule: ScheduleEntity,
+  pageSize: number = DEFAULT_CALENDAR_PREVIEW_DAYS,
+): number {
+  if (!isValidLocalDateTime(schedule.experiment.start)) return 0
+  const safePageSize = Math.max(1, Math.trunc(pageSize))
+  const periodStartDay = epochDayFromDate(
+    datePartOfLocalDateTime(schedule.experiment.start),
+  )
+  let earliestDay: number | null = null
+  for (const record of schedule.records) {
+    let startDate: string
+    if (record.rule.kind === 'date') {
+      startDate = record.rule.date
+    } else if (record.rule.kind === 'dateRange') {
+      startDate = record.rule.startDate
+    } else {
+      return 0
+    }
+    if (!isValidLocalDate(startDate)) return 0
+    const day = epochDayFromDate(startDate)
+    if (earliestDay === null || day < earliestDay) earliestDay = day
+  }
+  if (earliestDay === null || earliestDay <= periodStartDay) return 0
+  return Math.floor((earliestDay - periodStartDay) / safePageSize)
+}
+
+/**
+ * Собирает плитки одного окна дней периода. Даты и применение правил вычисляются
  * существующей функцией движка listRuleDatesInPeriod, без дублирования календарной логики.
- * Для очень длинных периодов показывается ограниченное число первых дней.
+ * Для очень длинных периодов рендерится только выбранная страница, а не весь диапазон.
  */
 export function buildScheduleCalendarPreview(
   schedule: ScheduleEntity,
-  options: { maxDays?: number } = {},
+  options: ScheduleCalendarPreviewOptions = {},
 ): ScheduleCalendarPreview {
   const period = schedule.experiment
   const periodStartMs = tryParseLocalDateTime(period.start)
   const periodEndMs = tryParseLocalDateTime(period.end)
+  const maxDays = Math.max(
+    1,
+    Math.trunc(options.maxDays ?? DEFAULT_CALENDAR_PREVIEW_DAYS),
+  )
   if (
     periodStartMs === null ||
     periodEndMs === null ||
     periodStartMs >= periodEndMs
   ) {
-    return { days: [], totalDays: 0, truncated: false }
+    return {
+      days: [],
+      totalDays: 0,
+      truncated: false,
+      page: 0,
+      pageCount: 1,
+      pageSize: maxDays,
+      pageStartDate: '',
+      pageEndDate: '',
+    }
   }
 
   const startDay = epochDayFromDate(datePartOfLocalDateTime(period.start))
   const endDay = epochDayFromDate(datePartOfLocalDateTime(period.end))
   const totalDays = endDay - startDay + 1
-  const maxDays = Math.max(
-    1,
-    Math.trunc(options.maxDays ?? DEFAULT_CALENDAR_PREVIEW_DAYS),
-  )
-  const truncated = totalDays > maxDays
-  const previewEndDay = truncated ? startDay + maxDays - 1 : endDay
-  const previewEnd = truncated
-    ? `${dateFromEpochDay(previewEndDay + 1)}T00:00`
-    : period.end
-  const previewPeriod: ExperimentPeriod = { start: period.start, end: previewEnd }
+  const pageCount = Math.max(1, Math.ceil(totalDays / maxDays))
+  const requestedPage = Math.trunc(options.page ?? 0)
+  const page = Math.min(pageCount - 1, Math.max(0, requestedPage))
+  const pageStartDay = startDay + page * maxDays
+  const pageEndDay = Math.min(endDay, pageStartDay + maxDays - 1)
+  const pageStartDate = dateFromEpochDay(pageStartDay)
+  const pageEndDate = dateFromEpochDay(pageEndDay)
+  const truncated = pageCount > 1
+  const previewStart =
+    page === 0 ? period.start : `${pageStartDate}T00:00`
+  const previewEnd =
+    pageEndDay === endDay
+      ? period.end
+      : `${dateFromEpochDay(pageEndDay + 1)}T00:00`
+  const previewPeriod: ExperimentPeriod = { start: previewStart, end: previewEnd }
 
   const occurrencesByDate = new Map<string, ScheduleDayOccurrence[]>()
   for (const record of schedule.records) {
@@ -99,7 +160,7 @@ export function buildScheduleCalendarPreview(
   }
 
   const dates = new Set<string>()
-  for (let day = startDay; day <= previewEndDay; day += 1) {
+  for (let day = pageStartDay; day <= pageEndDay; day += 1) {
     dates.add(dateFromEpochDay(day))
   }
   for (const date of occurrencesByDate.keys()) dates.add(date)
@@ -114,5 +175,14 @@ export function buildScheduleCalendarPreview(
     ),
   }))
 
-  return { days, totalDays, truncated }
+  return {
+    days,
+    totalDays,
+    truncated,
+    page,
+    pageCount,
+    pageSize: maxDays,
+    pageStartDate,
+    pageEndDate,
+  }
 }

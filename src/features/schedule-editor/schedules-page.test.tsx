@@ -1009,6 +1009,179 @@ describe('страница /schedules', () => {
     })
   }, 30000)
 
+  it('открывает дни после 31-го через страницы и переход к дате без рендера всего периода', async () => {
+    const repo = new LocalRepository(getDatabase())
+    await repo.saveMap(makeMap())
+    await repo.saveGroup(makeGroup())
+    await repo.saveSchedule(
+      makeSchedule({
+        id: 'schedule-long-calendar',
+        name: 'Длинный период',
+        experiment: {
+          start: '2026-01-01T00:00',
+          end: '2026-02-10T00:00',
+        },
+        records: [
+          {
+            id: 'record-late',
+            groupId: GROUP_ID,
+            destinationPointId: ROOM_POINT_ID,
+            interval: { start: '09:00', end: '10:00' },
+            rule: { kind: 'date', date: '2026-02-05' },
+          },
+        ],
+      }),
+    )
+
+    render(<SchedulesPage />)
+    await waitFor(() =>
+      expect(
+        selectOptions('Сохранённые расписания').some(
+          (option) => option.value === 'schedule-long-calendar',
+        ),
+      ).toBe(true),
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Открыть' }))
+    await waitFor(() =>
+      expect(screen.getByTestId('schedule-workspace')).toHaveAttribute(
+        'data-schedule-id',
+        'schedule-long-calendar',
+      ),
+    )
+    await waitFor(() =>
+      expect(screen.getByTestId('day-tiles-truncated')).toHaveTextContent(
+        'Страница 2 из 2',
+      ),
+    )
+    expect(
+      document.querySelector(
+        '[data-testid="day-tile"][data-date="2026-02-05"]',
+      ),
+    ).not.toBeNull()
+    expect(screen.getAllByTestId('day-tile').length).toBeLessThanOrEqual(31)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Назад' }))
+    await waitFor(() =>
+      expect(
+        document.querySelector(
+          '[data-testid="day-tile"][data-date="2026-01-01"]',
+        ),
+      ).not.toBeNull(),
+    )
+    expect(
+      document.querySelector(
+        '[data-testid="day-tile"][data-date="2026-02-05"]',
+      ),
+    ).toBeNull()
+    expect(screen.getAllByTestId('day-tile')).toHaveLength(31)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Вперёд' }))
+    await waitFor(() =>
+      expect(
+        document.querySelector(
+          '[data-testid="day-tile"][data-date="2026-02-05"]',
+        ),
+      ).not.toBeNull(),
+    )
+    expect(screen.getAllByTestId('day-tile')).toHaveLength(10)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Назад' }))
+    fireEvent.change(field('Дата перехода'), {
+      target: { value: '2026-02-05' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Перейти к дате' }))
+    await waitFor(() =>
+      expect(
+        document.querySelector(
+          '[data-testid="day-tile"][data-date="2026-02-05"]',
+        ),
+      ).not.toBeNull(),
+    )
+    expect(screen.getByTestId('day-tiles-page')).toHaveTextContent(
+      'Страница 2 из 2',
+    )
+
+    fireEvent.change(field('Дата перехода'), {
+      target: { value: '2027-01-01' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Перейти к дате' }))
+    expect(screen.getByRole('alert')).toHaveTextContent('Дата вне периода запуска')
+
+    fireEvent.change(field('Страница плиток дней'), {
+      target: { value: '1' },
+    })
+    await waitFor(() =>
+      expect(
+        document.querySelector(
+          '[data-testid="day-tile"][data-date="2026-01-01"]',
+        ),
+      ).not.toBeNull(),
+    )
+  }, 30000)
+
+  it('показывает и позволяет редактировать даты года 0000 в текстовых полях', async () => {
+    const repo = new LocalRepository(getDatabase())
+    await repo.saveMap(makeMap())
+    await repo.saveGroup(makeGroup())
+    await repo.saveSchedule(
+      makeSchedule({
+        id: 'schedule-year-zero',
+        name: 'Год 0000',
+        experiment: {
+          start: '0000-02-28T00:00',
+          end: '0000-03-01T00:00',
+        },
+        records: [
+          {
+            id: 'record-1',
+            groupId: GROUP_ID,
+            destinationPointId: ROOM_POINT_ID,
+            interval: { start: '09:00', end: '10:00' },
+            rule: { kind: 'date', date: '0000-02-29' },
+          },
+        ],
+      }),
+    )
+
+    render(<SchedulesPage />)
+    await waitFor(() =>
+      expect(
+        selectOptions('Сохранённые расписания').some(
+          (option) => option.value === 'schedule-year-zero',
+        ),
+      ).toBe(true),
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Открыть' }))
+    await waitFor(() =>
+      expect(screen.getByTestId('schedule-workspace')).toHaveAttribute(
+        'data-schedule-id',
+        'schedule-year-zero',
+      ),
+    )
+    expect(field('Начало эксперимента')).toHaveValue('0000-02-28T00:00')
+    expect(field('Конец эксперимента')).toHaveValue('0000-03-01T00:00')
+    expect(field('Дата записи record-1')).toHaveValue('0000-02-29')
+    expect(
+      document.querySelector(
+        '[data-testid="day-tile"][data-date="0000-02-29"]',
+      ),
+    ).not.toBeNull()
+
+    fireEvent.change(field('Начало эксперимента'), {
+      target: { value: '0000-02-28T01:00' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Применить период' }))
+    expect(field('Начало эксперимента')).toHaveValue('0000-02-28T01:00')
+    fireEvent.change(field('Дата записи record-1'), {
+      target: { value: '0000-03-01' },
+    })
+    expect(field('Дата записи record-1')).toHaveValue('0000-03-01')
+    expect(useEditorStore.getState().schedules.draft?.records[0]?.rule).toEqual({
+      kind: 'date',
+      date: '0000-03-01',
+    })
+  }, 30000)
+
   it('не теряет неприменённые имя и период при сохранении и повторном входе', async () => {
     const repo = new LocalRepository(getDatabase())
     await repo.saveMap(makeMap())
