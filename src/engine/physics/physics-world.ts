@@ -16,7 +16,8 @@ export const DEFAULT_PHYSICS_COLLISION_ITERATIONS = 3
 
 const MIN_DIRECTION_SPEED_MPS = 1e-9
 const MIN_DIRECTION_LENGTH = 1e-12
-const ALIGNMENT_BOUNDARY_EPSILON = 1e-12
+/** Меньше разности косинусов для 30° и 30°−10⁻¹⁰°, но покрывает округление double. */
+const ALIGNMENT_BOUNDARY_EPSILON = 1e-14
 const MAX_ARRAY_LENGTH = 0x7fffffff
 
 export interface PhysicsOptions {
@@ -347,6 +348,7 @@ export class PhysicsWorld {
     let directionSumY = 0
     let separationSumX = 0
     let separationSumY = 0
+    let neighborCount = 0
 
     const neighborVisitor: SpatialNeighborVisitor = (
       neighborIndex,
@@ -356,6 +358,7 @@ export class PhysicsWorld {
     ) => {
       const distance = Math.sqrt(distanceSquared)
       if (separationWeight > 0 && neighborRadiusM > 0) {
+        neighborCount += 1
         let awayX: number
         let awayY: number
         if (distance > 0) {
@@ -428,6 +431,7 @@ export class PhysicsWorld {
       directionSumY = 0
       separationSumX = 0
       separationSumY = 0
+      neighborCount = 0
       selfIndex = index
       this.spatialGrid.forEachNeighbors(index, neighborRadiusM, neighborVisitor)
 
@@ -456,16 +460,13 @@ export class PhysicsWorld {
 
       let desiredVelocityX = followVelocityX * followWeight
       let desiredVelocityY = followVelocityY * followWeight
-      if (separationWeight > 0) {
-        const separationLength = Math.hypot(
-          separationSumX,
-          separationSumY,
-        )
-        if (separationLength > MIN_DIRECTION_LENGTH) {
-          const scale = (maxSpeed * separationWeight) / separationLength
-          desiredVelocityX += separationSumX * scale
-          desiredVelocityY += separationSumY * scale
-        }
+      if (separationWeight > 0 && neighborCount > 0) {
+        // Сохраняем величину и затухание, усредняя вклад соседей в радиусе.
+        const averageX = separationSumX / neighborCount
+        const averageY = separationSumY / neighborCount
+        const scale = maxSpeed * separationWeight
+        desiredVelocityX += averageX * scale
+        desiredVelocityY += averageY * scale
       }
 
       const desiredLength = Math.hypot(desiredVelocityX, desiredVelocityY)

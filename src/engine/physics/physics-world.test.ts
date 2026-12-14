@@ -350,60 +350,50 @@ describe('Boids, направление и группы', () => {
     expect(control.state.vx[0]).toBeCloseTo(1.5, 10)
   })
 
-  it('исключает соседа с отклонением ровно 30° и включает меньше 30°', () => {
-    const exactWorld = createWorld(
-      [
-        {
-          x: 5,
-          y: 5,
-          radius: 0.2,
-          maxSpeed: 1.5,
-          acceleration: 1000,
-        },
-        {
-          x: 6,
-          y: 5,
-          vx: Math.cos(Math.PI / 6),
-          vy: Math.sin(Math.PI / 6),
-          radius: 0.2,
-          maxSpeed: 1.5,
-          acceleration: 0,
-        },
-      ],
-      { separationWeight: 0 },
-    )
-    const exactNav = directionField(2, 1, 0)
-    stepWorld(exactWorld, exactNav.directionX, exactNav.directionY, 0.01)
-    expect(exactWorld.state.vx[0]).toBeCloseTo(1.5, 9)
-    expect(exactWorld.state.vy[0]).toBeCloseTo(0, 12)
+  it('строго сравнивает 30°: 29,9999999999° включается, ровно 30° исключается', () => {
+    const measured = [29.99, 30, 30.01, 30 - 1e-10].map((angleDeg) => {
+      const rad = (angleDeg * Math.PI) / 180
+      const world = createWorld(
+        [
+          {
+            x: 5,
+            y: 5,
+            radius: 0.2,
+            maxSpeed: 1.5,
+            acceleration: 1000,
+          },
+          {
+            x: 6,
+            y: 5,
+            vx: Math.cos(rad),
+            vy: Math.sin(rad),
+            radius: 0.2,
+            maxSpeed: 1.5,
+            acceleration: 0,
+          },
+        ],
+        { separationWeight: 0 },
+      )
+      const nav = directionField(2, 1, 0)
+      stepWorld(world, nav.directionX, nav.directionY, 0.01)
+      return {
+        angleDeg,
+        vx: world.state.vx[0]!,
+        vy: world.state.vy[0]!,
+      }
+    })
 
-    const belowAngleDeg = 30 - 0.01
-    const belowRad = (belowAngleDeg * Math.PI) / 180
-    const insideWorld = createWorld(
-      [
-        {
-          x: 5,
-          y: 5,
-          radius: 0.2,
-          maxSpeed: 1.5,
-          acceleration: 1000,
-        },
-        {
-          x: 6,
-          y: 5,
-          vx: Math.cos(belowRad),
-          vy: Math.sin(belowRad),
-          radius: 0.2,
-          maxSpeed: 1.5,
-          acceleration: 0,
-        },
-      ],
-      { separationWeight: 0 },
+    expect(measured[0]!.vy).toBeCloseTo(Math.sin((29.99 * Math.PI) / 180), 8)
+    expect(measured[0]!.vy).toBeGreaterThan(0.49)
+    expect(measured[1]!.vx).toBeCloseTo(1.5, 9)
+    expect(measured[1]!.vy).toBeCloseTo(0, 12)
+    expect(measured[2]!.vx).toBeCloseTo(1.5, 9)
+    expect(measured[2]!.vy).toBeCloseTo(0, 12)
+    expect(measured[3]!.vy).toBeGreaterThan(0.49)
+    expect(measured[3]!.vy).toBeCloseTo(
+      Math.sin(((30 - 1e-10) * Math.PI) / 180),
+      8,
     )
-    const insideNav = directionField(2, 1, 0)
-    stepWorld(insideWorld, insideNav.directionX, insideNav.directionY, 0.01)
-    expect(insideWorld.state.vx[0]).toBeCloseTo(Math.cos(belowRad), 8)
-    expect(insideWorld.state.vy[0]).toBeCloseTo(Math.sin(belowRad), 8)
   })
 
   it('усредняет скорость и направление подходящих соседей, неподвижный сосед не ломает согласование', () => {
@@ -468,8 +458,21 @@ describe('separation и разрешение пересечений', () => {
     )
     const noNav = directionField(2, 0, 0)
     stepWorld(pairWorld, noNav.directionX, noNav.directionY, 0.01)
-    expect(pairWorld.state.vx[0]).toBeCloseTo(-1, 9)
-    expect(pairWorld.state.vx[1]).toBeCloseTo(1, 9)
+    // d = 0.8 м, falloff = 1 − 0.8/2 = 0.6; сила сохраняет величину и затухание.
+    expect(pairWorld.state.vx[0]).toBeCloseTo(-0.6, 9)
+    expect(pairWorld.state.vx[1]).toBeCloseTo(0.6, 9)
+
+    const weakWorld = createWorld(
+      [
+        { x: 5, y: 5, maxSpeed: 1, acceleration: 1000 },
+        { x: 6.9, y: 5, maxSpeed: 1, acceleration: 1000 },
+      ],
+      { separationWeight: 1, followWeight: 0 },
+    )
+    stepWorld(weakWorld, noNav.directionX, noNav.directionY, 0.01)
+    // На расстоянии 1.9 м falloff = 0.05, а не полная единичная сила.
+    expect(weakWorld.state.vx[0]).toBeCloseTo(-0.05, 9)
+    expect(weakWorld.state.vx[1]).toBeCloseTo(0.05, 9)
 
     const coincidentWorld = createWorld(
       [
