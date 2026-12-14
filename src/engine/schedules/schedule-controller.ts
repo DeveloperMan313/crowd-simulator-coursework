@@ -168,6 +168,7 @@ export class ScheduleRoomController {
 
   private navigation: ScheduleNavigationSource
   private readonly routeCache = new RouteLengthCache()
+  private readonly planningReferencePositions = new Map<string, Vec2 | null>()
   private readonly pointsById: Map<string, MapPoint>
   private readonly groupPlans = new Map<string, GroupPlan>()
   private readonly bindingStartPointIds = new Map<string, string>()
@@ -660,7 +661,7 @@ export class ScheduleRoomController {
         sourcePointId,
       )
       if (pathLengthM === null) {
-        pathLengthM = this.routeLengthForAnchor(
+        pathLengthM = this.planningRouteLength(
           runtime,
           occurrence.destinationPointId,
           sourcePointId,
@@ -673,7 +674,7 @@ export class ScheduleRoomController {
     ) {
       pathLengthM = runtime.departureCacheLengthM
     } else {
-      pathLengthM = this.routeLengthForAnchor(
+      pathLengthM = this.planningRouteLength(
         runtime,
         occurrence.destinationPointId,
         sourcePointId,
@@ -707,6 +708,77 @@ export class ScheduleRoomController {
       occurrence.startMs -
       (travelSeconds + waitSeconds) * MS_PER_SECOND
     )
+  }
+
+  /**
+   * Длина для плановой оценки времени отправления. Если номинальная точка
+   * (центр двери) геометрически недопустима для диска агента, используется
+   * ближайшая допустимая опорная позиция выхода. Это только оценка L и
+   * отдельный ключ кэша; проверка доступности после выхода выполняется из
+   * фактической позиции события exitPlacements.
+   */
+  private planningRouteLength(
+    runtime: AgentRuntime,
+    destinationPointId: string,
+    sourcePointId: string,
+  ): number | null {
+    const source = this.requirePoint(sourcePointId)
+    const radiusM = runtime.agent.radiusM
+    if (checkPosition(this.map, source.position, radiusM).allowed) {
+      return this.routeLengthForAnchor(runtime, destinationPointId, sourcePointId)
+    }
+    if (!checkPosition(this.map, source.position, 0).allowed) {
+      // Некорректная даже для точки карта не даёт геометрической опоры;
+      // сохраняем прежний плановый расчёт от номинальной точки.
+      return this.routeLengthForAnchor(runtime, destinationPointId, sourcePointId)
+    }
+    const reference = this.planningReferencePosition(
+      sourcePointId,
+      source.position,
+      radiusM,
+    )
+    if (reference === null) return null
+    return this.routeLengthFromPosition(
+      runtime,
+      destinationPointId,
+      reference,
+      `planning-ref:${sourcePointId}`,
+    )
+  }
+
+  private planningReferencePosition(
+    pointId: string,
+    nominalPosition: Vec2,
+    radiusM: number,
+  ): Vec2 | null {
+    const key = `${pointId}\u0000${radiusM}`
+    if (this.planningReferencePositions.has(key)) {
+      return this.planningReferencePositions.get(key) ?? null
+    }
+    const stepM = 0.05
+    const maxRadiusM = 5
+    const directions = 16
+    let found: Vec2 | null = null
+    const ringCount = Math.ceil(maxRadiusM / stepM)
+    for (let ring = 1; ring <= ringCount && found === null; ring += 1) {
+      const distance = Math.min(ring * stepM, maxRadiusM)
+      for (let direction = 0; direction < directions; direction += 1) {
+        const angle = (2 * Math.PI * direction) / directions
+        const candidate = {
+          x: nominalPosition.x + Math.cos(angle) * distance,
+          y: nominalPosition.y + Math.sin(angle) * distance,
+        }
+        if (
+          checkPosition(this.map, candidate, radiusM).allowed &&
+          checkPath(this.map, nominalPosition, candidate, 0).allowed
+        ) {
+          found = candidate
+          break
+        }
+      }
+    }
+    this.planningReferencePositions.set(key, found)
+    return found
   }
 
   private routeLengthForAnchor(

@@ -859,6 +859,74 @@ describe('ScheduleRoomController: недостижимые цели', () => {
     expect(controller.getAgentState(0).status).toBe('moving')
   })
 
+  it('для раннего выхода у стены оценивает L от геометрически допустимой опорной позиции', () => {
+    const map = makeMap(
+      [
+        { id: 'start', x: 1.5, y: 3 },
+        { id: 'room-a', x: 4.9, y: 3, throughput: 2 },
+        { id: 'room-b', x: 2, y: 3, throughput: 2 },
+      ],
+      { x: 0, y: 0, width: 12, height: 8 },
+      [
+        {
+          id: 'wall',
+          name: 'wall',
+          closed: false,
+          vertices: [
+            { x: 5, y: 0 },
+            { x: 5, y: 8 },
+          ],
+        },
+      ],
+    )
+    const group = makeGroup({ speeds: [2], radii: [0.25] })
+    const schedule = makeSchedule({
+      start: '2026-05-01T10:00',
+      end: '2026-05-01T10:03',
+      records: [
+        makeRecord('r-a', '10:00', '10:01', 'room-a'),
+        makeRecord('r-b', '10:01', '10:02', 'room-b'),
+      ],
+    })
+    const navigation = prepareNavigation({
+      map,
+      activeParticipants: group.members,
+      goalPointIds: ['room-a', 'room-b'],
+    })
+    expect(
+      navigation.getRouteLength('room-b', { x: 4.9, y: 3 }, 0.25),
+    ).toBeNull()
+    const controller = new ScheduleRoomController({
+      map,
+      schedule,
+      groups: [group],
+      navigation,
+    })
+    const atDoor = positionsAt([{ x: 4.9, y: 3 }])
+    expect(
+      controller.advanceElapsed(0, atDoor).events.map((event) => event.kind),
+    ).toEqual(['entry'])
+    let exitEvent: ReturnType<typeof controller.advanceElapsed>['events'][number] | undefined
+    for (let tick = 1; tick <= 600 && !exitEvent; tick += 1) {
+      const result = controller.advanceElapsed(tick / 10, atDoor)
+      exitEvent = result.events.find((event) => event.kind === 'exit')
+      if (exitEvent) {
+        const placement = result.exitPlacements[0]!
+        const actualLength = navigation.getRouteLength(
+          'room-b',
+          { x: placement.x, y: placement.y },
+          0.25,
+        )
+        expect(actualLength).not.toBeNull()
+        const expectedDeparture = 60 - (actualLength! / 2) * 1.2
+        const exitAt = (exitEvent.timeMs - controller.periodStartMs) / 1000
+        expect(exitAt).toBeLessThan(expectedDeparture + 0.100001)
+        expect(exitAt).toBeCloseTo(58.4, 5)
+      }
+    }
+    expect(exitEvent).toBeDefined()
+  })
+
   it('после выхода у стены проверяет доступность из exitPlacements, а не из непроходимого центра двери', () => {
     const map = makeMap(
       [
