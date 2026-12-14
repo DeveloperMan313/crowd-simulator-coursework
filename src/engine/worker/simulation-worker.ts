@@ -1,6 +1,9 @@
 import {
   createSimulationLaunchSnapshot,
   isSimulationSpeed,
+  isValidSimulationZoneId,
+  parseSimulationAnalyticsReportMeta,
+  parseSimulationZoneConfig,
   SIMULATION_SPEEDS,
   SimulationRun,
   type SimulationLaunchSnapshot,
@@ -12,7 +15,12 @@ import {
   type SimulationStepHooks,
 } from '@/engine/core'
 import {
+  createAnalyticsDocument,
+  serializeExchangeDocument,
+} from '@/models/documents'
+import {
   SIMULATION_PROTOCOL_VERSION,
+  type AnalyticsReportMessage,
   type CommandResultMessage,
   type ControllerToWorkerMessage,
   type PreparedMessage,
@@ -21,6 +29,7 @@ import {
   type SnapshotMessage,
   type WorkerErrorMessage,
   type WorkerToControllerMessage,
+  type ZoneAnalyticsMessage,
 } from './protocol'
 
 export interface SimulationWorkerTimer {
@@ -239,6 +248,28 @@ export class SimulationWorkerRuntime {
           raw as ControllerToWorkerMessage & { kind: 'requestSnapshot' },
         )
         return
+      case 'upsertZone':
+        this.handleUpsertZone(
+          raw as ControllerToWorkerMessage & { kind: 'upsertZone' },
+        )
+        return
+      case 'deleteZone':
+        this.handleDeleteZone(
+          raw as ControllerToWorkerMessage & { kind: 'deleteZone' },
+        )
+        return
+      case 'requestAnalytics':
+        this.handleRequestAnalytics(
+          raw as ControllerToWorkerMessage & { kind: 'requestAnalytics' },
+        )
+        return
+      case 'requestAnalyticsReport':
+        this.handleRequestAnalyticsReport(
+          raw as ControllerToWorkerMessage & {
+            kind: 'requestAnalyticsReport'
+          },
+        )
+        return
       case 'ackSnapshot':
         this.handleAckSnapshot(
           raw as ControllerToWorkerMessage & { kind: 'ackSnapshot' },
@@ -397,7 +428,11 @@ export class SimulationWorkerRuntime {
     }
   }
 
-  private finalizePreparation(run: ActiveRun, forcePaused = false): boolean {
+  private finalizePreparation(
+    run: ActiveRun,
+    forcePaused = false,
+    emitAnalytics = true,
+  ): boolean {
     if (!this.isCurrent(run)) return false
     try {
       const completed = run.simulation.isCompleted
@@ -425,6 +460,7 @@ export class SimulationWorkerRuntime {
       }
       this.emit(preparedMessage)
       this.requestSnapshot(run, true)
+      if (emitAnalytics) this.emitZoneAnalytics(run)
       if (run.status === 'running') {
         run.lastTickAt = this.timer.now()
         run.accumulatorSeconds = 0
@@ -503,10 +539,12 @@ export class SimulationWorkerRuntime {
       run.status = 'paused'
       this.emitCommandResult(run.runId, requestId, 'pause', true, 'paused')
       this.requestSnapshot(run, true)
+      this.emitZoneAnalytics(run, requestId)
       return
     }
     if (run.status === 'paused') {
       this.emitCommandResult(run.runId, requestId, 'pause', true, 'paused')
+      this.emitZoneAnalytics(run, requestId)
       return
     }
     this.emitCommandResult(
@@ -583,7 +621,7 @@ export class SimulationWorkerRuntime {
         // подготовку повторно, сразу переводим тот же запуск в paused.
         run.pauseRequested = false
         run.accumulatorSeconds = 0
-        if (this.finalizePreparation(run, true)) {
+        if (this.finalizePreparation(run, true, false)) {
           this.emitCommandResult(
             run.runId,
             requestId,
@@ -591,6 +629,7 @@ export class SimulationWorkerRuntime {
             true,
             'paused',
           )
+          this.emitZoneAnalytics(run, requestId)
         }
         return
       }
@@ -625,6 +664,7 @@ export class SimulationWorkerRuntime {
       run.snapshotDirty = false
       this.emitCommandResult(run.runId, requestId, 'reset', true, 'paused')
       this.requestSnapshot(run, true)
+      this.emitZoneAnalytics(run, requestId)
       return
     }
     this.emitCommandResult(
@@ -778,6 +818,252 @@ export class SimulationWorkerRuntime {
       run.status,
     )
     this.requestSnapshot(run, true)
+  }
+
+  private handleUpsertZone(message: {
+    readonly runId?: unknown
+    readonly requestId?: unknown
+    readonly zone?: unknown
+  }): void {
+    const requestId =
+      typeof message.requestId === 'string' ? message.requestId : undefined
+    const run = this.resolveRunForCommand(
+      message.runId,
+      requestId,
+      'upsertZone',
+    )
+    if (!run) return
+    if (run.status !== 'paused') {
+      this.emitCommandResult(
+        run.runId,
+        requestId,
+        'upsertZone',
+        false,
+        run.status,
+        'NOT_PAUSED',
+        'Редактирование зон доступно только на паузе',
+      )
+      return
+    }
+    const parsed = parseSimulationZoneConfig(message.zone)
+    if (!parsed.ok) {
+      this.emitCommandResult(
+        run.runId,
+        requestId,
+        'upsertZone',
+        false,
+        run.status,
+        'INVALID_ZONE',
+        parsed.issues[0]?.message ?? 'Некорректная конфигурация зоны',
+      )
+      return
+    }
+    try {
+      run.simulation.upsertAnalyticsZone(parsed.config)
+    } catch (error) {
+      this.emitCommandResult(
+        run.runId,
+        requestId,
+        'upsertZone',
+        false,
+        run.status,
+        'INVALID_ZONE',
+        errorMessage(error),
+      )
+      return
+    }
+    this.emitCommandResult(
+      run.runId,
+      requestId,
+      'upsertZone',
+      true,
+      run.status,
+    )
+    this.emitZoneAnalytics(run, requestId)
+  }
+
+  private handleDeleteZone(message: {
+    readonly runId?: unknown
+    readonly requestId?: unknown
+    readonly zoneId?: unknown
+  }): void {
+    const requestId =
+      typeof message.requestId === 'string' ? message.requestId : undefined
+    const run = this.resolveRunForCommand(
+      message.runId,
+      requestId,
+      'deleteZone',
+    )
+    if (!run) return
+    if (run.status !== 'paused') {
+      this.emitCommandResult(
+        run.runId,
+        requestId,
+        'deleteZone',
+        false,
+        run.status,
+        'NOT_PAUSED',
+        'Удаление зон доступно только на паузе',
+      )
+      return
+    }
+    if (!isValidSimulationZoneId(message.zoneId)) {
+      this.emitCommandResult(
+        run.runId,
+        requestId,
+        'deleteZone',
+        false,
+        run.status,
+        'INVALID_ZONE',
+        'Идентификатор зоны должен быть непустой строкой',
+      )
+      return
+    }
+    if (!run.simulation.removeAnalyticsZone(message.zoneId)) {
+      this.emitCommandResult(
+        run.runId,
+        requestId,
+        'deleteZone',
+        false,
+        run.status,
+        'ZONE_NOT_FOUND',
+        `Зона «${message.zoneId}» не найдена`,
+      )
+      return
+    }
+    this.emitCommandResult(
+      run.runId,
+      requestId,
+      'deleteZone',
+      true,
+      run.status,
+    )
+    this.emitZoneAnalytics(run, requestId)
+  }
+
+  private handleRequestAnalytics(message: {
+    readonly runId?: unknown
+    readonly requestId?: unknown
+  }): void {
+    const requestId =
+      typeof message.requestId === 'string' ? message.requestId : undefined
+    const run = this.resolveRunForCommand(
+      message.runId,
+      requestId,
+      'requestAnalytics',
+    )
+    if (!run) return
+    if (run.status !== 'paused') {
+      this.emitCommandResult(
+        run.runId,
+        requestId,
+        'requestAnalytics',
+        false,
+        run.status,
+        'NOT_PAUSED',
+        'Сводки аналитики доступны на паузе',
+      )
+      return
+    }
+    this.emitCommandResult(
+      run.runId,
+      requestId,
+      'requestAnalytics',
+      true,
+      run.status,
+    )
+    this.emitZoneAnalytics(run, requestId)
+  }
+
+  private handleRequestAnalyticsReport(message: {
+    readonly runId?: unknown
+    readonly requestId?: unknown
+    readonly meta?: unknown
+  }): void {
+    const requestId =
+      typeof message.requestId === 'string' ? message.requestId : undefined
+    const run = this.resolveRunForCommand(
+      message.runId,
+      requestId,
+      'requestAnalyticsReport',
+    )
+    if (!run) return
+    if (run.status !== 'paused') {
+      this.emitCommandResult(
+        run.runId,
+        requestId,
+        'requestAnalyticsReport',
+        false,
+        run.status,
+        'NOT_PAUSED',
+        'Отчёт аналитики доступен на паузе',
+      )
+      return
+    }
+    const metaParsed = parseSimulationAnalyticsReportMeta(message.meta)
+    if (!metaParsed.ok) {
+      this.emitCommandResult(
+        run.runId,
+        requestId,
+        'requestAnalyticsReport',
+        false,
+        run.status,
+        'INVALID_REPORT_META',
+        metaParsed.message,
+      )
+      return
+    }
+    let report: ReturnType<SimulationRun['buildAnalyticsReport']>
+    let json: string
+    try {
+      report = run.simulation.buildAnalyticsReport(metaParsed.meta)
+      json = serializeExchangeDocument(createAnalyticsDocument(report))
+    } catch (error) {
+      this.emitCommandResult(
+        run.runId,
+        requestId,
+        'requestAnalyticsReport',
+        false,
+        run.status,
+        'REPORT_FAILED',
+        errorMessage(error),
+      )
+      return
+    }
+    this.emitCommandResult(
+      run.runId,
+      requestId,
+      'requestAnalyticsReport',
+      true,
+      run.status,
+    )
+    const reportMessage: AnalyticsReportMessage = {
+      protocolVersion: SIMULATION_PROTOCOL_VERSION,
+      kind: 'analyticsReport',
+      runId: run.runId,
+      ...(requestId !== undefined ? { requestId } : {}),
+      status: run.status,
+      modelTimeMs: run.simulation.modelTimeMs,
+      report,
+      json,
+    }
+    this.emit(reportMessage)
+  }
+
+  private emitZoneAnalytics(run: ActiveRun, requestId?: string): void {
+    if (!this.isCurrent(run)) return
+    const summaries = run.simulation.getAnalyticsSummaries()
+    const message: ZoneAnalyticsMessage = {
+      protocolVersion: SIMULATION_PROTOCOL_VERSION,
+      kind: 'zoneAnalytics',
+      runId: run.runId,
+      ...(requestId !== undefined ? { requestId } : {}),
+      status: run.status,
+      modelTimeMs: run.simulation.modelTimeMs,
+      zones: summaries.map((summary) => summary.config),
+      summaries,
+    }
+    this.emit(message)
   }
 
   private handleAckSnapshot(message: {

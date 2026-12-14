@@ -4,16 +4,23 @@ import {
   type AppliedSimulationSettings,
   type SelectedAgentDetails,
   type SimulationAgentDescriptor,
+  type SimulationAnalyticsReportMetaInput,
   type SimulationLaunchInput,
   type SimulationLaunchValidation,
   type SimulationPreparationProgress,
   type SimulationRunStatus,
   type SimulationSpeed,
 } from '@/engine/core'
+import type {
+  ZoneAnalyticsConfig,
+  ZoneAnalyticsSummary,
+} from '@/engine/analytics'
+import type { AnalyticsEntity } from '@/models/analytics'
 import type { ExperimentPeriod } from '@/models/schedule'
 import {
   SIMULATION_PROTOCOL_VERSION,
   isWorkerToControllerMessage,
+  type AnalyticsReportMessage,
   type CommandResultMessage,
   type ControllerToWorkerMessage,
   type LaunchRejectedMessage,
@@ -22,6 +29,7 @@ import {
   type SimulationCommandKind,
   type SnapshotMessage,
   type WorkerErrorMessage,
+  type ZoneAnalyticsMessage,
 } from './protocol'
 
 export interface SimulationWorkerLike {
@@ -54,6 +62,38 @@ export type SimulationCommandResult = Omit<
   'protocolVersion' | 'runId' | 'requestId' | 'kind'
 >
 
+export interface SimulationAnalyticsView {
+  readonly runId: string
+  readonly status: SimulationRunStatus
+  readonly modelTimeMs: number
+  readonly zones: readonly ZoneAnalyticsConfig[]
+  readonly summaries: readonly ZoneAnalyticsSummary[]
+}
+
+export interface SimulationAnalyticsReportView {
+  readonly runId: string
+  readonly status: SimulationRunStatus
+  readonly modelTimeMs: number
+  readonly report: AnalyticsEntity
+  readonly json: string
+}
+
+export type SimulationAnalyticsReportResult =
+  | {
+      readonly ok: true
+      readonly status: SimulationRunStatus
+      readonly modelTimeMs: number
+      readonly report: AnalyticsEntity
+      readonly json: string
+    }
+  | {
+      readonly ok: false
+      readonly command: 'requestAnalyticsReport'
+      readonly status: SimulationRunStatus
+      readonly code?: string
+      readonly message?: string
+    }
+
 export interface SimulationControllerState {
   readonly status: SimulationRunStatus
   readonly runId: string | null
@@ -68,6 +108,8 @@ export interface SimulationControllerState {
   readonly lastSnapshot: SnapshotMessage | null
   readonly validation: SimulationLaunchValidation | null
   readonly error: { readonly code: string; readonly message: string } | null
+  readonly analytics: SimulationAnalyticsView | null
+  readonly analyticsReport: SimulationAnalyticsReportView | null
 }
 
 export type SimulationControllerEvent =
@@ -82,6 +124,8 @@ export type SimulationControllerEvent =
     }
   | { readonly type: 'prepared'; readonly message: PreparedMessage }
   | { readonly type: 'snapshot'; readonly message: SnapshotMessage }
+  | { readonly type: 'zoneAnalytics'; readonly message: ZoneAnalyticsMessage }
+  | { readonly type: 'analyticsReport'; readonly message: AnalyticsReportMessage }
   | {
       readonly type: 'commandResult'
       readonly result: SimulationCommandResult
@@ -104,7 +148,15 @@ export interface SimulationControllerSnapshotView {
 interface PendingCommand {
   readonly runId: string
   readonly command: SimulationCommandKind
+  readonly awaitAnalytics: boolean
+  deferredResult?: SimulationCommandResult
+  analyticsReady?: boolean
   resolve(result: SimulationCommandResult): void
+}
+
+interface PendingAnalyticsReport {
+  readonly runId: string
+  resolve(result: SimulationAnalyticsReportResult): void
 }
 
 interface PendingLaunch {
@@ -139,6 +191,8 @@ const INITIAL_STATE: SimulationControllerState = Object.freeze({
   lastSnapshot: null,
   validation: null,
   error: null,
+  analytics: null,
+  analyticsReport: null,
 })
 
 /**
@@ -154,6 +208,10 @@ export class SimulationController {
     (event: SimulationControllerEvent) => void
   >()
   private readonly pendingCommands = new Map<string, PendingCommand>()
+  private readonly pendingAnalyticsReports = new Map<
+    string,
+    PendingAnalyticsReport
+  >()
   private pendingLaunch: PendingLaunch | null = null
   private runCounter = 0
   private requestCounter = 0
@@ -195,6 +253,18 @@ export class SimulationController {
 
   getState(): SimulationControllerState {
     return this.state
+  }
+
+  getAnalytics(): SimulationAnalyticsView | null {
+    return this.state.analytics
+  }
+
+  getAnalyticsZones(): readonly ZoneAnalyticsConfig[] {
+    return this.state.analytics?.zones ?? []
+  }
+
+  getAnalyticsSummaries(): readonly ZoneAnalyticsSummary[] {
+    return this.state.analytics?.summaries ?? []
   }
 
   getLastSnapshot(): SimulationControllerSnapshotView {
@@ -305,6 +375,74 @@ export class SimulationController {
     return this.sendCommand('requestSnapshot', {})
   }
 
+  /** Создаёт или изменяет зону только на паузе; воркер берёт текущее время. */
+  upsertZone(zone: ZoneAnalyticsConfig): Promise<SimulationCommandResult> {
+    return this.sendCommand('upsertZone', { zone })
+  }
+
+  createZone(zone: ZoneAnalyticsConfig): Promise<SimulationCommandResult> {
+    return this.upsertZone(zone)
+  }
+
+  updateZone(zone: ZoneAnalyticsConfig): Promise<SimulationCommandResult> {
+    return this.upsertZone(zone)
+  }
+
+  deleteZone(zoneId: string): Promise<SimulationCommandResult> {
+    return this.sendCommand('deleteZone', { zoneId })
+  }
+
+  removeZone(zoneId: string): Promise<SimulationCommandResult> {
+    return this.deleteZone(zoneId)
+  }
+
+  requestAnalytics(): Promise<SimulationCommandResult> {
+    return this.sendCommand('requestAnalytics', {})
+  }
+
+  requestAnalyticsReport(
+    meta?: SimulationAnalyticsReportMetaInput,
+  ): Promise<SimulationAnalyticsReportResult> {
+    const runId = this.state.runId
+    if (this.disposed || !runId) {
+      return Promise.resolve({
+        ok: false,
+        command: 'requestAnalyticsReport',
+        status: this.disposed ? 'failed' : this.state.status,
+        code: this.disposed ? 'DISPOSED' : 'NO_RUN',
+        message: 'Нет активного запуска',
+      })
+    }
+    const requestId = `cmd-${++this.requestCounter}`
+    return new Promise<SimulationAnalyticsReportResult>((resolve) => {
+      this.pendingAnalyticsReports.set(requestId, { runId, resolve })
+      try {
+        this.post({
+          protocolVersion: SIMULATION_PROTOCOL_VERSION,
+          kind: 'requestAnalyticsReport',
+          runId,
+          requestId,
+          ...(meta !== undefined ? { meta } : {}),
+        })
+      } catch (error) {
+        this.pendingAnalyticsReports.delete(requestId)
+        resolve({
+          ok: false,
+          command: 'requestAnalyticsReport',
+          status: this.state.status,
+          code: 'WORKER_ERROR',
+          message: error instanceof Error ? error.message : String(error),
+        })
+      }
+    })
+  }
+
+  getAnalyticsReport(
+    meta?: SimulationAnalyticsReportMetaInput,
+  ): Promise<SimulationAnalyticsReportResult> {
+    return this.requestAnalyticsReport(meta)
+  }
+
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
@@ -320,6 +458,8 @@ export class SimulationController {
     payload:
       | { readonly speed: number }
       | { readonly agentId: string | null }
+      | { readonly zone: ZoneAnalyticsConfig }
+      | { readonly zoneId: string }
       | Record<string, never>,
   ): Promise<SimulationCommandResult> {
     const runId = this.state.runId
@@ -333,8 +473,19 @@ export class SimulationController {
       })
     }
     const requestId = `cmd-${++this.requestCounter}`
+    const awaitAnalytics =
+      command === 'pause' ||
+      command === 'reset' ||
+      command === 'upsertZone' ||
+      command === 'deleteZone' ||
+      command === 'requestAnalytics'
     return new Promise<SimulationCommandResult>((resolve) => {
-      this.pendingCommands.set(requestId, { runId, command, resolve })
+      this.pendingCommands.set(requestId, {
+        runId,
+        command,
+        awaitAnalytics,
+        resolve,
+      })
       try {
         const message = {
           protocolVersion: SIMULATION_PROTOCOL_VERSION,
@@ -372,6 +523,12 @@ export class SimulationController {
         return
       case 'snapshot':
         this.handleSnapshot(raw)
+        return
+      case 'zoneAnalytics':
+        this.handleZoneAnalytics(raw)
+        return
+      case 'analyticsReport':
+        this.handleAnalyticsReport(raw)
         return
       case 'commandResult':
         this.handleCommandResult(raw)
@@ -455,14 +612,84 @@ export class SimulationController {
       return
     }
     this.lastSnapshotSequence = message.sequence
+    const analytics =
+      this.state.analytics && this.state.analytics.runId === message.runId
+        ? {
+            ...this.state.analytics,
+            status: message.status,
+            modelTimeMs: message.modelTimeMs,
+          }
+        : this.state.analytics
     this.state = {
       ...this.state,
       status: message.status,
       speed: message.speed,
       lastSnapshot: message,
+      analytics,
     }
     this.ackSnapshot(message.runId, message.sequence)
     this.emit({ type: 'snapshot', message })
+  }
+
+  private handleZoneAnalytics(message: ZoneAnalyticsMessage): void {
+    if (message.runId !== this.state.runId) return
+    const analytics: SimulationAnalyticsView = {
+      runId: message.runId,
+      status: message.status,
+      modelTimeMs: message.modelTimeMs,
+      zones: message.zones,
+      summaries: message.summaries,
+    }
+    this.state = {
+      ...this.state,
+      analytics,
+      analyticsReport: null,
+    }
+    this.emit({ type: 'zoneAnalytics', message })
+    if (message.requestId) {
+      const pending = this.pendingCommands.get(message.requestId)
+      if (pending) {
+        pending.analyticsReady = true
+        if (pending.awaitAnalytics && pending.deferredResult) {
+          this.resolvePendingCommand(message.requestId, pending)
+        }
+      }
+    }
+  }
+
+  private handleAnalyticsReport(message: AnalyticsReportMessage): void {
+    if (message.runId !== this.state.runId) return
+    const view: SimulationAnalyticsReportView = {
+      runId: message.runId,
+      status: message.status,
+      modelTimeMs: message.modelTimeMs,
+      report: message.report,
+      json: message.json,
+    }
+    this.state = { ...this.state, analyticsReport: view }
+    this.emit({ type: 'analyticsReport', message })
+    if (message.requestId) {
+      const pending = this.pendingAnalyticsReports.get(message.requestId)
+      if (pending) {
+        this.pendingAnalyticsReports.delete(message.requestId)
+        const result: SimulationAnalyticsReportResult = {
+          ok: true,
+          status: message.status,
+          modelTimeMs: message.modelTimeMs,
+          report: message.report,
+          json: message.json,
+        }
+        pending.resolve(result)
+        this.emit({
+          type: 'commandResult',
+          result: {
+            ok: true,
+            command: 'requestAnalyticsReport',
+            status: message.status,
+          },
+        })
+      }
+    }
   }
 
   private handleCommandResult(message: CommandResultMessage): void {
@@ -499,13 +726,45 @@ export class SimulationController {
       }
     }
     if (message.requestId) {
+      const reportPending = this.pendingAnalyticsReports.get(message.requestId)
+      if (reportPending) {
+        if (!message.ok) {
+          this.pendingAnalyticsReports.delete(message.requestId)
+          const result: SimulationAnalyticsReportResult = {
+            ok: false,
+            command: 'requestAnalyticsReport',
+            status: message.status,
+            ...(message.code !== undefined ? { code: message.code } : {}),
+            ...(message.message !== undefined
+              ? { message: message.message }
+              : {}),
+          }
+          reportPending.resolve(result)
+          this.emit({
+            type: 'commandResult',
+            result: this.toPublicResult(message),
+          })
+        }
+        return
+      }
       const pending = this.pendingCommands.get(message.requestId)
       if (pending) {
-        this.pendingCommands.delete(message.requestId)
-        if (message.runId === this.state.runId && message.runId !== null) {
-          this.state = { ...this.state, status: message.status }
-        }
         const result = this.toPublicResult(message)
+        if (message.runId === this.state.runId && message.runId !== null) {
+          this.state = this.withStatus(message.status)
+        }
+        if (
+          pending.awaitAnalytics &&
+          message.ok &&
+          message.status === 'paused'
+        ) {
+          pending.deferredResult = result
+          if (pending.analyticsReady) {
+            this.resolvePendingCommand(message.requestId, pending)
+          }
+          return
+        }
+        this.pendingCommands.delete(message.requestId)
         pending.resolve(result)
         this.emit({ type: 'commandResult', result })
         return
@@ -516,15 +775,39 @@ export class SimulationController {
       message.runId === this.state.runId &&
       message.command !== 'launch'
     ) {
-      this.state = { ...this.state, status: message.status }
+      this.state = this.withStatus(message.status)
+    }
+  }
+
+  private resolvePendingCommand(
+    requestId: string,
+    pending: PendingCommand,
+  ): void {
+    const result = pending.deferredResult
+    if (!result) return
+    this.pendingCommands.delete(requestId)
+    pending.resolve(result)
+    this.emit({ type: 'commandResult', result })
+  }
+
+  private withStatus(status: SimulationRunStatus): SimulationControllerState {
+    return {
+      ...this.state,
+      status,
+      analytics: this.state.analytics
+        ? { ...this.state.analytics, status }
+        : this.state.analytics,
     }
   }
 
   private handleWorkerMessageError(message: WorkerErrorMessage): void {
     if (message.runId !== null && message.runId !== this.state.runId) return
     this.state = {
-      ...this.state,
-      status: message.runId === this.state.runId ? message.status : this.state.status,
+      ...this.withStatus(
+        message.runId === this.state.runId
+          ? message.status
+          : this.state.status,
+      ),
       error: { code: message.code, message: message.message },
     }
     const launch = this.pendingLaunch
@@ -540,6 +823,17 @@ export class SimulationController {
       })
     }
     if (message.requestId) {
+      const reportPending = this.pendingAnalyticsReports.get(message.requestId)
+      if (reportPending) {
+        this.pendingAnalyticsReports.delete(message.requestId)
+        reportPending.resolve({
+          ok: false,
+          command: 'requestAnalyticsReport',
+          status: message.status,
+          code: message.code,
+          message: message.message,
+        })
+      }
       const pending = this.pendingCommands.get(message.requestId)
       if (pending) {
         this.pendingCommands.delete(message.requestId)
@@ -597,6 +891,16 @@ export class SimulationController {
       pending.resolve({
         ok: false,
         command: pending.command,
+        status: this.state.status,
+        code,
+        message,
+      })
+    }
+    for (const [requestId, pending] of this.pendingAnalyticsReports) {
+      this.pendingAnalyticsReports.delete(requestId)
+      pending.resolve({
+        ok: false,
+        command: 'requestAnalyticsReport',
         status: this.state.status,
         code,
         message,

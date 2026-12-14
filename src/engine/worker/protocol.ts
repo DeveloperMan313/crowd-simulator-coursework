@@ -3,6 +3,7 @@ import type {
   PointLoadState,
   SelectedAgentDetails,
   SimulationAgentDescriptor,
+  SimulationAnalyticsReportMetaInput,
   SimulationLaunchInput,
   SimulationLaunchValidation,
   SimulationPreparationProgress,
@@ -10,6 +11,11 @@ import type {
   SimulationSnapshotStatus,
   SimulationSpeed,
 } from '@/engine/core'
+import type {
+  ZoneAnalyticsConfig,
+  ZoneAnalyticsSummary,
+} from '@/engine/analytics'
+import type { AnalyticsEntity } from '@/models/analytics'
 import type { ExperimentPeriod } from '@/models/schedule'
 
 export const SIMULATION_PROTOCOL_VERSION = 1 as const
@@ -58,6 +64,25 @@ export interface RequestSnapshotMessage extends CommandEnvelope {
   readonly kind: 'requestSnapshot'
 }
 
+export interface UpsertZoneMessage extends CommandEnvelope {
+  readonly kind: 'upsertZone'
+  readonly zone: ZoneAnalyticsConfig
+}
+
+export interface DeleteZoneMessage extends CommandEnvelope {
+  readonly kind: 'deleteZone'
+  readonly zoneId: string
+}
+
+export interface RequestAnalyticsMessage extends CommandEnvelope {
+  readonly kind: 'requestAnalytics'
+}
+
+export interface RequestAnalyticsReportMessage extends CommandEnvelope {
+  readonly kind: 'requestAnalyticsReport'
+  readonly meta?: SimulationAnalyticsReportMetaInput
+}
+
 export interface AckSnapshotMessage extends ProtocolEnvelope {
   readonly kind: 'ackSnapshot'
   readonly runId: string
@@ -73,6 +98,10 @@ export type SimulationCommandKind =
   | 'setSpeed'
   | 'selectAgent'
   | 'requestSnapshot'
+  | 'upsertZone'
+  | 'deleteZone'
+  | 'requestAnalytics'
+  | 'requestAnalyticsReport'
 
 export type ControllerToWorkerMessage =
   | LaunchMessage
@@ -83,6 +112,10 @@ export type ControllerToWorkerMessage =
   | SetSpeedMessage
   | SelectAgentMessage
   | RequestSnapshotMessage
+  | UpsertZoneMessage
+  | DeleteZoneMessage
+  | RequestAnalyticsMessage
+  | RequestAnalyticsReportMessage
   | AckSnapshotMessage
 
 export interface LaunchRejectedMessage extends ProtocolEnvelope {
@@ -160,6 +193,26 @@ export interface WorkerErrorMessage extends ProtocolEnvelope {
   readonly message: string
 }
 
+export interface ZoneAnalyticsMessage extends ProtocolEnvelope {
+  readonly kind: 'zoneAnalytics'
+  readonly runId: string
+  readonly requestId?: string
+  readonly status: SimulationRunStatus
+  readonly modelTimeMs: number
+  readonly zones: readonly ZoneAnalyticsConfig[]
+  readonly summaries: readonly ZoneAnalyticsSummary[]
+}
+
+export interface AnalyticsReportMessage extends ProtocolEnvelope {
+  readonly kind: 'analyticsReport'
+  readonly runId: string
+  readonly requestId?: string
+  readonly status: SimulationRunStatus
+  readonly modelTimeMs: number
+  readonly report: AnalyticsEntity
+  readonly json: string
+}
+
 export type WorkerToControllerMessage =
   | LaunchRejectedMessage
   | PreparationProgressMessage
@@ -167,6 +220,8 @@ export type WorkerToControllerMessage =
   | SnapshotMessage
   | CommandResultMessage
   | WorkerErrorMessage
+  | ZoneAnalyticsMessage
+  | AnalyticsReportMessage
 
 export function isWorkerToControllerMessage(
   value: unknown,
@@ -183,4 +238,10 @@ export function isSnapshotMessage(
   message: WorkerToControllerMessage,
 ): message is SnapshotMessage {
   return message.kind === 'snapshot'
+}
+
+export function isZoneAnalyticsMessage(
+  message: WorkerToControllerMessage,
+): message is ZoneAnalyticsMessage {
+  return message.kind === 'zoneAnalytics'
 }
