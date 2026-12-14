@@ -6,6 +6,11 @@ import {
   DIRECTION_DX,
   DIRECTION_DY,
   FLOW_DIRECTION_GOAL,
+  cellCenter,
+  cellCenterX,
+  cellCenterY,
+  cellIndex,
+  containingCellIndex,
   findAnchorCell,
   type NavigationGrid,
 } from './grid'
@@ -17,6 +22,7 @@ export type FlowFieldUnreachableReason =
   | 'invalid_goal_position'
   | 'goal_blocked'
   | 'no_anchor_cell'
+  | 'no_approach_point'
 
 export interface FlowField {
   readonly goalPointId: string
@@ -24,6 +30,10 @@ export interface FlowField {
   readonly status: FlowFieldStatus
   readonly unreachableReason: FlowFieldUnreachableReason | null
   readonly anchorCellIndex: number
+  /** Безопасная позиция подхода к двери для общего радиуса навигации. */
+  readonly approachPoint: Vec2 | null
+  /** Расстояние от approachPoint до двери. */
+  readonly approachDistanceM: number
   /** Байт на ячейку; null для недостижимой цели. 0 — нет пути, 1..8 — направление, 9 — цель. */
   readonly directions: Uint8Array | null
   readonly reachableCellCount: number
@@ -125,6 +135,8 @@ function unreachableField(
   goalPointId: string,
   goalPosition: Vec2,
   reason: FlowFieldUnreachableReason,
+  approachPoint: Vec2 | null = null,
+  approachDistanceM = Number.POSITIVE_INFINITY,
 ): FlowField {
   return {
     goalPointId,
@@ -132,9 +144,159 @@ function unreachableField(
     status: 'unreachable',
     unreachableReason: reason,
     anchorCellIndex: -1,
+    approachPoint: approachPoint ? { ...approachPoint } : null,
+    approachDistanceM,
     directions: null,
     reachableCellCount: 0,
   }
+}
+
+interface ApproachCandidate {
+  readonly anchorCell: number
+  readonly approachPoint: Vec2
+  readonly distanceM: number
+}
+
+function collectNearestAllowedCells(
+  grid: NavigationGrid,
+  point: Vec2,
+  radiusM: number,
+  limit: number,
+): number[] {
+  const containing = containingCellIndex(grid, point)
+  if (containing < 0) return []
+  const baseRow = Math.floor(containing / grid.columns)
+  const baseColumn = containing - baseRow * grid.columns
+  const ringLimit = Math.min(
+    32,
+    Math.max(
+      4,
+      Math.ceil((radiusM + grid.cellSizeM * 2) / grid.cellSizeM) + 2,
+    ),
+  )
+  const nearby: { index: number; distance: number }[] = []
+  const minRow = Math.max(0, baseRow - ringLimit)
+  const maxRow = Math.min(grid.rows - 1, baseRow + ringLimit)
+  const minColumn = Math.max(0, baseColumn - ringLimit)
+  const maxColumn = Math.min(grid.columns - 1, baseColumn + ringLimit)
+  for (let row = minRow; row <= maxRow; row += 1) {
+    const centerY = cellCenterY(grid, row)
+    for (let column = minColumn; column <= maxColumn; column += 1) {
+      const index = cellIndex(grid, column, row)
+      if (grid.weights[index]! <= 0) continue
+      const centerX = cellCenterX(grid, column)
+      const dx = centerX - point.x
+      const dy = centerY - point.y
+      nearby.push({ index, distance: dx * dx + dy * dy })
+    }
+  }
+  if (nearby.length > 0) {
+    nearby.sort((left, right) => left.distance - right.distance)
+    return nearby.slice(0, limit).map((item) => item.index)
+  }
+
+  // Для очень больших радиусов допустимые центры могут быть далеко от двери.
+  const best: { index: number; distance: number }[] = []
+  for (let index = 0; index < grid.cellCount; index += 1) {
+    if (grid.weights[index]! <= 0) continue
+    const row = Math.floor(index / grid.columns)
+    const column = index - row * grid.columns
+    const centerX = cellCenterX(grid, column)
+    const centerY = cellCenterY(grid, row)
+    const dx = centerX - point.x
+    const dy = centerY - point.y
+    const distance = dx * dx + dy * dy
+    if (best.length < limit) {
+      best.push({ index, distance })
+      best.sort((left, right) => left.distance - right.distance)
+    } else if (distance < best[limit - 1]!.distance) {
+      best[limit - 1] = { index, distance }
+      let position = limit - 1
+      while (
+        position > 0 &&
+        best[position]!.distance < best[position - 1]!.distance
+      ) {
+        const previous = best[position - 1]!
+        best[position - 1] = best[position]!
+        best[position] = previous
+        position -= 1
+      }
+    }
+  }
+  return best.map((item) => item.index)
+}
+
+function findGoalApproach(
+  grid: NavigationGrid,
+  geometry: PreparedNavigationGeometry,
+  door: Vec2,
+  radiusM: number,
+): ApproachCandidate | null {
+  const candidates = collectNearestAllowedCells(grid, door, radiusM, 24)
+  let best: ApproachCandidate | null = null
+  let bestAnchorDistance = Number.POSITIVE_INFINITY
+  for (const anchorCell of candidates) {
+    const anchor = cellCenter(grid, anchorCell)
+    if (!geometry.isSegmentClear(door, anchor, 0)) continue
+    let approachPoint: Vec2
+    if (geometry.pointAllowed(door, radiusM)) {
+      if (!geometry.isSegmentClear(anchor, door, radiusM)) continue
+      approachPoint = { x: door.x, y: door.y }
+    } else {
+      let low = 0
+      let high = 1
+      let lastSafeX = anchor.x
+      let lastSafeY = anchor.y
+      for (let iteration = 0; iteration < 24; iteration += 1) {
+        const middle = (low + high) / 2
+        const candidateX = anchor.x + (door.x - anchor.x) * middle
+        const candidateY = anchor.y + (door.y - anchor.y) * middle
+        const candidate = { x: candidateX, y: candidateY }
+        if (
+          geometry.pointAllowed(candidate, radiusM) &&
+          geometry.isSegmentClear(anchor, candidate, radiusM)
+        ) {
+          low = middle
+          lastSafeX = candidateX
+          lastSafeY = candidateY
+        } else {
+          high = middle
+        }
+      }
+      approachPoint = { x: lastSafeX, y: lastSafeY }
+      if (
+        !geometry.pointAllowed(approachPoint, radiusM) ||
+        !geometry.isSegmentClear(anchor, approachPoint, radiusM)
+      ) {
+        continue
+      }
+    }
+    const distanceM = Math.hypot(
+      door.x - approachPoint.x,
+      door.y - approachPoint.y,
+    )
+    if (!Number.isFinite(distanceM) || distanceM > radiusM + 1e-9) continue
+    const anchorDistance = Math.hypot(
+      anchor.x - approachPoint.x,
+      anchor.y - approachPoint.y,
+    )
+    // Семя поля должно быть рядом с подходом, иначе направления соседних
+    // ячеек и финальный вектор к approachPoint могут противоречить друг другу.
+    if (
+      !best ||
+      anchorDistance < bestAnchorDistance - 1e-12 ||
+      (Math.abs(anchorDistance - bestAnchorDistance) <= 1e-12 &&
+        distanceM < best.distanceM)
+    ) {
+      best = {
+        anchorCell,
+        approachPoint,
+        distanceM,
+      }
+      bestAnchorDistance = anchorDistance
+    }
+  }
+  return best
 }
 
 export function buildFlowField(
@@ -148,15 +310,44 @@ export function buildFlowField(
   if (!isSupportedPoint(goalPosition)) {
     return unreachableField(goalPointId, goalPosition, 'invalid_goal_position')
   }
-  if (!geometry.pointAllowed(goalPosition, grid.radiusM)) {
-    return unreachableField(goalPointId, goalPosition, 'goal_blocked')
-  }
-  const anchorCell =
-    options.anchorCell !== undefined
-      ? options.anchorCell
-      : findAnchorCell(grid, geometry, goalPosition, grid.radiusM)
-  if (anchorCell < 0) {
-    return unreachableField(goalPointId, goalPosition, 'no_anchor_cell')
+
+  let approachPoint: Vec2 | null
+  let approachDistanceM: number
+  let anchorCell: number
+
+  if (geometry.pointAllowed(goalPosition, grid.radiusM)) {
+    approachPoint = { x: goalPosition.x, y: goalPosition.y }
+    approachDistanceM = 0
+    anchorCell =
+      options.anchorCell !== undefined
+        ? options.anchorCell
+        : findAnchorCell(grid, geometry, goalPosition, grid.radiusM)
+    if (anchorCell < 0) {
+      return unreachableField(
+        goalPointId,
+        goalPosition,
+        'no_anchor_cell',
+        approachPoint,
+        0,
+      )
+    }
+  } else {
+    const approach = findGoalApproach(
+      grid,
+      geometry,
+      goalPosition,
+      grid.radiusM,
+    )
+    if (!approach) {
+      return unreachableField(
+        goalPointId,
+        goalPosition,
+        'no_approach_point',
+      )
+    }
+    approachPoint = approach.approachPoint
+    approachDistanceM = approach.distanceM
+    anchorCell = approach.anchorCell
   }
 
   resetWorkspace(workspace)
@@ -211,6 +402,8 @@ export function buildFlowField(
     status: 'ready',
     unreachableReason: null,
     anchorCellIndex: anchorCell,
+    approachPoint: approachPoint ? { ...approachPoint } : null,
+    approachDistanceM,
     directions,
     reachableCellCount,
   }

@@ -205,8 +205,11 @@ export class PreparedNavigationGeometry {
     this.seen = new Int32Array(this.segmentCount)
 
     const expansion = marginM + GEOMETRY_EPSILON
-    const bucketExpansion =
-      Math.ceil(expansion / this.bucketSizeM) + 1
+    const maxBucketExpansion = Math.max(this.bucketColumns, this.bucketRows)
+    const rawBucketExpansion = Math.ceil(expansion / this.bucketSizeM) + 1
+    const bucketExpansion = Number.isFinite(rawBucketExpansion)
+      ? Math.min(rawBucketExpansion, maxBucketExpansion)
+      : maxBucketExpansion
     const clipMinX = map.bounds.x - expansion
     const clipMinY = map.bounds.y - expansion
     const clipMaxX = map.bounds.x + map.bounds.width + expansion
@@ -218,18 +221,12 @@ export class PreparedNavigationGeometry {
     ): void => {
       const keys = new Set<number>()
       for (const [lineCol, lineRow] of lineBuckets) {
-        for (
-          let row = lineRow - bucketExpansion;
-          row <= lineRow + bucketExpansion;
-          row += 1
-        ) {
-          if (row < 0 || row >= this.bucketRows) continue
-          for (
-            let col = lineCol - bucketExpansion;
-            col <= lineCol + bucketExpansion;
-            col += 1
-          ) {
-            if (col < 0 || col >= this.bucketColumns) continue
+        const minRow = Math.max(0, lineRow - bucketExpansion)
+        const maxRow = Math.min(this.bucketRows - 1, lineRow + bucketExpansion)
+        const minCol = Math.max(0, lineCol - bucketExpansion)
+        const maxCol = Math.min(this.bucketColumns - 1, lineCol + bucketExpansion)
+        for (let row = minRow; row <= maxRow; row += 1) {
+          for (let col = minCol; col <= maxCol; col += 1) {
             keys.add(row * this.bucketColumns + col)
           }
         }

@@ -206,6 +206,15 @@ export function createNavigationGrid(
   if (!Number.isFinite(radiusM) || radiusM <= 0) {
     throw new RangeError('Максимальный радиус активных участников должен быть положительным')
   }
+  const maximumRadius = Math.min(map.bounds.width, map.bounds.height) / 2
+  if (
+    !Number.isFinite(maximumRadius) ||
+    radiusM + GEOMETRY_EPSILON >= maximumRadius
+  ) {
+    throw new RangeError(
+      'Радиус не помещается в границы карты: недоступен ни один допустимый центр диска',
+    )
+  }
   const config = normalizeGridOptions(options)
   const columns = gridSizeForSpan(map.bounds.width, config.cellSizeM)
   const rows = gridSizeForSpan(map.bounds.height, config.cellSizeM)
@@ -239,7 +248,8 @@ export function createNavigationGrid(
     transitions: new Uint8Array(cellCount),
     nearWall: new Uint8Array(cellCount),
   }
-  const nearWallThreshold = radiusM + config.cellSizeM * 2
+  const nearWallThreshold =
+    radiusM + config.cellSizeM * Math.SQRT1_2 + GEOMETRY_EPSILON
 
   const measureCell = (column: number, row: number): PointMeasurement => {
     const center = {
@@ -276,9 +286,7 @@ export function createNavigationGrid(
           }
           grid.weights[index] = weight
           grid.nearWall[index] =
-            measurement.clearance <= nearWallThreshold + GEOMETRY_EPSILON
-              ? 1
-              : 0
+            measurement.clearance <= nearWallThreshold ? 1 : 0
         }
       }
     },
