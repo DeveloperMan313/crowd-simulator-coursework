@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import type { SimulationLaunchInput } from '@/engine/core'
+import type {
+  SimulationLaunchInput,
+  SimulationStepHooks,
+} from '@/engine/core'
 import type { ZoneAnalyticsConfig } from '@/engine/analytics'
 import { makeSmallLaunchInput } from '@/engine/core/test-scene'
 import { AnalyticsSchema } from '@/models/analytics'
@@ -130,7 +133,10 @@ class ManualWorkerBridge implements SimulationWorkerLike {
   private readonly messageListeners: Set<(event: MessageEvent) => void> =
     new Set()
 
-  constructor(options: Omit<SimulationWorkerRuntimeOptions, 'timer'> = {}) {
+  constructor(
+    options: Omit<SimulationWorkerRuntimeOptions, 'timer'> = {},
+    hooks?: SimulationStepHooks,
+  ) {
     this.runtime = new SimulationWorkerRuntime({
       postMessage: (message, transferables) => {
         const cloned = cloneMessage(message, transferables)
@@ -140,6 +146,7 @@ class ManualWorkerBridge implements SimulationWorkerLike {
         }
       },
       options: { timer: this.timer, ...options },
+      ...(hooks !== undefined ? { hooks } : {}),
     })
   }
 
@@ -171,7 +178,7 @@ class ManualWorkerBridge implements SimulationWorkerLike {
 }
 
 describe('зоны аналитики в Worker и контроллере', () => {
-  it('наблюдает вне→внутри→вне за первые два шага без рендера и отдаёт отчёт на паузе', () => {
+  it('наблюдает вне→внутри→вне за первые два шага через Worker и отдаёт отчёт на паузе', () => {
     const zones = [
       analyticsZone('left', { x: 0.75, y: 1, width: 0.5, height: 2 }),
       analyticsZone('right', { x: 1.25, y: 1, width: 0.5, height: 2 }),
@@ -202,7 +209,7 @@ describe('зоны аналитики в Worker и контроллере', () =
       })
     }
     send('launch', 'launch-zones', {
-      input: movingAnalyticsInput(zones, false),
+      input: movingAnalyticsInput(zones, true),
     })
     timer.advance(0)
     const initialAnalytics = messages.filter(
@@ -408,26 +415,49 @@ describe('зоны аналитики в Worker и контроллере', () =
     controller.dispose()
   })
 
-  it('даёт одинаковый отчёт с рендером и без него при разных снимках', async () => {
+  it('даёт одинаковый отчёт с рендером и без него на одном шаге паузы', async () => {
     const zones = [
       analyticsZone('broad', { x: 0, y: 0, width: 12, height: 8 }),
     ]
     const run = async (renderEnabled: boolean) => {
-      const worker = new ManualWorkerBridge({
-        maxInFlightSnapshots: 100,
-        snapshotIntervalMs: 0,
-      })
-      const controller = new SimulationController({ worker })
+      let controller: SimulationController | null = null
+      let pausePromise:
+        | ReturnType<SimulationController['pause']>
+        | undefined
+      let paused = false
+      const worker = new ManualWorkerBridge(
+        {
+          maxInFlightSnapshots: 100,
+          snapshotIntervalMs: 0,
+        },
+        {
+          onStep(observation) {
+            if (
+              observation.completedSteps === 2 &&
+              !paused &&
+              controller !== null
+            ) {
+              paused = true
+              pausePromise = controller.pause()
+            }
+          },
+        },
+      )
+      controller = new SimulationController({ worker })
       const launched = await controller.launch(
         movingAnalyticsInput(zones, renderEnabled),
       )
       expect(launched.ok).toBe(true)
       if (!launched.ok) return null
-      worker.timer.advance(0)
-      worker.timer.advance(500)
-      worker.timer.advance(500)
-      const paused = await controller.pause()
-      expect(paused.ok).toBe(true)
+      if (renderEnabled) {
+        worker.timer.advance(1600)
+      } else {
+        worker.timer.advance(0)
+      }
+      expect(pausePromise).toBeDefined()
+      await pausePromise
+      expect(controller.status).toBe('paused')
+      expect(controller.getState().lastSnapshot?.step).toBe(2)
       const report = await controller.getAnalyticsReport({
         id: 'analytics-equal',
         name: 'Сравнение',

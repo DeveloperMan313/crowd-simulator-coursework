@@ -10,6 +10,7 @@ import {
   type SimulationWorkerTimer,
 } from '@/engine/worker/simulation-worker'
 import { SIMULATION_PROTOCOL_VERSION } from '@/engine/worker/protocol'
+import { parseLocalDateTime } from '@/models/time'
 import { ZonesPanel } from './zones-panel'
 
 class ManualTimer implements SimulationWorkerTimer {
@@ -88,7 +89,10 @@ describe('панель зон с одним воркером', () => {
     const accumulator = new ZoneAnalyticsAccumulator({ zones: [zone] })
     const timer = new ManualTimer()
     const messages: Array<{ readonly kind: string }> = []
-    const runtime = new SimulationWorkerRuntime({
+    const stepHook = accumulator.createStepHook()
+    const boundaryMs = parseLocalDateTime('2026-05-01T09:00') + 3_000
+    let runtime!: SimulationWorkerRuntime
+    runtime = new SimulationWorkerRuntime({
       postMessage: (message) => {
         messages.push(message)
       },
@@ -97,7 +101,22 @@ describe('панель зон с одним воркером', () => {
         maxInFlightSnapshots: 100,
         snapshotIntervalMs: 0,
       },
-      hooks: accumulator.createStepHook(),
+      hooks: {
+        onStep(observation) {
+          stepHook.onStep?.(observation)
+          if (
+            observation.modelTimeMs >= boundaryMs &&
+            runtime.currentStatus === 'running'
+          ) {
+            runtime.handleMessage({
+              protocolVersion: SIMULATION_PROTOCOL_VERSION,
+              kind: 'pause',
+              runId: 'run-zones',
+              requestId: 'pause-boundary',
+            })
+          }
+        },
+      },
     })
 
     runtime.handleMessage({
@@ -116,6 +135,7 @@ describe('панель зон с одним воркером', () => {
     })
     timer.advance(0)
     expect(messages.some((message) => message.kind === 'prepared')).toBe(true)
+    expect(runtime.currentStatus).toBe('paused')
     timer.advance(3_000)
     runtime.handleMessage({
       protocolVersion: SIMULATION_PROTOCOL_VERSION,

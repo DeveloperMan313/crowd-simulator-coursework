@@ -560,17 +560,14 @@ describe('рантайм Dedicated Web Worker', () => {
   })
 
   it('даёт одинаковое состояние на одинаковых шагах при разных скоростях и без рендера', () => {
-    const collectAtStep = (
-      speed: number,
-      renderEnabled: boolean,
-    ): ReturnType<typeof snapshotState> => {
+    const collectAtStep = (speed: number): ReturnType<typeof snapshotState> => {
       const harness = createRuntimeHarness({
         maxInFlightSnapshots: 100,
         snapshotIntervalMs: 0,
       })
       const input = makeSmallLaunchInput({
         settings: { stepFrequencyHz: 10, seed: 77 },
-        renderEnabled,
+        renderEnabled: true,
       })
       sendLaunch(harness.runtime, 'run-det', input)
       sendCommand(harness.runtime, 'run-det', 'speed', {
@@ -586,12 +583,40 @@ describe('рантайм Dedicated Web Worker', () => {
       const snapshot = latestSnapshot(harness.messages)!
       return snapshotState(snapshot)
     }
-    const slow = collectAtStep(1, true)
-    const fast = collectAtStep(5, true)
-    const hidden = collectAtStep(5, false)
+    const slow = collectAtStep(1)
+    const fast = collectAtStep(5)
     expect(slow.step).toBe(5)
     expect(fast).toEqual(slow)
-    expect(hidden).toEqual(slow)
+
+    const collectFinal = (
+      speed: number,
+      renderEnabled: boolean,
+    ): ReturnType<typeof snapshotState> => {
+      const harness = createRuntimeHarness({
+        maxInFlightSnapshots: 10,
+        snapshotIntervalMs: 1_000_000_000,
+      })
+      const input = makeSmallLaunchInput({
+        settings: { stepFrequencyHz: 10, seed: 77 },
+        renderEnabled,
+      })
+      sendLaunch(harness.runtime, 'run-det-final', input)
+      sendCommand(harness.runtime, 'run-det-final', 'speed', {
+        kind: 'setSpeed',
+        speed,
+      })
+      harness.timer.advance(0)
+      if (renderEnabled) {
+        harness.timer.advance((120_000 / speed) + 100)
+      }
+      const snapshot = latestSnapshot(harness.messages)!
+      expect(snapshot.status).toBe('completed')
+      expect(snapshot.step).toBe(1200)
+      return snapshotState(snapshot)
+    }
+    const visualFinal = collectFinal(60, true)
+    const headlessFinal = collectFinal(1, false)
+    expect(headlessFinal).toEqual(visualFinal)
   })
 })
 
@@ -924,8 +949,8 @@ describe('контроллер запуска', () => {
     controller.dispose()
   })
 
-  it('продолжает расчёт без рендера и не шлёт периодические снимки', async () => {
-    const worker = new ManualWorkerBridge({ maxInFlightSnapshots: 10 })
+  it('без рендера идёт до конца без ожидания часов и периодических снимков', async () => {
+    const worker = new ManualWorkerBridge({ maxInFlightSnapshots: 100 })
     const controller = new SimulationController({ worker })
     const launched = await controller.launch(
       makeSmallLaunchInput({
@@ -935,20 +960,20 @@ describe('контроллер запуска', () => {
     )
     expect(launched.ok).toBe(true)
     worker.manualTimer.advance(0)
-    const initial = controller.getState().lastSnapshot!
-    expect(initial.step).toBe(0)
-    expect(initial.renderEnabled).toBe(false)
-    const snapshotsBefore = worker.received.filter(
-      (message) => message.kind === 'snapshot',
-    ).length
-    worker.manualTimer.advance(500)
+    expect(worker.manualTimer.now()).toBe(0)
+    expect(controller.status).toBe('completed')
+    const final = controller.getState().lastSnapshot!
+    expect(final.step).toBe(1200)
+    expect(final.status).toBe('completed')
+    expect(final.renderEnabled).toBe(false)
     expect(
-      worker.received.filter((message) => message.kind === 'snapshot').length,
-    ).toBe(snapshotsBefore)
-    await controller.requestSnapshot()
-    const later = controller.getState().lastSnapshot!
-    expect(later.step).toBeGreaterThan(0)
-    expect(later.status).toBe('running')
+      worker.received.filter(
+        (message) =>
+          message.kind === 'snapshot' &&
+          message.status === 'running' &&
+          message.step > 0,
+      ),
+    ).toHaveLength(0)
     controller.dispose()
   })
 })

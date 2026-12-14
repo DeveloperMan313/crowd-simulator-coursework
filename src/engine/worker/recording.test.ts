@@ -139,7 +139,7 @@ function launchInput(
   return {
     ...makeSmallLaunchInput({
       period: PERIOD,
-      renderEnabled: options.renderEnabled ?? false,
+      renderEnabled: options.renderEnabled ?? true,
       settings: { stepFrequencyHz: 2, seed: 42 },
       ...(options.zones !== undefined ? { zones: options.zones } : {}),
     }),
@@ -156,7 +156,7 @@ async function flushMicrotasks(count = 20): Promise<void> {
 }
 
 describe('запись .crowdrec в Worker и контроллере', () => {
-  it('пишет без рендера, экспортирует на паузе и после завершения через transferable', async () => {
+  it('пишет всегда, экспортирует на паузе и после завершения через transferable', async () => {
     const worker = new ManualWorkerBridge({
       maxInFlightSnapshots: 100,
       snapshotIntervalMs: 0,
@@ -197,7 +197,7 @@ describe('запись .crowdrec в Worker и контроллере', () => {
     expect(pauseRecording.finalized).toBe(false)
     expect(pauseRecording.intervalSeconds).toBe(0.5)
     expect(pauseRecording.snapshotCount).toBeGreaterThan(1)
-    expect(pauseRecording.metadata.launch.renderEnabled).toBe(false)
+    expect(pauseRecording.metadata.launch.renderEnabled).toBe(true)
     const initial = await pauseRecording.getSnapshot(0)
     expect(initial.kind).toBe('initial')
     expect(initial.step).toBe(0)
@@ -234,14 +234,6 @@ describe('запись .crowdrec в Worker и контроллере', () => {
     )
     expect(last.kind).toBe('final')
     expect(last.modelTimeMs).toBe(tryParseLocalDateTime(PERIOD.end))
-
-    const runningSnapshots = worker.received.filter(
-      (message) =>
-        message.kind === 'snapshot' &&
-        message.status === 'running' &&
-        message.step > 1,
-    )
-    expect(runningSnapshots).toHaveLength(0)
     controller.dispose()
   })
 

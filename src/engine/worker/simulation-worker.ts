@@ -476,10 +476,14 @@ export class SimulationWorkerRuntime {
       if (run.status === 'running') {
         run.lastTickAt = this.timer.now()
         run.accumulatorSeconds = 0
-        this.scheduleNextTick(
-          run,
-          (run.simulation.stepSeconds / run.speed) * 1000,
-        )
+        if (run.renderEnabled) {
+          this.scheduleNextTick(
+            run,
+            (run.simulation.stepSeconds / run.speed) * 1000,
+          )
+        } else {
+          this.scheduleHeadlessSlice(run)
+        }
       }
       return true
     } catch (error) {
@@ -595,10 +599,14 @@ export class SimulationWorkerRuntime {
       run.lastTickAt = this.timer.now()
       this.emitCommandResult(run.runId, requestId, 'resume', true, 'running')
       this.requestSnapshot(run, true)
-      this.scheduleNextTick(
-        run,
-        (run.simulation.stepSeconds / run.speed) * 1000,
-      )
+      if (run.renderEnabled) {
+        this.scheduleNextTick(
+          run,
+          (run.simulation.stepSeconds / run.speed) * 1000,
+        )
+      } else {
+        this.scheduleHeadlessSlice(run)
+      }
       return
     }
     if (run.status === 'running') {
@@ -713,18 +721,24 @@ export class SimulationWorkerRuntime {
       return
     }
     if (run.status === 'running') {
-      const now = this.timer.now()
-      const elapsedMs = Math.max(0, now - run.lastTickAt)
-      run.accumulatorSeconds += (elapsedMs / 1000) * run.speed
-      run.lastTickAt = now
-      run.speed = message.speed
-      this.clearTimer()
-      const dt = run.simulation.stepSeconds
-      const due = run.accumulatorSeconds + 1e-12 >= dt
-      const delayMs = due
-        ? 0
-        : Math.max(0, ((dt - run.accumulatorSeconds) / run.speed) * 1000)
-      this.scheduleNextTick(run, delayMs)
+      if (run.renderEnabled) {
+        const now = this.timer.now()
+        const elapsedMs = Math.max(0, now - run.lastTickAt)
+        run.accumulatorSeconds += (elapsedMs / 1000) * run.speed
+        run.lastTickAt = now
+        run.speed = message.speed
+        this.clearTimer()
+        const dt = run.simulation.stepSeconds
+        const due = run.accumulatorSeconds + 1e-12 >= dt
+        const delayMs = due
+          ? 0
+          : Math.max(0, ((dt - run.accumulatorSeconds) / run.speed) * 1000)
+        this.scheduleNextTick(run, delayMs)
+      } else {
+        // В режиме без рендера множитель не управляет темпом: расчёт идёт
+        // максимально быстро ограниченными порциями.
+        run.speed = message.speed
+      }
     } else {
       run.speed = message.speed
     }
@@ -1263,6 +1277,45 @@ export class SimulationWorkerRuntime {
   private scheduleNextTick(run: ActiveRun, delayMs: number): void {
     if (!this.isCurrent(run) || run.status !== 'running') return
     this.scheduleTimer(run, 'tick', delayMs, () => this.runTick(run))
+  }
+
+  private scheduleHeadlessSlice(run: ActiveRun): void {
+    if (!this.isCurrent(run) || run.status !== 'running') return
+    if (run.renderEnabled) return
+    this.scheduleTimer(run, 'tick', 0, () => this.runHeadlessSlice(run))
+  }
+
+  private runHeadlessSlice(run: ActiveRun): void {
+    if (!this.isCurrent(run) || run.status !== 'running') return
+    if (run.renderEnabled) return
+    try {
+      const started = this.timer.now()
+      let steps = 0
+      while (
+        this.isCurrent(run) &&
+        run.status === 'running' &&
+        !run.simulation.isCompleted &&
+        steps < this.maxStepsPerSlice
+      ) {
+        run.simulation.step()
+        steps += 1
+        if (this.timer.now() - started >= this.sliceBudgetMs) break
+      }
+      if (!this.isCurrent(run) || run.status !== 'running') return
+      if (run.simulation.isCompleted) {
+        run.status = 'completed'
+        run.accumulatorSeconds = 0
+        run.lastTickAt = this.timer.now()
+        this.startRecordingFinalization(run)
+        this.requestSnapshot(run, true)
+        return
+      }
+      // setTimeout(0) уступает event loop между порциями: пауза, сброс и
+      // новые команды обрабатываются без ожидания модельного интервала.
+      this.scheduleHeadlessSlice(run)
+    } catch (error) {
+      this.failRun(run, 'STEP_FAILED', errorMessage(error))
+    }
   }
 
   private runTick(run: ActiveRun): void {
