@@ -152,151 +152,233 @@ function unreachableField(
 }
 
 interface ApproachCandidate {
-  readonly anchorCell: number
   readonly approachPoint: Vec2
   readonly distanceM: number
 }
 
-function collectNearestAllowedCells(
-  grid: NavigationGrid,
-  point: Vec2,
-  radiusM: number,
-  limit: number,
-): number[] {
-  const containing = containingCellIndex(grid, point)
-  if (containing < 0) return []
-  const baseRow = Math.floor(containing / grid.columns)
-  const baseColumn = containing - baseRow * grid.columns
-  const ringLimit = Math.min(
-    32,
-    Math.max(
-      4,
-      Math.ceil((radiusM + grid.cellSizeM * 2) / grid.cellSizeM) + 2,
-    ),
-  )
-  const nearby: { index: number; distance: number }[] = []
-  const minRow = Math.max(0, baseRow - ringLimit)
-  const maxRow = Math.min(grid.rows - 1, baseRow + ringLimit)
-  const minColumn = Math.max(0, baseColumn - ringLimit)
-  const maxColumn = Math.min(grid.columns - 1, baseColumn + ringLimit)
-  for (let row = minRow; row <= maxRow; row += 1) {
-    const centerY = cellCenterY(grid, row)
-    for (let column = minColumn; column <= maxColumn; column += 1) {
-      const index = cellIndex(grid, column, row)
-      if (grid.weights[index]! <= 0) continue
-      const centerX = cellCenterX(grid, column)
-      const dx = centerX - point.x
-      const dy = centerY - point.y
-      nearby.push({ index, distance: dx * dx + dy * dy })
-    }
-  }
-  if (nearby.length > 0) {
-    nearby.sort((left, right) => left.distance - right.distance)
-    return nearby.slice(0, limit).map((item) => item.index)
-  }
+const APPROACH_ANGLE_SAMPLES = 64
+const APPROACH_RAY_SAMPLES = 16
+const APPROACH_BINARY_STEPS = 16
 
-  // Для очень больших радиусов допустимые центры могут быть далеко от двери.
-  const best: { index: number; distance: number }[] = []
-  for (let index = 0; index < grid.cellCount; index += 1) {
-    if (grid.weights[index]! <= 0) continue
-    const row = Math.floor(index / grid.columns)
-    const column = index - row * grid.columns
-    const centerX = cellCenterX(grid, column)
-    const centerY = cellCenterY(grid, row)
-    const dx = centerX - point.x
-    const dy = centerY - point.y
-    const distance = dx * dx + dy * dy
-    if (best.length < limit) {
-      best.push({ index, distance })
-      best.sort((left, right) => left.distance - right.distance)
-    } else if (distance < best[limit - 1]!.distance) {
-      best[limit - 1] = { index, distance }
-      let position = limit - 1
-      while (
-        position > 0 &&
-        best[position]!.distance < best[position - 1]!.distance
-      ) {
-        const previous = best[position - 1]!
-        best[position - 1] = best[position]!
-        best[position] = previous
-        position -= 1
-      }
-    }
+function safeAlongRay(
+  geometry: PreparedNavigationGeometry,
+  door: Vec2,
+  directionX: number,
+  directionY: number,
+  distance: number,
+  radiusM: number,
+): boolean {
+  const point = {
+    x: door.x + directionX * distance,
+    y: door.y + directionY * distance,
   }
-  return best.map((item) => item.index)
+  if (!geometry.pointAllowed(point, radiusM)) return false
+  return geometry.isSegmentClear(door, point, 0)
 }
 
-function findGoalApproach(
-  grid: NavigationGrid,
+function safeDistanceForAngle(
+  geometry: PreparedNavigationGeometry,
+  door: Vec2,
+  angle: number,
+  radiusM: number,
+  minimumDistance: number,
+): number | null {
+  if (minimumDistance > radiusM + 1e-9) return null
+  const directionX = Math.cos(angle)
+  const directionY = Math.sin(angle)
+  if (
+    safeAlongRay(
+      geometry,
+      door,
+      directionX,
+      directionY,
+      minimumDistance,
+      radiusM,
+    )
+  ) {
+    return minimumDistance
+  }
+  const upper = radiusM
+  if (upper - minimumDistance <= 1e-12) return null
+  let previousDistance = minimumDistance
+  let safeDistance = Number.POSITIVE_INFINITY
+  for (let sample = 1; sample <= APPROACH_RAY_SAMPLES; sample += 1) {
+    const distance =
+      minimumDistance +
+      ((upper - minimumDistance) * sample) / APPROACH_RAY_SAMPLES
+    if (
+      safeAlongRay(
+        geometry,
+        door,
+        directionX,
+        directionY,
+        distance,
+        radiusM,
+      )
+    ) {
+      safeDistance = distance
+      break
+    }
+    previousDistance = distance
+  }
+  if (!Number.isFinite(safeDistance)) return null
+  let low = previousDistance
+  let high = safeDistance
+  for (let iteration = 0; iteration < APPROACH_BINARY_STEPS; iteration += 1) {
+    const middle = (low + high) / 2
+    if (
+      safeAlongRay(
+        geometry,
+        door,
+        directionX,
+        directionY,
+        middle,
+        radiusM,
+      )
+    ) {
+      high = middle
+    } else {
+      low = middle
+    }
+  }
+  // Убедимся, что возвращаемая точка действительно допустима после округлений.
+  if (
+    !safeAlongRay(
+      geometry,
+      door,
+      directionX,
+      directionY,
+      high,
+      radiusM,
+    )
+  ) {
+    return null
+  }
+  return high
+}
+
+function findClosestSafeApproach(
   geometry: PreparedNavigationGeometry,
   door: Vec2,
   radiusM: number,
 ): ApproachCandidate | null {
-  const candidates = collectNearestAllowedCells(grid, door, radiusM, 24)
-  let best: ApproachCandidate | null = null
-  let bestAnchorDistance = Number.POSITIVE_INFINITY
-  for (const anchorCell of candidates) {
-    const anchor = cellCenter(grid, anchorCell)
-    if (!geometry.isSegmentClear(door, anchor, 0)) continue
-    let approachPoint: Vec2
-    if (geometry.pointAllowed(door, radiusM)) {
-      if (!geometry.isSegmentClear(anchor, door, radiusM)) continue
-      approachPoint = { x: door.x, y: door.y }
-    } else {
-      let low = 0
-      let high = 1
-      let lastSafeX = anchor.x
-      let lastSafeY = anchor.y
-      for (let iteration = 0; iteration < 24; iteration += 1) {
-        const middle = (low + high) / 2
-        const candidateX = anchor.x + (door.x - anchor.x) * middle
-        const candidateY = anchor.y + (door.y - anchor.y) * middle
-        const candidate = { x: candidateX, y: candidateY }
-        if (
-          geometry.pointAllowed(candidate, radiusM) &&
-          geometry.isSegmentClear(anchor, candidate, radiusM)
-        ) {
-          low = middle
-          lastSafeX = candidateX
-          lastSafeY = candidateY
-        } else {
-          high = middle
-        }
-      }
-      approachPoint = { x: lastSafeX, y: lastSafeY }
-      if (
-        !geometry.pointAllowed(approachPoint, radiusM) ||
-        !geometry.isSegmentClear(anchor, approachPoint, radiusM)
-      ) {
-        continue
-      }
-    }
-    const distanceM = Math.hypot(
-      door.x - approachPoint.x,
-      door.y - approachPoint.y,
-    )
-    if (!Number.isFinite(distanceM) || distanceM > radiusM + 1e-9) continue
-    const anchorDistance = Math.hypot(
-      anchor.x - approachPoint.x,
-      anchor.y - approachPoint.y,
-    )
-    // Семя поля должно быть рядом с подходом, иначе направления соседних
-    // ячеек и финальный вектор к approachPoint могут противоречить друг другу.
-    if (
-      !best ||
-      anchorDistance < bestAnchorDistance - 1e-12 ||
-      (Math.abs(anchorDistance - bestAnchorDistance) <= 1e-12 &&
-        distanceM < best.distanceM)
-    ) {
-      best = {
-        anchorCell,
-        approachPoint,
-        distanceM,
-      }
-      bestAnchorDistance = anchorDistance
+  if (!isSupportedPoint(door)) return null
+  const measurement = geometry.measurePoint(door, 0)
+  if (!measurement.allowed) return null
+  const clearanceAtDoor = measurement.clearance
+  if (clearanceAtDoor > radiusM + 1e-9) {
+    return {
+      approachPoint: { x: door.x, y: door.y },
+      distanceM: 0,
     }
   }
-  return best
+  const minimumDistance = Math.max(0, radiusM - clearanceAtDoor)
+  let bestAngle = 0
+  let bestDistance = Number.POSITIVE_INFINITY
+  const baseStep = (Math.PI * 2) / APPROACH_ANGLE_SAMPLES
+  const evaluate = (angle: number): number | null =>
+    safeDistanceForAngle(
+      geometry,
+      door,
+      angle,
+      radiusM,
+      minimumDistance,
+    )
+  for (let index = 0; index < APPROACH_ANGLE_SAMPLES; index += 1) {
+    const angle = index * baseStep
+    const distance = evaluate(angle)
+    if (distance !== null && distance < bestDistance) {
+      bestDistance = distance
+      bestAngle = angle
+    }
+  }
+  if (!Number.isFinite(bestDistance)) return null
+  let searchStep = baseStep
+  for (let round = 0; round < 3; round += 1) {
+    const step = searchStep / 2
+    let roundBestDistance = bestDistance
+    let roundBestAngle = bestAngle
+    for (let offset = -4; offset <= 4; offset += 1) {
+      if (offset === 0) continue
+      const angle = bestAngle + (offset * step) / 4
+      const distance = evaluate(angle)
+      if (distance !== null && distance < roundBestDistance) {
+        roundBestDistance = distance
+        roundBestAngle = angle
+      }
+    }
+    bestDistance = roundBestDistance
+    bestAngle = roundBestAngle
+    searchStep /= 4
+  }
+  if (!Number.isFinite(bestDistance)) return null
+  const directionX = Math.cos(bestAngle)
+  const directionY = Math.sin(bestAngle)
+  const bestPoint = {
+    x: door.x + directionX * bestDistance,
+    y: door.y + directionY * bestDistance,
+  }
+  if (!geometry.pointAllowed(bestPoint, radiusM)) return null
+  if (!geometry.isSegmentClear(door, bestPoint, 0)) return null
+  const distanceM = Math.hypot(
+    bestPoint.x - door.x,
+    bestPoint.y - door.y,
+  )
+  if (!Number.isFinite(distanceM) || distanceM > radiusM + 1e-9) {
+    return null
+  }
+  return {
+    approachPoint: bestPoint,
+    distanceM,
+  }
+}
+
+function findGridAnchorForApproach(
+  grid: NavigationGrid,
+  geometry: PreparedNavigationGeometry,
+  approachPoint: Vec2,
+  radiusM: number,
+): number {
+  const containing = containingCellIndex(grid, approachPoint)
+  if (containing >= 0) {
+    const baseRow = Math.floor(containing / grid.columns)
+    const baseColumn = containing - baseRow * grid.columns
+    const ringLimit = Math.min(
+      8,
+      Math.max(2, Math.ceil((radiusM * 2) / grid.cellSizeM) + 1),
+    )
+    const candidates: { index: number; distance: number }[] = []
+    const minRow = Math.max(0, baseRow - ringLimit)
+    const maxRow = Math.min(grid.rows - 1, baseRow + ringLimit)
+    const minColumn = Math.max(0, baseColumn - ringLimit)
+    const maxColumn = Math.min(grid.columns - 1, baseColumn + ringLimit)
+    for (let row = minRow; row <= maxRow; row += 1) {
+      const centerY = cellCenterY(grid, row)
+      for (let column = minColumn; column <= maxColumn; column += 1) {
+        const index = cellIndex(grid, column, row)
+        if (grid.weights[index]! <= 0) continue
+        const centerX = cellCenterX(grid, column)
+        const dx = centerX - approachPoint.x
+        const dy = centerY - approachPoint.y
+        candidates.push({ index, distance: dx * dx + dy * dy })
+      }
+    }
+    candidates.sort((left, right) => left.distance - right.distance)
+    for (const candidate of candidates) {
+      const anchor = cellCenter(grid, candidate.index)
+      if (geometry.isSegmentClear(approachPoint, anchor, radiusM)) {
+        return candidate.index
+      }
+    }
+  }
+  for (let index = 0; index < grid.cellCount; index += 1) {
+    if (grid.weights[index]! <= 0) continue
+    const anchor = cellCenter(grid, index)
+    if (geometry.isSegmentClear(approachPoint, anchor, radiusM)) {
+      return index
+    }
+  }
+  return -1
 }
 
 export function buildFlowField(
@@ -332,8 +414,7 @@ export function buildFlowField(
       )
     }
   } else {
-    const approach = findGoalApproach(
-      grid,
+    const approach = findClosestSafeApproach(
       geometry,
       goalPosition,
       grid.radiusM,
@@ -347,7 +428,21 @@ export function buildFlowField(
     }
     approachPoint = approach.approachPoint
     approachDistanceM = approach.distanceM
-    anchorCell = approach.anchorCell
+    anchorCell = findGridAnchorForApproach(
+      grid,
+      geometry,
+      approachPoint,
+      grid.radiusM,
+    )
+    if (anchorCell < 0) {
+      return unreachableField(
+        goalPointId,
+        goalPosition,
+        'no_anchor_cell',
+        approachPoint,
+        approachDistanceM,
+      )
+    }
   }
 
   resetWorkspace(workspace)
