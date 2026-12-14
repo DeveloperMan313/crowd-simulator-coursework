@@ -43,6 +43,31 @@ describe('маршрутизация приложения', () => {
     },
   )
 
+  it.each(SECTIONS.map((section) => [`${section.path}/`, section.label] as const))(
+    'сохраняет активный раздел и подсветку при завершающем слеше %s',
+    async (path, label) => {
+      const router = renderAt(path)
+
+      expect(await screen.findByRole('heading', { level: 1, name: label })).toBeInTheDocument()
+      expect(router.state.location.pathname).toBe(path)
+
+      const nav = screen.getByRole('navigation', { name: 'Основная навигация' })
+      const links = within(nav).getAllByRole('link')
+      expect(links).toHaveLength(SECTIONS.length)
+
+      const activeLinks = links.filter((link) => link.getAttribute('aria-current') === 'page')
+      expect(activeLinks).toHaveLength(1)
+
+      const activeLink = activeLinks[0]
+      expect(activeLink).toHaveTextContent(label)
+      expect(activeLink).toHaveAttribute('data-variant', 'secondary')
+
+      for (const inactiveLink of links.filter((link) => link !== activeLink)) {
+        expect(inactiveLink).toHaveAttribute('data-variant', 'ghost')
+      }
+    },
+  )
+
   it('показывает страницу «Страница не найдена» для неизвестного адреса', async () => {
     const router = renderAt('/unknown-section')
 

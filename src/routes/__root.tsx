@@ -2,8 +2,13 @@ import { Button } from '@/components/ui/button'
 import { SECTIONS } from '@/lib/sections'
 import { createRootRoute, Link, Outlet, useRouterState } from '@tanstack/react-router'
 
+function stripTrailingSlash(pathname: string) {
+  return pathname.length > 1 && pathname.endsWith('/') ? pathname.slice(0, -1) : pathname
+}
+
 function RootLayout() {
   const pathname = useRouterState({ select: (state) => state.location.pathname })
+  const currentPath = stripTrailingSlash(pathname)
 
   return (
     <div className="flex min-h-screen flex-col bg-background text-foreground">
@@ -16,7 +21,7 @@ function RootLayout() {
           <nav aria-label="Основная навигация">
             <ul className="flex flex-wrap items-center gap-1">
               {SECTIONS.map((section) => {
-                const isActive = pathname === section.path
+                const isActive = currentPath === section.path
 
                 return (
                   <li key={section.id}>
