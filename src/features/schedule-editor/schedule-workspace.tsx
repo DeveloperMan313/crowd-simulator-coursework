@@ -21,7 +21,7 @@ import {
   setRecordGroup,
   setRecordInterval,
   setRecordRule,
-  shiftAutoExperimentEnd,
+  shiftExperimentEndForAutoStart,
   updateRecord,
 } from './schedule-operations'
 import {
@@ -112,6 +112,9 @@ export function ScheduleWorkspace({
   const [manualPeriodDraftId, setManualPeriodDraftId] = useState<string | null>(
     null,
   )
+  const [autoPeriodEndDraftId, setAutoPeriodEndDraftId] = useState<
+    string | null
+  >(null)
   const [calendarPageOverride, setCalendarPageOverride] = useState<
     number | null
   >(null)
@@ -122,6 +125,22 @@ export function ScheduleWorkspace({
     setCalendarPageOverride(null)
     setCalendarJumpError(null)
   }, [draft?.id, draft?.experiment.start, draft?.experiment.end])
+
+  // Признак auto-конца задаётся действием: только у нового черновика до
+  // ручной правки/применения периода конец следует за началом.
+  useEffect(() => {
+    if (!draft) {
+      setAutoPeriodEndDraftId(null)
+      return
+    }
+    if (documents.autoPeriodSuggestion) {
+      setAutoPeriodEndDraftId((current) =>
+        current === draft.id ? current : draft.id,
+      )
+    } else {
+      setAutoPeriodEndDraftId(null)
+    }
+  }, [draft?.id, documents.autoPeriodSuggestion])
 
   // Поля имени и периода привязаны прямо к черновику: правка не теряется при
   // общем сохранении, уходе или импорте с тем же ID.
@@ -169,6 +188,7 @@ export function ScheduleWorkspace({
     if (manualPeriodDraftId === draft.id) return
     const suggestion = deriveSchedulePeriodFromRecords(draft)
     if (!suggestion.ok) return
+    setAutoPeriodEndDraftId(null)
     if (
       draft.experiment.start === suggestion.start &&
       draft.experiment.end === suggestion.end
@@ -238,21 +258,20 @@ export function ScheduleWorkspace({
   }
 
   const handlePeriodStartChange = (value: string): void => {
+    const current = currentDraft()
+    if (!current) return
     setPeriodError(null)
     setPeriodMessage(null)
     markManualPeriod()
-    updateDraft((schedule) => ({
+    const autoEnd = autoPeriodEndDraftId === current.id
+    const nextEnd = shiftExperimentEndForAutoStart(
+      current.experiment.end,
+      value,
+      autoEnd,
+    )
+    useEditorStore.getState().updateScheduleDraft((schedule) => ({
       ...schedule,
-      experiment: {
-        start: value,
-        end: shiftAutoExperimentEnd(
-          {
-            start: schedule.experiment.start,
-            end: schedule.experiment.end,
-          },
-          value,
-        ),
-      },
+      experiment: { ...schedule.experiment, start: value, end: nextEnd },
     }))
   }
 
@@ -260,6 +279,7 @@ export function ScheduleWorkspace({
     setPeriodError(null)
     setPeriodMessage(null)
     markManualPeriod()
+    setAutoPeriodEndDraftId(null)
     updateDraft((schedule) => ({
       ...schedule,
       experiment: { ...schedule.experiment, end: value },
@@ -271,6 +291,7 @@ export function ScheduleWorkspace({
     const current = currentDraft()
     if (!current) return
     setManualPeriodDraftId(current.id)
+    setAutoPeriodEndDraftId(null)
     const result = applyExperimentPeriod(
       current,
       current.experiment.start,
@@ -297,6 +318,7 @@ export function ScheduleWorkspace({
     setPeriodError(null)
     setPeriodMessage(null)
     setManualPeriodDraftId(null)
+    setAutoPeriodEndDraftId(null)
     useEditorStore.getState().updateScheduleDraft((schedule) => ({
       ...schedule,
       experiment: { start: suggestion.start, end: suggestion.end },

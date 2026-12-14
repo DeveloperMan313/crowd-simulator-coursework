@@ -1182,6 +1182,44 @@ describe('страница /schedules', () => {
     })
   }, 30000)
 
+  it('не сдвигает явно заданный ручной конец периода ровно на 24 часа', async () => {
+    const repo = new LocalRepository(getDatabase())
+    await repo.saveMap(makeMap())
+    await repo.saveGroup(makeGroup())
+
+    render(<SchedulesPage />)
+    await waitFor(() =>
+      expect(
+        selectOptions('Карта нового расписания').some(
+          (option) => option.value === MAP_ID,
+        ),
+      ).toBe(true),
+    )
+    fireEvent.change(field('Название нового расписания'), {
+      target: { value: 'Ручной конец периода' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Создать расписание' }))
+    await waitFor(() =>
+      expect(screen.getByTestId('schedule-workspace')).toHaveAttribute(
+        'data-schedule-id',
+        expect.any(String),
+      ),
+    )
+
+    fireEvent.change(field('Начало эксперимента'), {
+      target: { value: '2026-03-10T08:00' },
+    })
+    expect(field('Конец эксперимента')).toHaveValue('2026-03-11T08:00')
+    fireEvent.click(screen.getByRole('button', { name: 'Применить период' }))
+    expect(field('Конец эксперимента')).toHaveValue('2026-03-11T08:00')
+
+    fireEvent.change(field('Начало эксперимента'), {
+      target: { value: '2026-03-10T10:00' },
+    })
+    expect(field('Начало эксперимента')).toHaveValue('2026-03-10T10:00')
+    expect(field('Конец эксперимента')).toHaveValue('2026-03-11T08:00')
+  }, 30000)
+
   it('не теряет неприменённые имя и период при сохранении и повторном входе', async () => {
     const repo = new LocalRepository(getDatabase())
     await repo.saveMap(makeMap())

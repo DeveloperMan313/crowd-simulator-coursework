@@ -14,7 +14,6 @@ import {
   changeScheduleMap,
   createScheduleCopy,
   filterGroupsByName,
-  isAutoExperimentPeriod,
   isCrossMidnightInterval,
   relinkGroup,
   removeBinding,
@@ -24,7 +23,7 @@ import {
   setRecordDestinationPoint,
   setRecordInterval,
   setRecordRule,
-  shiftAutoExperimentEnd,
+  shiftExperimentEndForAutoStart,
   updateRecord,
 } from './schedule-operations'
 
@@ -146,24 +145,26 @@ describe('операции редактора расписаний', () => {
     expect(schedule.records).toEqual([])
   })
 
-  it('автоподставляет конец периода и позволяет ручную правку', () => {
+  it('автоподставляет конец периода по признаку действия и не сдвигает ручной конец 24 ч', () => {
     const schedule = makeSchedule({
       experiment: { start: '2026-05-01T08:00', end: '2026-05-02T08:00' },
     })
-    const autoPeriod = schedule.experiment
-    expect(isAutoExperimentPeriod(autoPeriod)).toBe(true)
     expect(
-      shiftAutoExperimentEnd(autoPeriod, '2026-05-03T09:30'),
+      shiftExperimentEndForAutoStart(
+        '2026-05-02T08:00',
+        '2026-05-03T09:30',
+        true,
+      ),
     ).toBe('2026-05-04T09:30')
 
-    const manualPeriod = {
-      start: '2026-05-01T08:00',
-      end: '2026-05-04T12:00',
-    }
-    expect(isAutoExperimentPeriod(manualPeriod)).toBe(false)
+    // Ручной конец ровно на 24 часа не считается автоматическим.
     expect(
-      shiftAutoExperimentEnd(manualPeriod, '2026-05-02T09:00'),
-    ).toBe('2026-05-04T12:00')
+      shiftExperimentEndForAutoStart(
+        '2026-03-11T08:00',
+        '2026-03-10T10:00',
+        false,
+      ),
+    ).toBe('2026-03-11T08:00')
 
     const applied = applyExperimentPeriod(
       schedule,

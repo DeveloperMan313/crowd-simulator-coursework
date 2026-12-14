@@ -1,6 +1,5 @@
 import type { GroupEntity } from '@/models/group'
 import type {
-  ExperimentPeriod,
   RecurrenceRule,
   ScheduleEntity,
   ScheduleRecord,
@@ -306,29 +305,18 @@ export function shiftLocalDateTimeDays(value: string, days: number): string {
   return formatLocalDateTime(parseLocalDateTime(value) + days * MS_PER_DAY)
 }
 
-/** Конец периода считается автоматически подставленным, если отстоит от начала ровно на сутки. */
-export function isAutoExperimentPeriod(period: ExperimentPeriod): boolean {
-  if (
-    !isValidLocalDateTime(period.start) ||
-    !isValidLocalDateTime(period.end)
-  ) {
-    return false
-  }
-  try {
-    return period.end === shiftLocalDateTimeDays(period.start, 1)
-  } catch {
-    return false
-  }
-}
-
-export function shiftAutoExperimentEnd(
-  period: ExperimentPeriod,
+/**
+ * Сдвигает конец периода вслед за новым началом только тогда, когда конец
+ * действительно был автоподставлен (признак действия пользователя), а не просто
+ * совпал с началом по длине в 24 часа.
+ */
+export function shiftExperimentEndForAutoStart(
+  previousEnd: string,
   nextStart: string,
+  autoEnd: boolean,
 ): string {
-  if (isAutoExperimentPeriod(period) && isValidLocalDateTime(nextStart)) {
-    return shiftLocalDateTimeDays(nextStart, 1)
-  }
-  return period.end
+  if (!autoEnd || !isValidLocalDateTime(nextStart)) return previousEnd
+  return shiftLocalDateTimeDays(nextStart, 1)
 }
 
 export type PeriodUpdateResult =
