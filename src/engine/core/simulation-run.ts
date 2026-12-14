@@ -4,6 +4,7 @@ import {
   type ZoneAnalyticsReportMeta,
   type ZoneAnalyticsSummary,
 } from '@/engine/analytics'
+import { SimulationRecorder } from '@/engine/recording'
 import type { AnalyticsEntity } from '@/models/analytics'
 import type {
   AppliedSimulationSettings,
@@ -17,6 +18,7 @@ import type {
   SimulationStepHooks,
   SimulationStepObservation,
 } from './types'
+import { DEFAULT_RECORDING_INTERVAL_SECONDS } from './types'
 import {
   createScheduleAgents,
   ScheduleRoomController,
@@ -36,6 +38,10 @@ export interface SimulationRunOptions {
   readonly hooks?: SimulationStepHooks
 }
 
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
 /**
  * Один последовательный расчёт: подготовка Flow Field, расписания и помещений,
  * навигация через адаптер, шаг физики через адаптер и снимок состояния.
@@ -48,6 +54,7 @@ export class SimulationRun {
   readonly periodEndMs: number
   readonly totalSteps: number
   readonly agentDescriptors: readonly SimulationAgentDescriptor[]
+  readonly recordingIntervalSeconds: number
 
   private readonly agents: readonly ScheduleAgent[]
   private readonly radiusM: Float64Array
@@ -66,6 +73,10 @@ export class SimulationRun {
   private goalPointIds: (string | null)[] = []
   private selectedAgentId: string | null = null
   private analytics: ZoneAnalyticsAccumulator
+  private recorder: SimulationRecorder
+  private recordingError: string | null = null
+  private recordingFinalizePromise: Promise<Uint8Array> | null = null
+  private recordingVersion = 0
 
   constructor(
     launch: SimulationLaunchSnapshot,
@@ -83,6 +94,9 @@ export class SimulationRun {
       zones: launch.zones ?? [],
       initialObserveFromMs: this.periodStartMs,
     })
+    this.recordingIntervalSeconds =
+      launch.recordingIntervalSeconds ?? DEFAULT_RECORDING_INTERVAL_SECONDS
+    this.recorder = this.createRecorder()
     this.totalSteps = Math.max(
       0,
       Math.floor(
@@ -220,6 +234,7 @@ export class SimulationRun {
     yield { phase: 'runtime', completed: 0, total: 1, fraction: 0 }
     this.initializeRuntime()
     this.seedAnalyticsAll()
+    this.recordInitialSnapshot()
     yield { phase: 'complete', completed: 1, total: 1, fraction: 1 }
   }
 
@@ -231,6 +246,62 @@ export class SimulationRun {
     this.initializeRuntime()
     this.resetAnalyticsAll()
     this.seedAnalyticsAll()
+    this.resetRecording()
+  }
+
+  get recordingToken(): number {
+    return this.recordingVersion
+  }
+
+  get recordingFailure(): string | null {
+    return this.recordingError
+  }
+
+  get recordingSnapshotCount(): number {
+    return this.recorder.snapshotCount
+  }
+
+  get isRecordingFinalized(): boolean {
+    return this.recorder.isFinalized
+  }
+
+  async exportRecording(): Promise<Uint8Array> {
+    const token = this.recordingVersion
+    if (this.recordingError !== null) {
+      throw new Error(this.recordingError)
+    }
+    try {
+      return await this.recorder.exportRecording()
+    } catch (error) {
+      if (this.recordingVersion === token) {
+        this.recordingError = errorMessage(error)
+      }
+      throw error
+    }
+  }
+
+  finalizeRecording(): Promise<Uint8Array> {
+    if (this.recordingFinalizePromise) {
+      return this.recordingFinalizePromise
+    }
+    if (this.recordingError !== null) {
+      return Promise.reject(new Error(this.recordingError))
+    }
+    const token = this.recordingVersion
+    const recorder = this.recorder
+    const promise = (async () => {
+      try {
+        return await recorder.finalize(this.captureStateSnapshot())
+      } catch (error) {
+        if (this.recordingVersion === token) {
+          this.recordingError = errorMessage(error)
+        }
+        throw error
+      }
+    })()
+    this.recordingFinalizePromise = promise
+    void promise.catch(() => undefined)
+    return promise
   }
 
   get analyticsModelTimeMs(): number | null {
@@ -297,6 +368,50 @@ export class SimulationRun {
       zones: configs,
       initialObserveFromMs: this.periodStartMs,
     })
+  }
+
+  private createRecorder(): SimulationRecorder {
+    // Модуль записи строго проверяет метаданные запуска и не знает о зонах
+    // и параметрах аналитики, поэтому передаём ему совместимый снимок.
+    const recordingLaunch: SimulationLaunchSnapshot = {
+      map: this.launch.map,
+      groups: this.launch.groups,
+      schedule: this.launch.schedule,
+      period: this.launch.period,
+      appliedSettings: this.launch.appliedSettings,
+      renderEnabled: this.launch.renderEnabled,
+    }
+    return new SimulationRecorder(recordingLaunch, {
+      intervalSeconds: this.recordingIntervalSeconds,
+    })
+  }
+
+  private recordInitialSnapshot(): void {
+    if (this.recordingError !== null) return
+    try {
+      this.recorder.recordInitialSnapshot(this.captureStateSnapshot())
+    } catch (error) {
+      this.recordingError = errorMessage(error)
+    }
+  }
+
+  private resetRecording(): void {
+    this.recordingVersion += 1
+    this.recordingError = null
+    this.recordingFinalizePromise = null
+    this.recorder = this.createRecorder()
+    this.recordInitialSnapshot()
+  }
+
+  private observeRecording(observation: SimulationStepObservation): void {
+    if (this.recordingError !== null) return
+    try {
+      this.recorder.observeStep(observation, () =>
+        this.captureStateSnapshot(),
+      )
+    } catch (error) {
+      this.recordingError = errorMessage(error)
+    }
   }
 
   private seedAnalyticsAll(): void {
@@ -388,6 +503,7 @@ export class SimulationRun {
       exitPlacements: scheduleResult.exitPlacements,
     }
     this.analytics.observeStep(observation)
+    this.observeRecording(observation)
     this.hooks?.onStep?.(observation)
     return observation
   }

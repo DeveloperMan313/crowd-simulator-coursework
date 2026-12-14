@@ -86,6 +86,7 @@ function parseLaunch(input: SimulationLaunchInput): {
   settings: ModelSettings | null
   appliedSettings: AppliedSimulationSettings | null
   zones: ZoneAnalyticsConfig[] | null
+  recordingIntervalSeconds: number | undefined
   issueList: SimulationLaunchIssue[]
 } {
   const issueList: SimulationLaunchIssue[] = []
@@ -156,6 +157,25 @@ function parseLaunch(input: SimulationLaunchInput): {
     zones = [...zonesResult.zones]
   }
 
+  let recordingIntervalSeconds: number | undefined
+  if (input.recordingIntervalSeconds !== undefined) {
+    const value = input.recordingIntervalSeconds
+    if (
+      typeof value !== 'number' ||
+      !Number.isFinite(value) ||
+      value <= 0
+    ) {
+      issueList.push({
+        code: 'INVALID_SETTINGS',
+        message:
+          'Интервал записи должен быть положительным конечным числом секунд',
+        field: 'recordingIntervalSeconds',
+      })
+    } else {
+      recordingIntervalSeconds = value
+    }
+  }
+
   let settings: ModelSettings | null = null
   let appliedSettings: AppliedSimulationSettings | null = null
   const rawSettings: unknown =
@@ -203,6 +223,7 @@ function parseLaunch(input: SimulationLaunchInput): {
     settings,
     appliedSettings,
     zones,
+    recordingIntervalSeconds,
     issueList,
   }
 }
@@ -253,6 +274,9 @@ function analyzeLaunch(input: SimulationLaunchInput): AnalyzedLaunch {
     appliedSettings: frozenApplied,
     renderEnabled: input.renderEnabled !== false,
     ...(parsed.zones.length > 0 ? { zones: parsed.zones } : {}),
+    ...(parsed.recordingIntervalSeconds !== undefined
+      ? { recordingIntervalSeconds: parsed.recordingIntervalSeconds }
+      : {}),
   })
   return { validation, snapshot }
 }

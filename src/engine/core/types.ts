@@ -28,6 +28,8 @@ export function isSimulationSpeed(value: unknown): value is SimulationSpeed {
   )
 }
 
+export const DEFAULT_RECORDING_INTERVAL_SECONDS = 1
+
 export type SimulationSettingsInput = Partial<ModelSettings>
 
 export interface SimulationLaunchInput {
@@ -42,6 +44,8 @@ export interface SimulationLaunchInput {
   readonly renderEnabled?: boolean
   /** Начальные зоны аналитики; наблюдение начинается с периода запуска. */
   readonly zones?: readonly ZoneAnalyticsConfig[]
+  /** Интервал снимков записи .crowdrec в секундах модельного времени. */
+  readonly recordingIntervalSeconds?: number
 }
 
 export interface SimulationAnalyticsReportMetaInput {
@@ -76,6 +80,8 @@ export interface SimulationLaunchSnapshot {
   readonly renderEnabled: boolean
   /** Присутствует, если при запуске заданы начальные зоны аналитики. */
   readonly zones?: readonly ZoneAnalyticsConfig[]
+  /** Присутствует, если интервал записи явно задан при запуске. */
+  readonly recordingIntervalSeconds?: number
 }
 
 export interface SimulationLaunchIssue {

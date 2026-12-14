@@ -1,4 +1,5 @@
 export {
+  DEFAULT_RECORDING_INTERVAL_SECONDS,
   SIMULATION_SPEEDS,
   isSimulationSpeed,
   type AppliedSimulationSettings,
