@@ -53,11 +53,11 @@ export function formatZoneMetricsSummary(
     },
     {
       label: 'Входы',
-      value: `${metrics.entrances} чел.`,
+      value: `${metrics.entrances} шт.`,
     },
     {
       label: 'Выходы',
-      value: `${metrics.exits} чел.`,
+      value: `${metrics.exits} шт.`,
     },
     {
       label: 'Завершённые проходы',
