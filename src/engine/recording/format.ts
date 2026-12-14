@@ -13,8 +13,11 @@ import {
   CROWDREC_DIRECTORY_ENTRY_SIZE,
   CROWDREC_FORMAT_VERSION,
   CROWDREC_HEADER_SIZE,
+  CROWDREC_LEGACY_FORMAT_VERSION,
+  CROWDREC_LEGACY_HEADER_SIZE,
   CROWDREC_MAGIC,
   CrowdrecFormatError,
+  type CrowdrecFormatVersion,
   type RecordingMetadata,
   type SnapshotKind,
 } from './types'
@@ -24,6 +27,36 @@ export const MAX_DICTIONARY_ENTRIES = 0xfffe
 export const MAX_METADATA_UNCOMPRESSED_BYTES = 64 * 1024 * 1024
 export const DEFAULT_MAX_DECODED_BLOCK_BYTES = 256 * 1024 * 1024
 const TIME_BOUNDS_TOLERANCE_MS = 1e-3
+const METADATA_SCHEMA_VERSION = 1 as const
+const HEADER_RESERVED_OFFSET = 64
+const HEADER_CHECKSUM_OFFSET = 68
+const HEADER_CHECKSUM_COVERED_BYTES = 68
+
+let crc32Table: Uint32Array | null = null
+
+function getCrc32Table(): Uint32Array {
+  if (crc32Table) return crc32Table
+  const table = new Uint32Array(256)
+  for (let index = 0; index < 256; index += 1) {
+    let value = index
+    for (let bit = 0; bit < 8; bit += 1) {
+      value = (value & 1) !== 0 ? 0xedb88320 ^ (value >>> 1) : value >>> 1
+    }
+    table[index] = value >>> 0
+  }
+  crc32Table = table
+  return table
+}
+
+function crc32(bytes: Uint8Array, length: number): number {
+  const table = getCrc32Table()
+  let crc = 0xffffffff
+  for (let index = 0; index < length; index += 1) {
+    const byte = bytes[index] ?? 0
+    crc = (table[(crc ^ byte) & 0xff] ?? 0) ^ (crc >>> 8)
+  }
+  return (crc ^ 0xffffffff) >>> 0
+}
 
 export const SNAPSHOT_KIND_CODES: Readonly<Record<SnapshotKind, number>> = {
   initial: 0,
@@ -34,7 +67,7 @@ export const SNAPSHOT_KIND_CODES: Readonly<Record<SnapshotKind, number>> = {
 
 export interface StoredRecordingMetadata {
   readonly kind: 'crowdrec-metadata'
-  readonly version: 1
+  readonly version: typeof METADATA_SCHEMA_VERSION
   readonly launch: SimulationLaunchSnapshot
   readonly agents: readonly SimulationAgentDescriptor[]
   readonly goalPointIds: readonly string[]
@@ -82,7 +115,7 @@ const LaunchSnapshotSchema = z.strictObject({
 
 const StoredMetadataSchema = z.strictObject({
   kind: z.literal('crowdrec-metadata'),
-  version: z.literal(CROWDREC_FORMAT_VERSION),
+  version: z.literal(METADATA_SCHEMA_VERSION),
   launch: LaunchSnapshotSchema,
   agents: z.array(AgentDescriptorSchema),
   goalPointIds: z.array(z.string().min(1)),
@@ -252,7 +285,7 @@ export function createStoredMetadata(
   }
   const stored: StoredRecordingMetadata = {
     kind: 'crowdrec-metadata',
-    version: CROWDREC_FORMAT_VERSION,
+    version: METADATA_SCHEMA_VERSION,
     launch: cloned,
     agents,
     goalPointIds,
@@ -612,7 +645,7 @@ export function decodeSnapshotRecord(
 }
 
 export interface ParsedCrowdrecHeader {
-  readonly version: typeof CROWDREC_FORMAT_VERSION
+  readonly version: CrowdrecFormatVersion
   readonly finalized: boolean
   readonly snapshotCount: number
   readonly blockCount: number
@@ -630,7 +663,7 @@ function invalidHeader(message: string): CrowdrecFormatError {
 }
 
 export function parseCrowdrecHeader(bytes: Uint8Array): ParsedCrowdrecHeader {
-  if (bytes.length < CROWDREC_HEADER_SIZE) {
+  if (bytes.length < CROWDREC_LEGACY_HEADER_SIZE) {
     throw new CrowdrecFormatError(
       'TRUNCATED',
       'Файл короче заголовка .crowdrec',
@@ -646,10 +679,22 @@ export function parseCrowdrecHeader(bytes: Uint8Array): ParsedCrowdrecHeader {
     }
   }
   const version = view.getUint16(8, true)
-  if (version !== CROWDREC_FORMAT_VERSION) {
+  if (
+    version !== CROWDREC_LEGACY_FORMAT_VERSION &&
+    version !== CROWDREC_FORMAT_VERSION
+  ) {
     throw new CrowdrecFormatError(
       'UNSUPPORTED_VERSION',
       `Версия .crowdrec ${version} не поддерживается`,
+    )
+  }
+  if (
+    version === CROWDREC_FORMAT_VERSION &&
+    bytes.length < CROWDREC_HEADER_SIZE
+  ) {
+    throw new CrowdrecFormatError(
+      'TRUNCATED',
+      'Файл короче заголовка .crowdrec',
     )
   }
   const flags = view.getUint16(10, true)
@@ -660,7 +705,11 @@ export function parseCrowdrecHeader(bytes: Uint8Array): ParsedCrowdrecHeader {
     )
   }
   const headerSize = view.getUint32(12, true)
-  if (headerSize !== CROWDREC_HEADER_SIZE) {
+  const expectedHeaderSize =
+    version === CROWDREC_FORMAT_VERSION
+      ? CROWDREC_HEADER_SIZE
+      : CROWDREC_LEGACY_HEADER_SIZE
+  if (headerSize !== expectedHeaderSize) {
     throw invalidHeader(`Неожиданный размер заголовка: ${headerSize}`)
   }
   const snapshotCount = view.getUint32(16, true)
@@ -689,7 +738,7 @@ export function parseCrowdrecHeader(bytes: Uint8Array): ParsedCrowdrecHeader {
   if (blockCount === 0 || blockCount > snapshotCount) {
     throw invalidHeader('Некорректное число блоков')
   }
-  if (metadataOffset !== CROWDREC_HEADER_SIZE) {
+  if (metadataOffset !== headerSize) {
     throw invalidHeader('Метаданные должны следовать сразу за заголовком')
   }
   if (metadataCompressedSize === 0) {
@@ -716,6 +765,16 @@ export function parseCrowdrecHeader(bytes: Uint8Array): ParsedCrowdrecHeader {
       'INVALID_SIZES',
       'Размер файла не совпадает с каталогом',
     )
+  }
+  if (version === CROWDREC_FORMAT_VERSION) {
+    if (view.getUint32(HEADER_RESERVED_OFFSET, true) !== 0) {
+      throw invalidHeader('Ненулевые зарезервированные байты заголовка')
+    }
+    const storedCrc = view.getUint32(HEADER_CHECKSUM_OFFSET, true)
+    const actualCrc = crc32(bytes, HEADER_CHECKSUM_COVERED_BYTES)
+    if (storedCrc !== actualCrc) {
+      throw invalidHeader('Контрольная сумма заголовка не совпадает')
+    }
   }
   return {
     version,
@@ -904,6 +963,13 @@ export function buildCrowdrecBytes(input: CrowdrecBuildInput): Uint8Array {
   view.setUint32(52, metadataCompressedSize, true)
   view.setUint32(56, directoryOffset, true)
   view.setUint32(60, directorySize, true)
+  view.setUint32(HEADER_RESERVED_OFFSET, 0, true)
+  view.setUint32(HEADER_CHECKSUM_OFFSET, 0, true)
+  view.setUint32(
+    HEADER_CHECKSUM_OFFSET,
+    crc32(bytes, HEADER_CHECKSUM_COVERED_BYTES),
+    true,
+  )
 
   bytes.set(input.metadataCompressed, metadataOffset)
   let cursor = blocksOffset

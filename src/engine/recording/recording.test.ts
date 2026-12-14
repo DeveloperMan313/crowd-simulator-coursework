@@ -15,6 +15,8 @@ import { tryParseLocalDateTime } from '@/models/time'
 import {
   CROWDREC_FORMAT_VERSION,
   CROWDREC_HEADER_SIZE,
+  CROWDREC_LEGACY_FORMAT_VERSION,
+  CROWDREC_LEGACY_HEADER_SIZE,
   SimulationRecorder,
   buildCrowdrecBytes,
   readCrowdrec,
@@ -559,8 +561,12 @@ describe('запись .crowdrec', () => {
 
     const unsupported = valid.slice()
     const unsupportedView = new DataView(unsupported.buffer)
-    unsupportedView.setUint16(8, 2, true)
+    unsupportedView.setUint16(8, CROWDREC_FORMAT_VERSION + 1, true)
     await expectCode(unsupported, 'UNSUPPORTED_VERSION')
+
+    const zeroVersion = valid.slice()
+    new DataView(zeroVersion.buffer).setUint16(8, 0, true)
+    await expectCode(zeroVersion, 'UNSUPPORTED_VERSION')
 
     const unsupportedFlags = valid.slice()
     new DataView(unsupportedFlags.buffer).setUint16(10, 4, true)
@@ -618,6 +624,103 @@ describe('запись .crowdrec', () => {
       true,
     )
     await expectCode(badHeaderDirectorySize, 'INVALID_SIZES')
+  })
+
+  it('защищает заголовок от однобитных повреждений и совместимо читает старую версию', async () => {
+    const snapshot = launchSnapshot(
+      makeSmallLaunchInput({
+        period: {
+          start: '2026-05-01T09:00',
+          end: '2026-05-01T09:01',
+        },
+      }),
+    )
+    const startMs = tryParseLocalDateTime('2026-05-01T09:00')!
+    const recorder = new SimulationRecorder(snapshot, {
+      intervalSeconds: 1,
+      maxSnapshotsPerBlock: 2,
+    })
+    recorder.recordInitialSnapshot(makeManualSource(snapshot, 0, startMs, 1))
+    recorder.recordSnapshot(
+      makeManualSource(snapshot, 1, startMs + 1000, 2),
+    )
+    const valid = await recorder.finalize()
+    expect(valid.length).toBeGreaterThan(CROWDREC_HEADER_SIZE)
+
+    for (let byteIndex = 0; byteIndex < CROWDREC_HEADER_SIZE; byteIndex += 1) {
+      for (let bit = 0; bit < 8; bit += 1) {
+        const corrupted = valid.slice()
+        corrupted[byteIndex] = (corrupted[byteIndex] ?? 0) ^ (1 << bit)
+        await expect(readCrowdrec(corrupted)).rejects.toMatchObject({
+          name: 'CrowdrecFormatError',
+        })
+      }
+    }
+
+    const corruptedFinalizedFlag = valid.slice()
+    corruptedFinalizedFlag[10] =
+      (corruptedFinalizedFlag[10] ?? 0) ^ 1
+    await expect(
+      readCrowdrec(corruptedFinalizedFlag),
+    ).rejects.toMatchObject({
+      name: 'CrowdrecFormatError',
+      code: 'INVALID_HEADER',
+    })
+
+    const mislabeledOld = valid.slice()
+    new DataView(mislabeledOld.buffer).setUint16(8, 1, true)
+    await expect(readCrowdrec(mislabeledOld)).rejects.toMatchObject({
+      name: 'CrowdrecFormatError',
+      code: 'INVALID_HEADER',
+    })
+
+    // Конвертируем корректный v2 в эквивалент legacy v1 (64-байтный заголовок,
+    // без CRC заголовка) и убеждаемся, что он читается как старая версия.
+    const view = new DataView(
+      valid.buffer,
+      valid.byteOffset,
+      valid.byteLength,
+    )
+    const oldDirectoryOffset = view.getUint32(56, true)
+    const directorySize = view.getUint32(60, true)
+    const blockCount = view.getUint32(20, true)
+    const legacy = new Uint8Array(valid.length - (CROWDREC_HEADER_SIZE - CROWDREC_LEGACY_HEADER_SIZE))
+    legacy.set(valid.subarray(0, CROWDREC_LEGACY_HEADER_SIZE), 0)
+    legacy.set(
+      valid.subarray(CROWDREC_HEADER_SIZE, oldDirectoryOffset),
+      CROWDREC_LEGACY_HEADER_SIZE,
+    )
+    const newDirectoryOffset =
+      oldDirectoryOffset - (CROWDREC_HEADER_SIZE - CROWDREC_LEGACY_HEADER_SIZE)
+    const legacyView = new DataView(
+      legacy.buffer,
+      legacy.byteOffset,
+      legacy.byteLength,
+    )
+    legacyView.setUint16(8, CROWDREC_LEGACY_FORMAT_VERSION, true)
+    legacyView.setUint32(12, CROWDREC_LEGACY_HEADER_SIZE, true)
+    legacyView.setUint32(48, CROWDREC_LEGACY_HEADER_SIZE, true)
+    legacyView.setUint32(56, newDirectoryOffset, true)
+    for (let blockIndex = 0; blockIndex < blockCount; blockIndex += 1) {
+      const sourceBase = oldDirectoryOffset + blockIndex * 36
+      const targetBase = newDirectoryOffset + blockIndex * 36
+      legacy.set(valid.subarray(sourceBase, sourceBase + 36), targetBase)
+      const oldDataOffset = view.getUint32(sourceBase + 24, true)
+      legacyView.setUint32(
+        targetBase + 24,
+        oldDataOffset -
+          (CROWDREC_HEADER_SIZE - CROWDREC_LEGACY_HEADER_SIZE),
+        true,
+      )
+    }
+    expect(directorySize).toBe(blockCount * 36)
+    const legacyRecording = await readCrowdrec(legacy)
+    expect(legacyRecording.formatVersion).toBe(
+      CROWDREC_LEGACY_FORMAT_VERSION,
+    )
+    expect(legacyRecording.finalized).toBe(true)
+    expect(legacyRecording.snapshotCount).toBe(2)
+    expect((await legacyRecording.getSnapshot(1)).state.x[0]).toBe(2)
   })
 
   it('отклоняет метаданные неверной схемы', async () => {

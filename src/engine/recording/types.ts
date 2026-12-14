@@ -7,9 +7,15 @@ import type {
 import type { Vec2 } from '@/models/common'
 
 export const CROWDREC_MAGIC = 'CROWDREC'
-export const CROWDREC_FORMAT_VERSION = 1 as const
-export const CROWDREC_HEADER_SIZE = 64
+export const CROWDREC_FORMAT_VERSION = 2 as const
+export const CROWDREC_HEADER_SIZE = 72
 export const CROWDREC_DIRECTORY_ENTRY_SIZE = 36
+export const CROWDREC_LEGACY_FORMAT_VERSION = 1 as const
+export const CROWDREC_LEGACY_HEADER_SIZE = 64
+
+export type CrowdrecFormatVersion =
+  | typeof CROWDREC_LEGACY_FORMAT_VERSION
+  | typeof CROWDREC_FORMAT_VERSION
 
 export const SNAPSHOT_KINDS = [
   'initial',

@@ -21,8 +21,8 @@ import {
 } from './format'
 import { gunzipBytesBounded } from './gzip'
 import {
-  CROWDREC_FORMAT_VERSION,
   CrowdrecFormatError,
+  type CrowdrecFormatVersion,
   type RecordingMetadata,
   type RecordingSnapshot,
   type RecordingStatistics,
@@ -69,7 +69,7 @@ async function inputToBytes(input: CrowdrecInput): Promise<Uint8Array> {
  * Блоки распаковываются по требованию и кэшируются в ограниченном LRU.
  */
 export class CrowdrecRecording {
-  readonly formatVersion = CROWDREC_FORMAT_VERSION
+  readonly formatVersion: CrowdrecFormatVersion
   readonly metadata: RecordingMetadata
   readonly launch: SimulationLaunchSnapshot
   readonly agents: readonly SimulationAgentDescriptor[]
@@ -103,6 +103,7 @@ export class CrowdrecRecording {
     maxCachedBlocks: number,
   ) {
     this.bytes = bytes
+    this.formatVersion = header.version
     this.metadata = metadata
     this.launch = metadata.launch
     this.agents = metadata.agents
