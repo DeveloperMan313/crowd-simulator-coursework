@@ -17,7 +17,6 @@ import {
 import { gzipBytes } from './gzip'
 import {
   CrowdrecFormatError,
-  type FlatRecordingSnapshot,
   type RecordingMetadata,
   type RecordingSnapshotSource,
   type RecordingStepHookOptions,
@@ -96,6 +95,16 @@ function concatChunks(chunks: readonly Uint8Array[], totalBytes: number): Uint8A
   return result
 }
 
+function requireCaptureState(
+  captureState: (() => RecordingSnapshotSource) | undefined,
+): asserts captureState is () => RecordingSnapshotSource {
+  if (typeof captureState !== 'function') {
+    throw new RangeError(
+      'Для достоверной записи .crowdrec требуется captureState: полное состояние SimulationRun содержит длины очередей помещений',
+    )
+  }
+}
+
 function requirePositiveIntOption(
   value: number | undefined,
   fallback: number,
@@ -134,7 +143,6 @@ export class SimulationRecorder {
   private readonly pointCount: number
   private readonly totalSteps: number
   private readonly insidePointIndices: Uint16Array
-  private readonly roomOccupancy: Uint32Array
 
   private blocks: SealedBlock[] = []
   private sealedSnapshotCount = 0
@@ -202,7 +210,6 @@ export class SimulationRecorder {
     )
     this.insidePointIndices = new Uint16Array(this.agentCount)
     this.insidePointIndices.fill(SENTINEL_UINT16)
-    this.roomOccupancy = new Uint32Array(this.pointCount)
     this.metadataBytes = encodeStoredMetadata(stored)
   }
 
@@ -228,6 +235,7 @@ export class SimulationRecorder {
   ): SimulationStepHooks {
     const captureState =
       typeof options === 'function' ? options : options?.captureState
+    requireCaptureState(captureState)
     return {
       onStep: (observation) => {
         this.observeStep(observation, captureState)
@@ -242,6 +250,7 @@ export class SimulationRecorder {
     if (this.finalized) {
       throw new Error('Запись уже финализирована')
     }
+    requireCaptureState(captureState)
     this.applyRoomEvents(observation)
     // Считаем относительное время по номеру шага, а не вычитанием больших
     // абсолютных отметок времени: иначе округление Float64 около даты
@@ -262,10 +271,7 @@ export class SimulationRecorder {
     const isFinalStep = observation.completedSteps >= this.totalSteps
     if (!due && !isFinalStep) return
 
-    const source = captureState
-      ? captureState()
-      : this.buildObservationSnapshot(observation)
-    this.recordSnapshot(source, isFinalStep ? 'final' : 'interval')
+    this.recordSnapshot(captureState(), isFinalStep ? 'final' : 'interval')
   }
 
   recordInitialSnapshot(source: RecordingSnapshotSource): boolean {
@@ -472,51 +478,11 @@ export class SimulationRecorder {
           `Событие помещения ссылается на неизвестного агента ${event.agentIndex}`,
         )
       }
-      const capacity = this.launch.map.points[pointIndex]!.room.capacity
       if (event.kind === 'entry') {
         this.insidePointIndices[event.agentIndex] = pointIndex
-        this.roomOccupancy[pointIndex] = Math.min(
-          capacity,
-          (this.roomOccupancy[pointIndex] ?? 0) + 1,
-        )
       } else {
         this.insidePointIndices[event.agentIndex] = SENTINEL_UINT16
-        this.roomOccupancy[pointIndex] = Math.max(
-          0,
-          (this.roomOccupancy[pointIndex] ?? 0) - 1,
-        )
       }
-    }
-  }
-
-  private buildObservationSnapshot(
-    observation: SimulationStepObservation,
-  ): FlatRecordingSnapshot {
-    const points: PointLoadState[] = this.launch.map.points.map((point, index) => {
-      const occupancy = this.roomOccupancy[index] ?? 0
-      return {
-        pointId: point.id,
-        name: point.name,
-        position: { x: point.position.x, y: point.position.y },
-        capacity: point.room.capacity,
-        throughput: point.room.throughput,
-        occupancy,
-        freeCapacity: Math.max(0, point.room.capacity - occupancy),
-        entryQueueLength: 0,
-        exitQueueLength: 0,
-      }
-    })
-    return {
-      step: observation.completedSteps,
-      modelTimeMs: observation.modelTimeMs,
-      count: observation.state.x.length,
-      x: observation.state.x,
-      y: observation.state.y,
-      vx: observation.state.vx,
-      vy: observation.state.vy,
-      active: observation.activeMask,
-      goalPointIds: observation.goalPointIds,
-      points,
     }
   }
 

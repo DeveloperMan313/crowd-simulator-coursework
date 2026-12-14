@@ -720,7 +720,7 @@ describe('запись .crowdrec', () => {
     expect((await recording.getSnapshot(0)).state.x[0]).toBe(1)
   })
 
-  it('пишет состояние помещений по наблюдению без полного снимка движка', async () => {
+  it('отклоняет запись по наблюдению без captureState до добавления снимков', () => {
     const snapshot = launchSnapshot(
       makeSmallLaunchInput({
         period: {
@@ -730,28 +730,83 @@ describe('запись .crowdrec', () => {
         settings: { stepFrequencyHz: 10 },
       }),
     )
-    const recorder = new SimulationRecorder(snapshot, { intervalSeconds: 5 })
-    const hooks = recorder.createStepHook()
-    const run = new SimulationRun(snapshot, { hooks })
+    const recorder = new SimulationRecorder(snapshot, { intervalSeconds: 1 })
+    expect(() => recorder.createStepHook()).toThrow(/captureState/)
+    expect(() =>
+      recorder.createStepHook({
+        captureState: undefined as never,
+      }),
+    ).toThrow(/captureState/)
+
+    const run = new SimulationRun(snapshot)
     prepare(run)
-    recorder.recordInitialSnapshot(run.captureStateSnapshot())
-    while (!run.isCompleted) run.step()
-    const bytes = await recorder.finalize()
-    const recording = await readCrowdrec(bytes)
+    const observation = run.step()
+    expect(() => recorder.observeStep(observation)).toThrow(/captureState/)
+    expect(recorder.snapshotCount).toBe(0)
+  })
+
+  it('пишет достоверные очереди помещений через captureState', async () => {
+    const snapshot = launchSnapshot(
+      makeSmallLaunchInput({
+        period: {
+          start: '2026-05-01T09:00',
+          end: '2026-05-01T09:01',
+        },
+        settings: { stepFrequencyHz: 10, seed: 42 },
+        members: [1, 2, 3].map((index) => ({
+          id: `agent-${index}`,
+          fullName: `Агент ${index}`,
+          radiusM: 0.25,
+          maxSpeedMps: 10,
+          accelerationMps2: 20,
+        })),
+        bindings: [
+          { groupId: 'group-1', startPointId: 'start', count: 3 },
+        ],
+      }),
+    )
+    const recorder = new SimulationRecorder(snapshot, {
+      intervalSeconds: 0.2,
+      maxSnapshotsPerBlock: 8,
+    })
+    let run!: SimulationRun
+    const hooks = recorder.createStepHook({
+      captureState: () => run.captureStateSnapshot(),
+    })
+    run = new SimulationRun(snapshot, { hooks })
+    prepare(run)
+    const expectedPoints = new Map<number, readonly PointLoadState[]>()
+    const initial = run.captureStateSnapshot()
+    recorder.recordInitialSnapshot(initial)
+    expectedPoints.set(initial.step, initial.points)
+    while (!run.isCompleted) {
+      const before = recorder.snapshotCount
+      run.step()
+      if (recorder.snapshotCount > before) {
+        const state = run.captureStateSnapshot()
+        expectedPoints.set(state.step, state.points)
+      }
+    }
+    const recording = await readCrowdrec(await recorder.finalize())
     const snapshots = await collectSnapshots(
       recording.snapshotCount,
       (index) => recording.getSnapshot(index),
     )
-    expect(snapshots.length).toBeGreaterThan(2)
-    expect(snapshots[snapshots.length - 1]!.kind).toBe('final')
-    const insideSnapshot = snapshots.find(
-      (item) => item.state.active[0] === 0,
-    )
-    expect(insideSnapshot).toBeDefined()
-    expect(insideSnapshot!.insidePointIds[0]).toBe('room-a')
-    expect(insideSnapshot!.points[1]!.occupancy).toBe(1)
-    expect(insideSnapshot!.points[1]!.entryQueueLength).toBe(0)
-    expect(insideSnapshot!.points[1]!.exitQueueLength).toBe(0)
+    let sawQueue = false
+    for (const item of snapshots) {
+      const expected = expectedPoints.get(item.step)
+      expect(expected).toBeDefined()
+      expect(item.points).toEqual(expected)
+      for (const point of item.points) {
+        if (
+          point.entryQueueLength > 0 ||
+          point.exitQueueLength > 0
+        ) {
+          sawQueue = true
+        }
+      }
+    }
+    expect(sawQueue).toBe(true)
   })
 
   it('принимает Blob и не изменяет снимки при чтении', async () => {

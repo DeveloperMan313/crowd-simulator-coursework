@@ -145,9 +145,9 @@ export interface SimulationRecorderOptions {
 
 export interface RecordingStepHookOptions {
   /**
-   * Полный снимок движка для попавшего на интервал шага. Если не задан,
-   * запись берёт координаты, скорости, активность и цели из наблюдения,
-   * а занятость помещений восстанавливает по roomEvents.
+   * Полный снимок движка (SimulationRun.captureStateSnapshot) для шага,
+   * попавшего на интервал записи. Обязателен во время выполнения: только он
+   * содержит достоверные длины очередей помещений.
    */
   readonly captureState?: () => RecordingSnapshotSource
 }
