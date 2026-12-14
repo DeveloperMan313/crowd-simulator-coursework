@@ -385,11 +385,21 @@ export class LocalRepository {
   private async readAll<T extends { id: string }>(
     tableName: StorageTableName,
     schema: ZodType<T>,
+    excludeId?: string,
   ): Promise<ReadListResult<T>> {
-    const rawItems: unknown[] = await this.db.table(tableName).toArray()
+    const table = this.db.table(tableName)
+    let rawItems: unknown[]
+    if (excludeId === undefined) {
+      rawItems = await table.toArray()
+    } else {
+      const keys = await table.toCollection().primaryKeys()
+      const remainingKeys = keys.filter((key) => key !== excludeId)
+      rawItems = remainingKeys.length > 0 ? await table.bulkGet(remainingKeys) : []
+    }
     const entities: T[] = []
     const diagnostics: StorageDiagnostic[] = []
     for (const raw of rawItems) {
+      if (raw === undefined) continue
       const parsed = parseStoredRecord(tableName, schema, raw)
       if (parsed.ok) entities.push(parsed.entity)
       else diagnostics.push(parsed.diagnostic)
@@ -463,7 +473,7 @@ export class LocalRepository {
     const parsed = GroupSchema.parse(group)
     let membershipConflict: GroupMembershipCheck | null = null
     await this.db.transaction('rw', this.db.groups, async () => {
-      const groupsResult = await this.readGroups()
+      const groupsResult = await this.readAll('groups', GroupSchema, parsed.id)
       if (!groupsResult.ok) throw new StorageCorruptionError(groupsResult.diagnostics)
       const check = findGroupMembershipConflicts(parsed, groupsResult.entities)
       if (check.conflicts.length > 0) {
@@ -624,7 +634,7 @@ export class LocalRepository {
         async (): Promise<TransactionOutcome> => {
           const writeImported = async (): Promise<TransactionOutcome> => {
             if (document.kind === 'group') {
-              const groupsResult = await this.readGroups()
+              const groupsResult = await this.readAll('groups', GroupSchema, document.data.id)
               if (!groupsResult.ok) {
                 throw new StorageCorruptionError(groupsResult.diagnostics)
               }

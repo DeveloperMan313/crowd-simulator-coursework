@@ -476,6 +476,125 @@ describe('IndexedDB через Dexie', () => {
     expect(await repo.getGroup('group-target')).toEqual(validReplacement)
   })
 
+  it('восстанавливает повреждённую целевую группу импортом с актуальным expectedExisting', async () => {
+    const { repo, db } = newRepository()
+    const corrupted = makeCorruptedGroup('group-corrupt')
+    await db.groups.put(corrupted)
+
+    const incoming = makeGroup({
+      id: 'group-corrupt',
+      name: 'Восстановленная',
+      memberIds: ['dup-agent', 'restored-agent'],
+    })
+    const json = makeDocumentJson(incoming)
+    const conflict = await repo.importJson(json)
+    expect(conflict.status).toBe('conflict')
+    if (conflict.status !== 'conflict') return
+    expect(conflict.reason).toBe('exists')
+    expect(conflict.existing).toEqual(corrupted)
+
+    const result = await repo.importJson(json, {
+      conflict: 'replace',
+      expectedExisting: conflict.existing,
+    })
+    expect(result.status).toBe('imported')
+    if (result.status === 'imported') expect(result.entity).toEqual(incoming)
+    expect(await repo.getGroup('group-corrupt')).toEqual(incoming)
+    expect(await db.groups.get('group-corrupt')).toEqual(incoming)
+  })
+
+  it('отклоняет восстановление повреждённой группы при дубле агента у другого владельца', async () => {
+    const { repo, db } = newRepository()
+    const owner = makeGroup({
+      id: 'group-owner-valid',
+      name: 'Владелец',
+      memberIds: ['shared-agent', 'owner-agent'],
+    })
+    await repo.saveGroup(owner)
+    const targetId = 'group-corrupt-with-owner'
+    const corrupted = makeCorruptedGroup(targetId)
+    await db.groups.put(corrupted)
+
+    const incoming = makeGroup({
+      id: targetId,
+      name: 'Восстановленная',
+      memberIds: ['restored-agent', 'shared-agent'],
+    })
+    const json = makeDocumentJson(incoming)
+    const conflict = await repo.importJson(json)
+    expect(conflict.status).toBe('conflict')
+    if (conflict.status !== 'conflict') return
+
+    const rejected = await repo.importJson(json, {
+      conflict: 'replace',
+      expectedExisting: conflict.existing,
+    })
+    expect(rejected.status).toBe('rejected')
+    if (rejected.status === 'rejected') {
+      expect(rejected.error.code).toBe('INVALID_FORMAT')
+      expect(rejected.error.diagnostics).toEqual([
+        expect.objectContaining({
+          code: 'DUPLICATE_AGENT_ID',
+          field: 'members.1.id',
+          referenceId: 'shared-agent',
+          details: expect.objectContaining({
+            groupId: 'group-owner-valid',
+            targetGroupId: targetId,
+            groupIds: ['group-owner-valid', targetId],
+          }),
+        }),
+      ])
+    }
+    expect(await db.groups.get(targetId)).toEqual(corrupted)
+    expect(await db.groups.get('group-owner-valid')).toEqual(owner)
+  })
+
+  it('не заменяет повреждённую группу по устаревшему снимку', async () => {
+    const { repo, db } = newRepository()
+    const targetId = 'group-corrupt-stale'
+    const corrupted = makeCorruptedGroup(targetId)
+    await db.groups.put(corrupted)
+    const stale = makeGroup({
+      id: targetId,
+      name: 'Устаревший снимок',
+      memberIds: ['dup-agent', 'second-agent'],
+    })
+    const incoming = makeGroup({
+      id: targetId,
+      name: 'Восстановленная',
+      memberIds: ['dup-agent', 'restored-agent'],
+    })
+
+    const result = await repo.importJson(makeDocumentJson(incoming), {
+      conflict: 'replace',
+      expectedExisting: stale,
+    })
+    expect(result.status).toBe('conflict')
+    if (result.status === 'conflict') {
+      expect(result.reason).toBe('changed')
+      expect(result.existing).toEqual(corrupted)
+    }
+    expect(await db.groups.get(targetId)).toEqual(corrupted)
+  })
+
+  it('сохраняет строгую проверку повреждённых других групп при проверке членства', async () => {
+    const { repo, db } = newRepository()
+    await db.groups.put(makeCorruptedGroup('group-other-corrupt'))
+
+    const incoming = makeGroup({
+      id: 'group-fresh',
+      name: 'Новая',
+      memberIds: ['fresh-agent'],
+    })
+    const result = await repo.importJson(makeDocumentJson(incoming))
+    expect(result.status).toBe('rejected')
+    if (result.status === 'rejected') {
+      expect(result.error.code).toBe('DIAGNOSTICS_FAILED')
+      expect(result.error.message).toContain('groups')
+    }
+    expect(await db.groups.get('group-fresh')).toBeUndefined()
+  })
+
   it('атомарно разрешает одновременное сохранение двух групп с общим агентом через два соединения', async () => {
     const name = uniqueDbName('membership-save-two-connections')
     const first = newRepository(name)
@@ -1055,6 +1174,16 @@ describe('IndexedDB через Dexie', () => {
     ).toEqual(['agent-1', 'agent-2', 'agent-3'])
   })
 })
+
+function makeCorruptedGroup(id: string): ReturnType<typeof makeGroup> {
+  const group = makeGroup({
+    id,
+    name: 'Повреждённая',
+    memberIds: ['dup-agent', 'second-agent'],
+  })
+  group.members[1]!.id = group.members[0]!.id
+  return group
+}
 
 function makeDocumentJson(data: ReturnType<typeof makeMap> | ReturnType<typeof makeGroup> | ReturnType<typeof makeSchedule>): string {
   if ('bounds' in data) return serializeExchangeDocument(createMapDocument(data))
