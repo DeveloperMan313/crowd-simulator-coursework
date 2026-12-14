@@ -237,19 +237,59 @@ describe.runIf(benchmarkEnabled)('замер подготовки и запро�
       queryRunsMs.push(result.ms)
       queryUnreachable.push(result.unreachable)
     }
-    // Все старты геометрически допустимы; единичные «недостижимые» ответы
-    // на линии смены направления потока допустимы и фиксируются в отчёте.
-    expect(warmupUnreachable[0]).toBeLessThanOrEqual(10)
-    expect(warmupUnreachable[1]).toBe(warmupUnreachable[0])
-    expect(queryUnreachable).toEqual([
-      queryUnreachable[0],
-      queryUnreachable[0],
-      queryUnreachable[0],
-      queryUnreachable[0],
-      queryUnreachable[0],
-    ])
-    expect(queryUnreachable[0]).toBeLessThanOrEqual(10)
+    expect(warmupUnreachable).toEqual([0, 0])
+    expect(queryUnreachable).toEqual([0, 0, 0, 0, 0])
     expect(Number.isFinite(checksum)).toBe(true)
+
+    const goalHandles = scene.map.points.map((point) =>
+      system.getGoalHandle(point.id),
+    )
+    const directionBuffer = new Float64Array(2)
+    const cellBuffer = new Int32Array(1)
+    let bufferedChecksum = 0
+    const runBufferedCrowdQuery = (): {
+      ms: number
+      failed: number
+    } => {
+      let failed = 0
+      let sumX = 0
+      let sumY = 0
+      const startedAt = performance.now()
+      for (let index = 0; index < 10_000; index += 1) {
+        const handle = goalHandles[index % goalHandles.length]!
+        const code = handle.sampleDirectionInto(
+          scene.positions[index]!.x,
+          scene.positions[index]!.y,
+          maxRadiusM,
+          directionBuffer,
+          0,
+          cellBuffer,
+        )
+        if (code === 1 || code === 2) {
+          sumX += directionBuffer[0]!
+          sumY += directionBuffer[1]!
+        } else {
+          failed += 1
+        }
+      }
+      const elapsed = performance.now() - startedAt
+      bufferedChecksum += sumX + sumY + failed
+      return { ms: elapsed, failed }
+    }
+    const bufferedWarmupFailed: number[] = []
+    for (let warmup = 0; warmup < 2; warmup += 1) {
+      bufferedWarmupFailed.push(runBufferedCrowdQuery().failed)
+    }
+    const bufferedRunsMs: number[] = []
+    const bufferedFailed: number[] = []
+    for (let run = 0; run < 5; run += 1) {
+      const result = runBufferedCrowdQuery()
+      bufferedRunsMs.push(result.ms)
+      bufferedFailed.push(result.failed)
+    }
+    expect(bufferedWarmupFailed).toEqual([0, 0])
+    expect(bufferedFailed).toEqual([0, 0, 0, 0, 0])
+    expect(Number.isFinite(bufferedChecksum)).toBe(true)
 
     const preparation = medianAndRange(preparationRunsMs)
     const querySummary = medianAndRange(queryRunsMs)
@@ -259,6 +299,16 @@ describe.runIf(benchmarkEnabled)('замер подготовки и запро�
       agentsPerRun: 10_000,
       unreachablePerRun: queryUnreachable,
       perAgentUsAtMedian: round3((querySummary.medianMs / 10_000) * 1000),
+    }
+    const bufferedSummary = medianAndRange(bufferedRunsMs)
+    const queriesBuffered = {
+      ...bufferedSummary,
+      warmupRuns: 2,
+      agentsPerRun: 10_000,
+      failedPerRun: bufferedFailed,
+      perAgentUsAtMedian: round3(
+        (bufferedSummary.medianMs / 10_000) * 1000,
+      ),
     }
 
     process.stdout.write(
@@ -281,6 +331,7 @@ describe.runIf(benchmarkEnabled)('замер подготовки и запро�
           },
           preparation,
           queries,
+          queriesBuffered,
           memory,
         },
         null,
