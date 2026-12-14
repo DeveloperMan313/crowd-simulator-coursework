@@ -5,7 +5,11 @@ import {
   serializeExchangeDocument,
 } from '@/models/documents'
 import { parseLocalDateTime } from '@/models/time'
-import type { SimulationStepObservation } from '@/engine/core'
+import {
+  createSimulationLaunchSnapshot,
+  SimulationRun,
+  type SimulationStepObservation,
+} from '@/engine/core'
 import { makeSmallLaunchInput } from '@/engine/core/test-scene'
 import { SIMULATION_PROTOCOL_VERSION } from '@/engine/worker/protocol'
 import {
@@ -55,6 +59,36 @@ function makeObservation(
     goalPointIds: agents.map(() => null),
     roomEvents: [],
     exitPlacements: [],
+  }
+}
+
+function makeTimedObservation(
+  timeStartMs: number,
+  timeEndMs: number,
+  agents: readonly SyntheticAgent[],
+  roomEvents: SimulationStepObservation['roomEvents'] = [],
+  exitPlacements: SimulationStepObservation['exitPlacements'] = [],
+): SimulationStepObservation {
+  return {
+    completedSteps: 1,
+    stepIndex: 0,
+    dtSeconds: (timeEndMs - timeStartMs) / 1000,
+    timeStartMs,
+    timeEndMs,
+    modelTimeMs: timeEndMs,
+    seed: 0,
+    state: {
+      x: Float64Array.from(agents, (agent) => agent.x),
+      y: Float64Array.from(agents, (agent) => agent.y),
+      vx: Float64Array.from(agents, (agent) => agent.vx ?? 0),
+      vy: Float64Array.from(agents, (agent) => agent.vy ?? 0),
+    },
+    activeMask: Uint8Array.from(agents, (agent) =>
+      agent.active === false ? 0 : 1,
+    ),
+    goalPointIds: agents.map(() => null),
+    roomEvents,
+    exitPlacements,
   }
 }
 
@@ -594,6 +628,241 @@ describe('аналитический накопитель зон', () => {
     expect(summary.observedDurationS).toBe(1)
   })
 
+  it('завершает визит при входе в помещение в 59,5 с в первом окне без утечки во второе', () => {
+    const firstWindow = makeZone({
+      id: 'first-window',
+      rect: { x: 0, y: 0, width: 10, height: 10 },
+      observationWindow: {
+        from: '2026-05-01T09:00',
+        to: '2026-05-01T09:01',
+      },
+    })
+    const nextWindow = makeZone({
+      id: 'next-window',
+      rect: { x: 0, y: 0, width: 10, height: 10 },
+      observationWindow: {
+        from: '2026-05-01T09:01',
+        to: '2026-05-01T09:02',
+      },
+    })
+    const accumulator = new ZoneAnalyticsAccumulator({
+      zones: [firstWindow, nextWindow],
+    })
+    const inside = { x: 1, y: 1, vx: 2 }
+    seedAgents(accumulator, BASE_MS, [{ x: 10, y: 10, vx: 2 }])
+    accumulator.observeStep(
+      makeTimedObservation(BASE_MS, BASE_MS + 1_000, [inside]),
+    )
+    accumulator.observeStep(
+      makeTimedObservation(BASE_MS + 1_000, BASE_MS + 59_500, [inside]),
+    )
+    const doorTime = BASE_MS + 59_500
+    accumulator.observeStep(
+      makeTimedObservation(
+        doorTime,
+        BASE_MS + 60_000,
+        [{ x: 1, y: 1, vx: 0, active: false }],
+        [
+          {
+            kind: 'entry',
+            pointId: 'room',
+            agentIndex: 0,
+            timeMs: doorTime,
+          },
+        ],
+      ),
+    )
+
+    const first = accumulator.getZoneSummary('first-window')!
+    expect(first.observedDurationS).toBe(60)
+    expect(first.metrics.entrances).toBe(1)
+    expect(first.metrics.exits).toBe(1)
+    expect(first.metrics.completedVisits).toBe(1)
+    expect(first.metrics.completedVisitDurationsS).toEqual([58.5])
+    expect(first.metrics.averageDensity).toBeCloseTo(
+      58.5 / (100 * 60),
+      12,
+    )
+    expect(first.metrics.peakDensity).toBeCloseTo(1 / 100, 12)
+
+    const nextBefore = accumulator.getZoneSummary('next-window')!
+    expect(nextBefore.observedDurationS).toBe(0)
+    expect(nextBefore.metrics.exits).toBe(0)
+    expect(nextBefore.metrics.entrances).toBe(0)
+
+    accumulator.observeStep(
+      makeTimedObservation(
+        BASE_MS + 60_000,
+        BASE_MS + 60_500,
+        [{ x: 1, y: 1, vx: 0, active: false }],
+      ),
+    )
+    const nextAfter = accumulator.getZoneSummary('next-window')!
+    expect(nextAfter.observedDurationS).toBe(0.5)
+    expect(nextAfter.metrics.entrances).toBe(0)
+    expect(nextAfter.metrics.exits).toBe(0)
+    expect(nextAfter.metrics.completedVisits).toBe(0)
+    expect(nextAfter.metrics.averageDensity).toBe(0)
+  })
+
+  it('симметричный выход из помещения активирует агента в позиции размещения с времени события', () => {
+    const accumulator = new ZoneAnalyticsAccumulator({
+      zones: [
+        makeZone({
+          id: 'zone-1',
+          rect: { x: 0, y: 0, width: 5, height: 2 },
+          observationWindow: {
+            from: '2026-05-01T09:00',
+            to: '2026-05-01T09:01',
+          },
+        }),
+      ],
+    })
+    const inactive = { x: 1, y: 1, vx: 0, active: false }
+    const active = { x: 1, y: 1, vx: 2, active: true }
+    seedAgents(accumulator, BASE_MS, [inactive])
+    accumulator.observeStep(
+      makeTimedObservation(BASE_MS, BASE_MS + 50_000, [inactive]),
+    )
+    const exitTime = BASE_MS + 50_250
+    const placement = { agentIndex: 0, x: 1, y: 1 }
+    accumulator.observeStep(
+      makeTimedObservation(
+        BASE_MS + 50_000,
+        BASE_MS + 51_000,
+        [active],
+        [
+          {
+            kind: 'exit',
+            pointId: 'room',
+            agentIndex: 0,
+            timeMs: exitTime,
+            x: 1,
+            y: 1,
+          },
+        ],
+        [placement],
+      ),
+    )
+    accumulator.observeStep(
+      makeTimedObservation(
+        BASE_MS + 51_000,
+        BASE_MS + 52_000,
+        [{ x: 10, y: 10, vx: 0, active: true }],
+      ),
+    )
+    const summary = accumulator.getZoneSummary('zone-1')!
+    expect(summary.observedDurationS).toBe(52)
+    expect(summary.metrics.entrances).toBe(1)
+    expect(summary.metrics.exits).toBe(1)
+    expect(summary.metrics.completedVisits).toBe(1)
+    expect(summary.metrics.completedVisitDurationsS).toEqual([1.75])
+    expect(summary.metrics.averageDensity).toBeCloseTo(
+      1.75 / (10 * 52),
+      12,
+    )
+    expect(summary.metrics.peakDensity).toBeCloseTo(0.1, 12)
+  })
+
+  it('делит шаг по нескольким событиям помещений разных агентов и времён', () => {
+    const accumulator = new ZoneAnalyticsAccumulator({
+      zones: [
+        makeZone({
+          rect: { x: 0, y: 0, width: 5, height: 2 },
+        }),
+      ],
+    })
+    seedAgents(accumulator, BASE_MS, [
+      { x: 1, y: 1, vx: 2, active: true },
+      { x: 10, y: 10, vx: 0, active: false },
+    ])
+    const exitTime = BASE_MS + 100
+    const entryTime = BASE_MS + 250
+    accumulator.observeStep(
+      makeTimedObservation(
+        BASE_MS,
+        BASE_MS + 1_000,
+        [
+          { x: 1, y: 1, vx: 0, active: false },
+          { x: 1, y: 1, vx: 0, active: true },
+        ],
+        [
+          {
+            kind: 'exit',
+            pointId: 'room',
+            agentIndex: 1,
+            timeMs: exitTime,
+            x: 1,
+            y: 1,
+          },
+          {
+            kind: 'entry',
+            pointId: 'room',
+            agentIndex: 0,
+            timeMs: entryTime,
+          },
+        ],
+        [{ agentIndex: 1, x: 1, y: 1 }],
+      ),
+    )
+    const summary = accumulator.getZoneSummary('zone-1')!
+    expect(summary.observedDurationS).toBe(1)
+    expect(summary.metrics.entrances).toBe(1)
+    expect(summary.metrics.exits).toBe(1)
+    expect(summary.metrics.completedVisits).toBe(0)
+    expect(summary.metrics.averageDensity).toBeCloseTo(
+      1.15 / 10,
+      12,
+    )
+    expect(summary.metrics.peakDensity).toBeCloseTo(0.2, 12)
+    expect(summary.metrics.averageSpeedMps).toBeCloseTo(0.5 / 1.15, 12)
+  })
+
+  it('после seed на паузе событие входа применяет активность с времени события', () => {
+    const keep = makeZone({ id: 'keep', name: 'Keep' })
+    const fresh = makeZone({ id: 'fresh', name: 'Fresh' })
+    const inside = { x: 1, y: 1, vx: 2, active: true }
+    const accumulator = new ZoneAnalyticsAccumulator({ zones: [keep] })
+    seedAgents(accumulator, BASE_MS, [inside])
+    accumulator.observeStep(
+      makeTimedObservation(BASE_MS, BASE_MS + 1_000, [inside]),
+    )
+    accumulator.upsertZone(fresh, BASE_MS + 1_000)
+    seedAgents(accumulator, BASE_MS + 1_000, [inside], 'fresh')
+    accumulator.observeStep(
+      makeTimedObservation(BASE_MS + 1_000, BASE_MS + 2_000, [inside]),
+    )
+    const eventTime = BASE_MS + 2_000
+    accumulator.observeStep(
+      makeTimedObservation(
+        eventTime,
+        BASE_MS + 3_000,
+        [{ x: 1, y: 1, vx: 0, active: false }],
+        [
+          {
+            kind: 'entry',
+            pointId: 'room',
+            agentIndex: 0,
+            timeMs: eventTime,
+          },
+        ],
+      ),
+    )
+    const freshSummary = accumulator.getZoneSummary('fresh')!
+    expect(freshSummary.observedDurationS).toBe(2)
+    expect(freshSummary.metrics.entrances).toBe(0)
+    expect(freshSummary.metrics.exits).toBe(1)
+    expect(freshSummary.metrics.completedVisits).toBe(0)
+    expect(freshSummary.metrics.averageDensity).toBeCloseTo(
+      1 / (10 * 2),
+      12,
+    )
+    const keepSummary = accumulator.getZoneSummary('keep')!
+    expect(keepSummary.metrics.entrances).toBe(0)
+    expect(keepSummary.metrics.exits).toBe(1)
+    expect(keepSummary.observedDurationS).toBe(3)
+  })
+
   it('отдаёт отчёт схемы Analytics без временных рядов и без общих ссылок', () => {
     const accumulator = new ZoneAnalyticsAccumulator({
       zones: [makeZone()],
@@ -694,7 +963,94 @@ describe('аналитический накопитель зон', () => {
   })
 })
 
-describe('подключение аналитики к одному воркеру без рендера', () => {
+describe('реальный SimulationRun и события помещения', () => {
+  it('использует время roomEvents вместо конца шага на реальном входе в помещение', () => {
+    const input = makeSmallLaunchInput({
+      renderEnabled: false,
+      period: {
+        start: '2026-05-01T09:00',
+        end: '2026-05-01T09:01',
+      },
+      records: [
+        {
+          id: 'r-a',
+          groupId: 'group-1',
+          destinationPointId: 'room-a',
+          interval: { start: '09:00', end: '09:01' },
+          rule: { kind: 'date', date: '2026-05-01' },
+        },
+      ],
+      settings: { seed: 77, stepFrequencyHz: 2 },
+      members: [
+        {
+          id: 'agent-1',
+          fullName: 'Агент',
+          radiusM: 0.25,
+          maxSpeedMps: 1,
+          accelerationMps2: 10,
+        },
+      ],
+    })
+    const zones: ZoneAnalyticsConfig[] = [
+      makeZone({
+        id: 'door-broad',
+        rect: { x: 0, y: 0, width: 12, height: 8 },
+      }),
+      makeZone({
+        id: 'door-visit',
+        rect: { x: 2.25, y: 0, width: 9.75, height: 8 },
+      }),
+    ]
+    const accumulator = new ZoneAnalyticsAccumulator({ zones })
+    const launched = createSimulationLaunchSnapshot(input)
+    expect(launched.ok).toBe(true)
+    if (!launched.ok) return
+    const run = new SimulationRun(launched.snapshot, {
+      hooks: accumulator.createStepHook(),
+    })
+    for (const _ of run.prepare()) {
+      // Подготовка навигации, расписания и физики.
+    }
+    const initial = run.captureStateSnapshot()
+    accumulator.seedObservation({
+      modelTimeMs: initial.modelTimeMs,
+      x: initial.state.x,
+      y: initial.state.y,
+      vx: initial.state.vx,
+      vy: initial.state.vy,
+      active: initial.state.active,
+    })
+
+    let entryTimeS: number | null = null
+    let observedEntryStepEndS: number | null = null
+    for (let index = 1; index <= 8; index += 1) {
+      const observation = run.step()
+      const entry = observation.roomEvents.find(
+        (event) => event.kind === 'entry' && event.pointId === 'room-a',
+      )
+      if (entry) {
+        entryTimeS = (entry.timeMs - initial.modelTimeMs) / 1000
+        observedEntryStepEndS = (observation.timeEndMs - initial.modelTimeMs) / 1000
+      }
+    }
+    expect(entryTimeS).toBe(3)
+    expect(observedEntryStepEndS).toBe(3.5)
+
+    const broad = accumulator.getZoneSummary('door-broad')!
+    expect(broad.observedDurationS).toBe(4)
+    expect(broad.metrics.entrances).toBe(0)
+    expect(broad.metrics.exits).toBe(1)
+    expect(broad.metrics.averageDensity).toBeCloseTo(3 / (96 * 4), 12)
+
+    const visit = accumulator.getZoneSummary('door-visit')!
+    expect(visit.metrics.entrances).toBe(1)
+    expect(visit.metrics.exits).toBe(1)
+    expect(visit.metrics.completedVisits).toBe(1)
+    expect(visit.metrics.completedVisitDurationsS).toEqual([1.5])
+  })
+})
+
+describe('подключение аналитики к одному воркеру', () => {
   it('ловит переходы первого шага по реальному начальному снимку и собирает отчёт', () => {
     const startZone = makeZone({
       id: 'start-zone',
@@ -738,7 +1094,7 @@ describe('подключение аналитики к одному воркер
       runId: 'run-1',
       requestId: 'launch-1',
       input: makeSmallLaunchInput({
-        renderEnabled: false,
+        renderEnabled: true,
         members: [
           {
             id: 'agent-1',

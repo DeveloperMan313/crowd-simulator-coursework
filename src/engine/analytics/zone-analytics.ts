@@ -241,6 +241,123 @@ function inRect(
   )
 }
 
+interface PreparedRoomEvent {
+  readonly kind: 'entry' | 'exit'
+  readonly agentIndex: number
+  readonly timeMs: number
+  readonly x: number
+  readonly y: number
+  readonly order: number
+}
+
+function prepareRoomEvents(
+  observation: SimulationStepObservation,
+): readonly PreparedRoomEvent[] {
+  const roomEvents = observation.roomEvents
+  if (roomEvents.length === 0) return []
+  let placements: Map<number, { readonly x: number; readonly y: number }> | null =
+    null
+  if (observation.exitPlacements.length > 0) {
+    placements = new Map()
+    for (const placement of observation.exitPlacements) {
+      placements.set(placement.agentIndex, {
+        x: placement.x,
+        y: placement.y,
+      })
+    }
+  }
+  const count = observation.state.x.length
+  const prepared: PreparedRoomEvent[] = []
+  for (let order = 0; order < roomEvents.length; order += 1) {
+    const event = roomEvents[order]!
+    if (
+      !Number.isFinite(event.timeMs) ||
+      event.timeMs > observation.timeEndMs ||
+      !Number.isInteger(event.agentIndex) ||
+      event.agentIndex < 0 ||
+      event.agentIndex >= count
+    ) {
+      continue
+    }
+    let x = 0
+    let y = 0
+    if (event.kind === 'exit') {
+      const placement = placements?.get(event.agentIndex)
+      x =
+        typeof event.x === 'number' && Number.isFinite(event.x)
+          ? event.x
+          : placement?.x ?? observation.state.x[event.agentIndex]!
+      y =
+        typeof event.y === 'number' && Number.isFinite(event.y)
+          ? event.y
+          : placement?.y ?? observation.state.y[event.agentIndex]!
+    }
+    prepared.push({
+      kind: event.kind,
+      agentIndex: event.agentIndex,
+      timeMs: event.timeMs,
+      x,
+      y,
+      order,
+    })
+  }
+  if (prepared.length < 2) return prepared
+  return prepared.sort(
+    (left, right) =>
+      left.timeMs - right.timeMs || left.order - right.order,
+  )
+}
+
+function integrateZoneInterval(
+  zone: ZoneState,
+  startMs: number,
+  endMs: number,
+  insideCount: number,
+  speedSum: number,
+): void {
+  const segmentStart = Math.max(startMs, zone.regionStartMs)
+  const segmentEnd = Math.min(endMs, zone.windowToMs)
+  if (segmentEnd <= segmentStart) return
+  const overlapMs = segmentEnd - segmentStart
+  zone.observedMs += overlapMs
+  zone.occupancyMs += insideCount * overlapMs
+  zone.speedMs += speedSum * overlapMs
+  if (insideCount > zone.peakCount) zone.peakCount = insideCount
+}
+
+function registerZoneTransition(
+  zone: ZoneState,
+  index: number,
+  wasInside: boolean,
+  isInside: boolean,
+  eventTimeMs: number,
+): void {
+  if (wasInside === isInside) return
+  const eventInRegion =
+    eventTimeMs >= zone.regionStartMs && eventTimeMs < zone.windowToMs
+  if (!wasInside && isInside) {
+    if (eventInRegion) {
+      zone.entrances += 1
+      zone.hasObservedEntrance[index] = 1
+      zone.enteredAtMs[index] = eventTimeMs
+    } else {
+      zone.hasObservedEntrance[index] = 0
+    }
+    return
+  }
+  if (eventInRegion) {
+    zone.exits += 1
+    if (zone.hasObservedEntrance[index] === 1) {
+      const durationMs = Math.max(
+        0,
+        eventTimeMs - zone.enteredAtMs[index]!,
+      )
+      zone.durationsS.push(durationMs / 1000)
+    }
+  }
+  zone.hasObservedEntrance[index] = 0
+}
+
 function cloneMetrics(zone: ZoneState): ZoneMetrics {
   return {
     averageDensity:
@@ -274,10 +391,11 @@ function cloneConfig(zone: ZoneState): ZoneAnalyticsConfig {
  * - центр агента внутри полуоткрытого прямоугольника [x, x+w) × [y, y+h);
  * - агент учитывается только при activeMask[i] === 1; неактивный (в помещении)
  *   считается находящимся вне зоны;
- * - onStep передаёт состояние на конец шага timeEndMs. Предыдущий снимок
- *   (seedObservation или прошлый шаг) интегрируется на [prevTime, timeEndMs)
- *   с отсечением по окну, а переход вход/выход регистрируется на границе
- *   timeEndMs;
+ * - onStep передаёт физические координаты на конец шага timeEndMs. Обычный
+ *   пространственный переход вход/выход регистрируется на границе timeEndMs;
+ * - события помещений roomEvents меняют активность/положение в свой exact
+ *   timeMs (вход — неактивен, выход — активен в позиции размещения), поэтому
+ *   шаг делится на подинтервалы для занятости, скоростей и границ окна;
  * - окно наблюдения и период зоны полуоткрытые: [from, to) и [start, end):
  *   переход ровно в from учитывается, ровно в to — нет;
  * - вход/выход засчитывается только внутри окна и после начала наблюдения зоны;
@@ -360,12 +478,13 @@ export class ZoneAnalyticsAccumulator {
     }
   }
 
-  /** Учитывает один завершённый модельный шаг. */
+  /** Учитывает один завершённый модельный шаг, включая события помещений. */
   observeStep(observation: SimulationStepObservation): void {
     this.lastModelTimeMs = observation.timeEndMs
     const count = observation.state.x.length
+    const roomEvents = prepareRoomEvents(observation)
     for (const zone of this.zones.values()) {
-      this.observeZoneStep(zone, observation, count)
+      this.observeZoneStep(zone, observation, count, roomEvents)
     }
   }
 
@@ -442,6 +561,7 @@ export class ZoneAnalyticsAccumulator {
     zone: ZoneState,
     observation: SimulationStepObservation,
     count: number,
+    roomEvents: readonly PreparedRoomEvent[],
   ): void {
     const stepStart = observation.timeStartMs
     const stepEnd = observation.timeEndMs
@@ -468,62 +588,73 @@ export class ZoneAnalyticsAccumulator {
       zone.lastStateTimeMs = stepStart
     }
 
-    const previousStateTime = zone.lastStateTimeMs
-    const segmentStart = Math.max(
-      previousStateTime,
-      stepStart,
-      zone.regionStartMs,
-    )
-    const segmentEnd = Math.min(stepEnd, zone.windowToMs)
-    const overlapMs = Math.max(0, segmentEnd - segmentStart)
-
-    const eventTimeMs = stepEnd
-    const eventInRegion =
-      eventTimeMs >= zone.regionStartMs && eventTimeMs < zone.windowToMs
-
+    const timelineStart = Math.max(zone.lastStateTimeMs, stepStart)
     let insideCount = 0
     let speedSum = 0
     for (let index = 0; index < count; index += 1) {
-      const wasInside = zone.inside[index] === 1
-      if (overlapMs > 0 && wasInside) {
+      if (zone.inside[index] === 1) {
         insideCount += 1
         speedSum += zone.speedMps[index]!
       }
+    }
+
+    let cursor = timelineStart
+    for (const event of roomEvents) {
+      if (event.timeMs < zone.observeFromMs) continue
+      if (event.timeMs > stepEnd) break
+      if (event.timeMs > cursor) {
+        integrateZoneInterval(
+          zone,
+          cursor,
+          event.timeMs,
+          insideCount,
+          speedSum,
+        )
+        cursor = event.timeMs
+      }
+      const index = event.agentIndex
+      const wasInside = zone.inside[index] === 1
+      const oldSpeed = zone.speedMps[index]!
+      let isInside = false
+      let newSpeed = 0
+      if (event.kind === 'exit') {
+        isInside = inRect(zone, event.x, event.y)
+        // Размещение выхода задаёт состояние в момент события: скорость
+        // сбрасывается физикой, конец шага даст новую скорость на границе.
+        newSpeed = 0
+      }
+      registerZoneTransition(
+        zone,
+        index,
+        wasInside,
+        isInside,
+        event.timeMs,
+      )
+      if (wasInside) {
+        insideCount -= 1
+        speedSum -= oldSpeed
+      }
+      zone.inside[index] = isInside ? 1 : 0
+      zone.speedMps[index] = newSpeed
+      if (isInside) {
+        insideCount += 1
+        speedSum += newSpeed
+      }
+    }
+
+    if (cursor < stepEnd) {
+      integrateZoneInterval(zone, cursor, stepEnd, insideCount, speedSum)
+    }
+
+    for (let index = 0; index < count; index += 1) {
+      const wasInside = zone.inside[index] === 1
       const isInside =
         activeMask[index] === 1 && inRect(zone, x[index]!, y[index]!)
-      if (!wasInside && isInside) {
-        if (eventInRegion) {
-          zone.entrances += 1
-          zone.hasObservedEntrance[index] = 1
-          zone.enteredAtMs[index] = eventTimeMs
-        } else {
-          zone.hasObservedEntrance[index] = 0
-        }
-        zone.inside[index] = 1
-      } else if (wasInside && !isInside) {
-        if (eventInRegion) {
-          zone.exits += 1
-          if (zone.hasObservedEntrance[index] === 1) {
-            const durationMs = Math.max(
-              0,
-              eventTimeMs - zone.enteredAtMs[index]!,
-            )
-            zone.durationsS.push(durationMs / 1000)
-          }
-        }
-        zone.inside[index] = 0
-        zone.hasObservedEntrance[index] = 0
-      }
+      registerZoneTransition(zone, index, wasInside, isInside, stepEnd)
+      zone.inside[index] = isInside ? 1 : 0
       zone.speedMps[index] = isInside
         ? Math.hypot(vx[index]!, vy[index]!)
         : 0
-    }
-
-    if (overlapMs > 0) {
-      zone.observedMs += overlapMs
-      zone.occupancyMs += insideCount * overlapMs
-      zone.speedMs += speedSum * overlapMs
-      if (insideCount > zone.peakCount) zone.peakCount = insideCount
     }
     zone.lastStateTimeMs = stepEnd
   }
