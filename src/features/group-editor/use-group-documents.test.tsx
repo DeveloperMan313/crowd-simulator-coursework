@@ -420,6 +420,195 @@ describe('документы группы поверх Zustand и IndexedDB', ()
     expect(result.current.hasUnsavedChanges).toBe(true)
   })
 
+  it('разделяет замену в БД и отбрасывание правок при обновлении снимка конфликта', async () => {
+    for (const mode of ['unapplied', 'applied'] as const) {
+      const repo = createRepo()
+      const firstGroup = makeGroup({ id: 'group-a', name: 'Первая', memberIds: ['agent-a'] })
+      const currentGroup = makeGroup({
+        id: 'group-b',
+        name: 'Вторая',
+        memberIds: ['agent-b'],
+      })
+      await repo.saveGroup(firstGroup)
+      await repo.saveGroup(currentGroup)
+      const incoming = makeGroup({
+        id: 'group-a',
+        name: 'Из файла при задержке',
+        memberIds: ['agent-a'],
+      })
+      const newer = makeGroup({
+        id: 'group-a',
+        name: 'Актуальный снимок из второй вкладки',
+        memberIds: ['agent-a'],
+      })
+      const formatted = formatGroupDocument(incoming)
+      expect(formatted.ok).toBe(true)
+      if (!formatted.ok) return
+
+      const originalImport = repo.importDocument.bind(repo)
+      let delayFirstReplace = true
+      let release!: () => void
+      const gate = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      repo.importDocument = async (document, options) => {
+        if (delayFirstReplace && options?.conflict === 'replace') {
+          delayFirstReplace = false
+          await gate
+          await repo.saveGroup(newer)
+        }
+        return originalImport(document, options)
+      }
+
+      const { result, unmount } = setup(repo)
+      await waitFor(() => expect(result.current.loadingGroups).toBe(false))
+      act(() => {
+        result.current.openStoredGroup(currentGroup)
+      })
+      await waitFor(() => expect(result.current.draft?.id).toBe('group-b'))
+
+      act(() => {
+        result.current.importGroupJson(formatted.json, formatted.fileName)
+      })
+      await waitFor(() => expect(result.current.pendingImport?.reason).toBe('exists'))
+
+      let firstResolution!: Promise<void>
+      act(() => {
+        firstResolution = result.current.resolveImportConflict('replace')
+      })
+      await waitFor(() => expect(result.current.busy).toBe(true))
+      if (mode === 'unapplied') {
+        act(() => {
+          result.current.registerInputBinding({
+            hasUnappliedChanges: true,
+            getSnapshot: () => 'edited-during-replace',
+            commit: () => ({ ok: true }),
+          })
+        })
+      } else {
+        act(() => {
+          useEditorStore.getState().updateGroupDraft((group) =>
+            setGroupName(group, 'Применённая правка Б'),
+          )
+        })
+      }
+      expect(result.current.hasUnsavedChanges).toBe(true)
+
+      act(() => {
+        release()
+      })
+      await act(async () => {
+        await firstResolution
+      })
+      await waitFor(() => expect(result.current.pendingImport?.reason).toBe('changed'))
+      expect(result.current.pendingImport?.existing?.name).toBe(
+        'Актуальный снимок из второй вкладки',
+      )
+      expect(result.current.draft?.id).toBe('group-b')
+
+      // Второе подтверждение записывает замену в БД, но не отбрасывает
+      // несохранённый ввод/правки открытой группы без отдельного решения.
+      await act(async () => {
+        await result.current.resolveImportConflict('replace')
+      })
+      await waitFor(() =>
+        expect(result.current.pendingReplacement).toMatchObject({
+          kind: 'open',
+          group: { id: 'group-a' },
+        }),
+      )
+      expect(result.current.pendingImport).toBeNull()
+      expect(result.current.draft?.id).toBe('group-b')
+      expect(result.current.hasUnsavedChanges).toBe(true)
+      expect((await repo.getGroup('group-a'))?.name).toBe('Из файла при задержке')
+      expect((await repo.getGroup('group-b'))?.name).toBe('Вторая')
+      if (mode === 'applied') {
+        expect(result.current.draft?.name).toBe('Применённая правка Б')
+      }
+
+      act(() => {
+        result.current.cancelPendingReplacement()
+      })
+      expect(result.current.draft?.id).toBe('group-b')
+      expect(result.current.hasUnsavedChanges).toBe(true)
+      unmount()
+      useEditorStore.getState().clearGroupDraft()
+      useEditorStore.getState().clearImportConflict()
+    }
+  })
+
+  it('поздний результат импорта из размонтированного редактора не подменяет новый редактор', async () => {
+    const repo = createRepo()
+    const currentGroup = makeGroup({
+      id: 'group-b',
+      name: 'Вторая',
+      memberIds: ['agent-b'],
+    })
+    await repo.saveGroup(currentGroup)
+    const incoming = makeGroup({
+      id: 'group-late',
+      name: 'Поздний импорт с другого экрана',
+      memberIds: ['late-1'],
+    })
+    const formatted = formatGroupDocument(incoming)
+    expect(formatted.ok).toBe(true)
+    if (!formatted.ok) return
+
+    const originalImport = repo.importDocument.bind(repo)
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    repo.importDocument = async (document, options) => {
+      await gate
+      return originalImport(document, options)
+    }
+
+    const first = setup(repo)
+    await waitFor(() => expect(first.result.current.loadingGroups).toBe(false))
+    act(() => {
+      first.result.current.openStoredGroup(currentGroup)
+    })
+    await waitFor(() => expect(first.result.current.draft?.id).toBe('group-b'))
+    act(() => {
+      first.result.current.importGroupJson(formatted.json, formatted.fileName)
+    })
+    await waitFor(() => expect(first.result.current.busy).toBe(true))
+    first.unmount()
+
+    const second = setup(repo)
+    await waitFor(() => expect(second.result.current.loadingGroups).toBe(false))
+    expect(second.result.current.draft?.id).toBe('group-b')
+    act(() => {
+      second.result.current.registerInputBinding({
+        hasUnappliedChanges: true,
+        getSnapshot: () => 'new-editor-input',
+        commit: () => ({ ok: true }),
+      })
+    })
+    expect(second.result.current.hasUnsavedChanges).toBe(true)
+
+    await act(async () => {
+      release()
+    })
+    await waitFor(async () => expect(await repo.getGroup('group-late')).toBeDefined())
+    await waitFor(() =>
+      expect(second.result.current.notice?.message).toContain(
+        'текущий редактор не изменён',
+      ),
+    )
+    await waitFor(() =>
+      expect(second.result.current.storedGroups.some((group) => group.id === 'group-late')).toBe(
+        true,
+      ),
+    )
+    expect(second.result.current.draft?.id).toBe('group-b')
+    expect(second.result.current.draft?.name).toBe('Вторая')
+    expect(second.result.current.pendingImport).toBeNull()
+    expect(second.result.current.pendingReplacement).toBeNull()
+    expect(second.result.current.hasUnsavedChanges).toBe(true)
+  })
+
   it('учитывает неприменённый ввод, появившийся во время ожидания импорта', async () => {
     const repo = createRepo()
     const current = makeGroup({ id: 'group-current', name: 'Текущая', memberIds: ['cur-1'] })
