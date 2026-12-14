@@ -672,6 +672,141 @@ describe('геометрия карты и допустимость точек',
     }
   })
 
+  it.each([
+    {
+      label: 'наклон +1',
+      left: 5,
+      minY: 5,
+      maxY: 13,
+      a: { x: 10, y: 5 },
+      split: { x: 14, y: 9 },
+      b: { x: 18, y: 13 },
+      sampleY: 7,
+      boundaryX: 12,
+      inside: { x: 8, y: 7 },
+      outside: { x: 4, y: 7 },
+      rightOutside: { x: 20, y: 7 },
+    },
+    {
+      label: 'наклон -1',
+      left: 25,
+      minY: 5,
+      maxY: 13,
+      a: { x: 40, y: 5 },
+      split: { x: 36, y: 9 },
+      b: { x: 32, y: 13 },
+      sampleY: 7,
+      boundaryX: 38,
+      inside: { x: 30, y: 7 },
+      outside: { x: 45, y: 7 },
+      rightOutside: { x: 50, y: 7 },
+    },
+    {
+      label: 'крутой наклон',
+      left: 55,
+      minY: 5,
+      maxY: 13,
+      a: { x: 60, y: 5 },
+      split: { x: 62, y: 9 },
+      b: { x: 64, y: 13 },
+      sampleY: 7,
+      boundaryX: 61,
+      inside: { x: 58, y: 7 },
+      outside: { x: 50, y: 7 },
+      rightOutside: { x: 75, y: 7 },
+    },
+    {
+      label: 'пологий наклон',
+      left: 5,
+      minY: 60,
+      maxY: 64,
+      a: { x: 10, y: 60 },
+      split: { x: 14, y: 62 },
+      b: { x: 18, y: 64 },
+      sampleY: 62,
+      boundaryX: 14,
+      inside: { x: 8, y: 62 },
+      outside: { x: 4, y: 62 },
+      rightOutside: { x: 25, y: 62 },
+    },
+  ])('сохраняет разбиение наклонной стороны: $label', (testCase) => {
+    const bottomLeft = { x: testCase.left, y: testCase.minY }
+    const topLeft = { x: testCase.left, y: testCase.maxY }
+    const simple = [bottomLeft, testCase.a, testCase.b, topLeft]
+    const subdivided = [
+      bottomLeft,
+      testCase.a,
+      testCase.split,
+      testCase.b,
+      topLeft,
+    ]
+    const variants = [
+      ['simple', simple],
+      ['subdivided', subdivided],
+      ['reversed', [...subdivided].reverse()],
+      ['rotated', [...subdivided.slice(2), ...subdivided.slice(0, 2)]],
+    ] as const
+
+    for (const [variant, vertices] of variants) {
+      const map = makeMap({
+        bounds: { x: 0, y: 0, width: 100, height: 100 },
+        obstacles: [{ id: 'room', closed: true, vertices: [...vertices] }],
+        points: [
+          { id: 'inside', name: 'Внутри', position: testCase.inside },
+          { id: 'outside', name: 'Снаружи', position: testCase.outside },
+        ],
+      })
+      const label = `${testCase.label}/${variant}`
+
+      expect(checkPointPlacement(map, testCase.inside).reason, label).toBe('OBSTACLE')
+      expect(isPositionAllowed(map, testCase.outside, 0.25), label).toBe(true)
+      expect(
+        isPositionAllowed(map, testCase.rightOutside, 0.25),
+        label,
+      ).toBe(true)
+      expect(
+        checkPath(
+          map,
+          testCase.rightOutside,
+          testCase.inside,
+          0.25,
+        ).reason,
+        label,
+      ).toBe('OBSTACLE')
+      expect(
+        checkPath(
+          map,
+          testCase.inside,
+          { x: testCase.inside.x + 1, y: testCase.sampleY },
+          0.25,
+        ).reason,
+        label,
+      ).toBe('OBSTACLE')
+      expect(
+        checkPath(
+          map,
+          { x: testCase.boundaryX + 2, y: testCase.sampleY },
+          { x: testCase.boundaryX - 2, y: testCase.sampleY },
+          0.25,
+        ).reason,
+        label,
+      ).toBe('OBSTACLE')
+      expect(
+        validateMapGeometry(map).issues.map((issue) => issue.pointId),
+        label,
+      ).toEqual(['inside'])
+
+      const segments = getNormalizedPolygonSegments(vertices)
+      expect(
+        segments.every(
+          (segment) =>
+            segment.start.x !== segment.end.x || segment.start.y !== segment.end.y,
+        ),
+        label,
+      ).toBe(true)
+    }
+  })
+
   it('сохраняет открытые стены и объединение разных заполненных контуров', () => {
     const map = makeMap({
       obstacles: [

@@ -289,8 +289,10 @@ function matchesVerticesSnapshot(
   return true
 }
 
+type DominantAxis = 'x' | 'y'
+
 interface EdgeSplit {
-  distance: number
+  coordinate: number
   point: Vec2
 }
 
@@ -302,9 +304,9 @@ interface EdgeInterval {
 
 interface NormalizedEdgeState {
   segment: GeometrySegment
-  length: number
-  ux: number
-  uy: number
+  axis: DominantAxis
+  low: number
+  high: number
   splits: EdgeSplit[]
   intervals: EdgeInterval[]
 }
@@ -325,11 +327,15 @@ function rawClosedEdges(vertices: readonly Vec2[]): GeometrySegment[] {
   return edges
 }
 
-function projectEdgeDistance(edge: NormalizedEdgeState, point: Vec2): number {
-  return (
-    (point.x - edge.segment.start.x) * edge.ux +
-    (point.y - edge.segment.start.y) * edge.uy
-  )
+function dominantAxis(segment: GeometrySegment): DominantAxis {
+  return Math.abs(segment.end.x - segment.start.x) >=
+    Math.abs(segment.end.y - segment.start.y)
+    ? 'x'
+    : 'y'
+}
+
+function axisCoordinate(point: Vec2, axis: DominantAxis): number {
+  return axis === 'x' ? point.x : point.y
 }
 
 function samePoint(first: Vec2, second: Vec2): boolean {
@@ -337,41 +343,39 @@ function samePoint(first: Vec2, second: Vec2): boolean {
 }
 
 function addEdgeSplit(edge: NormalizedEdgeState, point: Vec2): void {
-  if (
-    samePoint(point, edge.segment.start) ||
-    samePoint(point, edge.segment.end)
-  ) {
+  if (samePoint(point, edge.segment.start) || samePoint(point, edge.segment.end)) {
     return
   }
-  const distance = projectEdgeDistance(edge, point)
-  if (!Number.isFinite(distance)) return
-  if (distance <= 0 || distance >= edge.length) return
-  edge.splits.push({ distance, point: clonePoint(point) })
+  const coordinate = axisCoordinate(point, edge.axis)
+  if (!Number.isFinite(coordinate)) return
+  if (coordinate <= edge.low || coordinate >= edge.high) return
+  edge.splits.push({ coordinate, point: clonePoint(point) })
 }
 
 function normalizeClosedEdges(edges: readonly GeometrySegment[]): GeometrySegment[] {
   const states: NormalizedEdgeState[] = []
 
-  for (let edgeIndex = 0; edgeIndex < edges.length; edgeIndex += 1) {
-    const segment = edges[edgeIndex]!
-    const dx = segment.end.x - segment.start.x
-    const dy = segment.end.y - segment.start.y
-    const length = Math.hypot(dx, dy)
-    if (!(length > 0) || !Number.isFinite(length)) continue
-    const ux = dx / length
-    const uy = dy / length
-    if (!Number.isFinite(ux) || !Number.isFinite(uy)) continue
+  for (const segment of edges) {
+    const axis = dominantAxis(segment)
+    const startCoordinate = axisCoordinate(segment.start, axis)
+    const endCoordinate = axisCoordinate(segment.end, axis)
+    if (!Number.isFinite(startCoordinate) || !Number.isFinite(endCoordinate)) continue
+    if (startCoordinate === endCoordinate) continue
+    const low = Math.min(startCoordinate, endCoordinate)
+    const high = Math.max(startCoordinate, endCoordinate)
+    const lowPoint = startCoordinate <= endCoordinate ? segment.start : segment.end
+    const highPoint = startCoordinate <= endCoordinate ? segment.end : segment.start
     const stateIndex = states.length
     states.push({
       segment: { start: clonePoint(segment.start), end: clonePoint(segment.end) },
-      length,
-      ux,
-      uy,
+      axis,
+      low,
+      high,
       splits: [
-        { distance: 0, point: clonePoint(segment.start) },
-        { distance: length, point: clonePoint(segment.end) },
+        { coordinate: low, point: clonePoint(lowPoint) },
+        { coordinate: high, point: clonePoint(highPoint) },
       ],
-      intervals: [{ start: 0, end: length, index: stateIndex }],
+      intervals: [{ start: low, end: high, index: stateIndex }],
     })
   }
 
@@ -391,17 +395,18 @@ function normalizeClosedEdges(edges: readonly GeometrySegment[]): GeometrySegmen
       addEdgeSplit(second, first.segment.start)
       addEdgeSplit(second, first.segment.end)
 
-      const secondOnFirst = [
-        projectEdgeDistance(first, second.segment.start),
-        projectEdgeDistance(first, second.segment.end),
+      const secondOnFirstAxis = [
+        axisCoordinate(second.segment.start, first.axis),
+        axisCoordinate(second.segment.end, first.axis),
       ]
-      const firstOnSecond = [
-        projectEdgeDistance(second, first.segment.start),
-        projectEdgeDistance(second, first.segment.end),
-      ]
-
-      const firstOverlapStart = Math.max(0, Math.min(...secondOnFirst))
-      const firstOverlapEnd = Math.min(first.length, Math.max(...secondOnFirst))
+      const firstOverlapStart = Math.max(
+        first.low,
+        Math.min(...secondOnFirstAxis),
+      )
+      const firstOverlapEnd = Math.min(
+        first.high,
+        Math.max(...secondOnFirstAxis),
+      )
       if (firstOverlapEnd > firstOverlapStart) {
         first.intervals.push({
           start: firstOverlapStart,
@@ -410,8 +415,18 @@ function normalizeClosedEdges(edges: readonly GeometrySegment[]): GeometrySegmen
         })
       }
 
-      const secondOverlapStart = Math.max(0, Math.min(...firstOnSecond))
-      const secondOverlapEnd = Math.min(second.length, Math.max(...firstOnSecond))
+      const firstOnSecondAxis = [
+        axisCoordinate(first.segment.start, second.axis),
+        axisCoordinate(first.segment.end, second.axis),
+      ]
+      const secondOverlapStart = Math.max(
+        second.low,
+        Math.min(...firstOnSecondAxis),
+      )
+      const secondOverlapEnd = Math.min(
+        second.high,
+        Math.max(...firstOnSecondAxis),
+      )
       if (secondOverlapEnd > secondOverlapStart) {
         second.intervals.push({
           start: secondOverlapStart,
@@ -425,11 +440,14 @@ function normalizeClosedEdges(edges: readonly GeometrySegment[]): GeometrySegmen
   const effective: GeometrySegment[] = []
   for (let stateIndex = 0; stateIndex < states.length; stateIndex += 1) {
     const state = states[stateIndex]!
-    state.splits.sort((left, right) => left.distance - right.distance)
+    state.splits.sort((left, right) => left.coordinate - right.coordinate)
     const uniqueSplits: EdgeSplit[] = []
     for (const split of state.splits) {
       const last = uniqueSplits[uniqueSplits.length - 1]
-      if (last && (samePoint(last.point, split.point) || split.distance <= last.distance)) {
+      if (
+        last &&
+        (samePoint(last.point, split.point) || split.coordinate <= last.coordinate)
+      ) {
         continue
       }
       uniqueSplits.push(split)
@@ -438,13 +456,13 @@ function normalizeClosedEdges(edges: readonly GeometrySegment[]): GeometrySegmen
     for (let index = 0; index < uniqueSplits.length - 1; index += 1) {
       const startSplit = uniqueSplits[index]!
       const endSplit = uniqueSplits[index + 1]!
-      if (endSplit.distance <= startSplit.distance) continue
+      if (endSplit.coordinate <= startSplit.coordinate) continue
       let coveringCount = 0
       let firstCoveringIndex = Number.POSITIVE_INFINITY
       for (const interval of state.intervals) {
         if (
-          interval.start < endSplit.distance &&
-          interval.end > startSplit.distance
+          interval.start <= startSplit.coordinate &&
+          interval.end >= endSplit.coordinate
         ) {
           coveringCount += 1
           if (interval.index < firstCoveringIndex) firstCoveringIndex = interval.index
