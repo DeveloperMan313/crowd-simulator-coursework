@@ -16,8 +16,10 @@ export const DEFAULT_PHYSICS_COLLISION_ITERATIONS = 3
 
 const MIN_DIRECTION_SPEED_MPS = 1e-9
 const MIN_DIRECTION_LENGTH = 1e-12
-/** Меньше разности косинусов для 30° и 30°−10⁻¹⁰°, но покрывает округление double. */
-const ALIGNMENT_BOUNDARY_EPSILON = 1e-14
+/** Запас, после которого знак dot достаточно надёжен без atan2. */
+const ALIGNMENT_FAST_PATH_MARGIN = 1e-10
+/** Компенсация округления double при вычислении угла ровно у границы. */
+const ANGLE_ROUNDING_GUARD = 8 * Number.EPSILON
 const MAX_ARRAY_LENGTH = 0x7fffffff
 
 export interface PhysicsOptions {
@@ -363,8 +365,9 @@ export class PhysicsWorld {
       overlapToleranceM,
       collisionIterations,
     } = this.options
-    const minAlignmentDot =
-      Math.cos(this.options.maxDeviationRad) + ALIGNMENT_BOUNDARY_EPSILON
+    const maxDeviationRad = this.options.maxDeviationRad
+    const cosMaxDeviation = Math.cos(maxDeviationRad)
+    const angleLimit = maxDeviationRad - ANGLE_ROUNDING_GUARD
 
     this.spatialGrid.rebuild(count, curX, curY, active)
 
@@ -417,7 +420,19 @@ export class PhysicsWorld {
       const neighborDirY = neighborVy / neighborSpeed
       const alignmentDot =
         navDirX * neighborDirX + navDirY * neighborDirY
-      if (!(alignmentDot > minAlignmentDot)) return
+      if (alignmentDot <= cosMaxDeviation - ALIGNMENT_FAST_PATH_MARGIN) {
+        return
+      }
+      if (alignmentDot <= cosMaxDeviation + ALIGNMENT_FAST_PATH_MARGIN) {
+        // Вблизи порога уточняем фактический угол через atan2(|cross|, dot).
+        const alignmentCross =
+          navDirX * neighborDirY - navDirY * neighborDirX
+        const alignmentAngle = Math.atan2(
+          Math.abs(alignmentCross),
+          alignmentDot,
+        )
+        if (!(alignmentAngle < angleLimit)) return
+      }
       suitableCount += 1
       speedSum += neighborSpeed
       directionSumX += neighborDirX

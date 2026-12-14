@@ -350,9 +350,17 @@ describe('Boids, направление и группы', () => {
     expect(control.state.vx[0]).toBeCloseTo(1.5, 10)
   })
 
-  it('строго сравнивает 30°: 29,9999999999° включается, ровно 30° исключается', () => {
-    const measured = [29.99, 30, 30.01, 30 - 1e-10].map((angleDeg) => {
-      const rad = (angleDeg * Math.PI) / 180
+  it('строго сравнивает угол: 29,9999999999995° включается, ровно 30° и больше исключаются', () => {
+    const alignmentSpeed = (
+      rotationDeg: number,
+      deviationDeg: number,
+      maxDeviationDeg = 30,
+    ): number => {
+      const rotationRad = (rotationDeg * Math.PI) / 180
+      const deviationRad = (deviationDeg * Math.PI) / 180
+      const navX = Math.cos(rotationRad)
+      const navY = Math.sin(rotationRad)
+      const neighborRad = rotationRad + deviationRad
       const world = createWorld(
         [
           {
@@ -365,35 +373,60 @@ describe('Boids, направление и группы', () => {
           {
             x: 6,
             y: 5,
-            vx: Math.cos(rad),
-            vy: Math.sin(rad),
+            vx: Math.cos(neighborRad),
+            vy: Math.sin(neighborRad),
             radius: 0.2,
             maxSpeed: 1.5,
             acceleration: 0,
           },
         ],
-        { separationWeight: 0 },
+        { separationWeight: 0, maxDeviationDeg },
       )
-      const nav = directionField(2, 1, 0)
-      stepWorld(world, nav.directionX, nav.directionY, 0.01)
-      return {
-        angleDeg,
-        vx: world.state.vx[0]!,
-        vy: world.state.vy[0]!,
+      const nav = {
+        directionX: new Float64Array([navX, navX]),
+        directionY: new Float64Array([navY, navY]),
       }
-    })
+      stepWorld(world, nav.directionX, nav.directionY, 0.01)
+      return Math.hypot(world.state.vx[0]!, world.state.vy[0]!)
+    }
 
-    expect(measured[0]!.vy).toBeCloseTo(Math.sin((29.99 * Math.PI) / 180), 8)
-    expect(measured[0]!.vy).toBeGreaterThan(0.49)
-    expect(measured[1]!.vx).toBeCloseTo(1.5, 9)
-    expect(measured[1]!.vy).toBeCloseTo(0, 12)
-    expect(measured[2]!.vx).toBeCloseTo(1.5, 9)
-    expect(measured[2]!.vy).toBeCloseTo(0, 12)
-    expect(measured[3]!.vy).toBeGreaterThan(0.49)
-    expect(measured[3]!.vy).toBeCloseTo(
-      Math.sin(((30 - 1e-10) * Math.PI) / 180),
-      8,
-    )
+    const rotations = [0, 17, 45, 123, 211, 359]
+    const within = [29.99, 30 - 1e-10, 30 - 5e-13]
+    const outside = [30, 30 + 5e-13, 30.01]
+    for (const rotation of rotations) {
+      for (const sign of [1, -1]) {
+        for (const angle of within) {
+          expect(
+            alignmentSpeed(rotation, sign * angle),
+            `rotation=${rotation} sign=${sign} angle=${angle}`,
+          ).toBeCloseTo(1, 9)
+        }
+        for (const angle of outside) {
+          expect(
+            alignmentSpeed(rotation, sign * angle),
+            `rotation=${rotation} sign=${sign} angle=${angle}`,
+          ).toBeCloseTo(1.5, 9)
+        }
+      }
+    }
+
+    const configuredLimits = [10, 45, 90, 180]
+    for (const limit of configuredLimits) {
+      for (const rotation of [0, 33, 145]) {
+        for (const sign of [1, -1]) {
+          expect(
+            alignmentSpeed(rotation, sign * (limit - 5e-13), limit),
+            `limit=${limit} rotation=${rotation} sign=${sign} inside`,
+          ).toBeCloseTo(1, 9)
+          expect(
+            alignmentSpeed(rotation, sign * limit, limit),
+            `limit=${limit} rotation=${rotation} sign=${sign} boundary`,
+          ).toBeCloseTo(1.5, 9)
+        }
+      }
+    }
+    // При пределе 0° строго меньше 0° невозможно даже для совпадающих направлений.
+    expect(alignmentSpeed(0, 0, 0)).toBeCloseTo(1.5, 9)
   })
 
   it('усредняет скорость и направление подходящих соседей, неподвижный сосед не ломает согласование', () => {
