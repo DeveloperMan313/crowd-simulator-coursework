@@ -27,6 +27,42 @@ function assertRadius(radiusM: number): void {
   }
 }
 
+function exactSum2(first: number, second: number): number {
+  const sum = second + first
+  const virtualSecond = sum - second
+  const error = second - (sum - virtualSecond) + (first - virtualSecond)
+  return error === 0 ? sum : sum + error
+}
+
+function exactSum3(first: number, second: number, third: number): number {
+  // Повторяет порядок точного суммирования boundsClearance из публичной геометрии.
+  let value = second
+  const sum1 = value + first
+  const virtual1 = sum1 - value
+  const error1 = value - (sum1 - virtual1) + (first - virtual1)
+  if (error1 === 0) {
+    value = third
+    const sum2 = value + sum1
+    const virtual2 = sum2 - value
+    const error2 = value - (sum2 - virtual2) + (sum1 - virtual2)
+    return error2 === 0 ? sum2 : sum2 + error2
+  }
+
+  value = third
+  const sumA = value + error1
+  const virtualA = sumA - value
+  const errorA = value - (sumA - virtualA) + (error1 - virtualA)
+
+  const sumB = sumA + sum1
+  const virtualB = sumB - sumA
+  const errorB = sumA - (sumB - virtualB) + (sum1 - virtualB)
+
+  let result = sumB
+  if (errorB !== 0) result += errorB
+  if (errorA !== 0) result += errorA
+  return result
+}
+
 function segmentsBounds(segments: readonly GeometrySegment[]): {
   minX: number
   minY: number
@@ -56,10 +92,10 @@ function segmentsBounds(segments: readonly GeometrySegment[]): {
  * памяти в горячем цикле. Снимок препятствий фиксируется при создании.
  */
 export class PreparedPhysicsGeometry {
-  private readonly minX: number
-  private readonly minY: number
-  private readonly maxX: number
-  private readonly maxY: number
+  private readonly boundsX: number
+  private readonly boundsY: number
+  private readonly boundsWidth: number
+  private readonly boundsHeight: number
   private readonly obstacles: readonly PreparedObstacle[]
   private readonly unsupported: boolean
   private readonly fromPoint: Vec2 = { x: 0, y: 0 }
@@ -70,10 +106,10 @@ export class PreparedPhysicsGeometry {
     if (!isSupportedBounds(map.bounds)) {
       throw new RangeError('Границы карты должны быть конечными и положительными')
     }
-    this.minX = map.bounds.x
-    this.minY = map.bounds.y
-    this.maxX = map.bounds.x + map.bounds.width
-    this.maxY = map.bounds.y + map.bounds.height
+    this.boundsX = map.bounds.x
+    this.boundsY = map.bounds.y
+    this.boundsWidth = map.bounds.width
+    this.boundsHeight = map.bounds.height
 
     let unsupported = false
     const obstacles: PreparedObstacle[] = []
@@ -121,24 +157,22 @@ export class PreparedPhysicsGeometry {
     if (!isSupportedNumber(x) || !isSupportedNumber(y)) return false
     const limit = radiusM + GEOMETRY_EPSILON
     if (!Number.isFinite(limit)) return false
-    if (
-      !(x - this.minX > limit) ||
-      !(this.maxX - x > limit) ||
-      !(y - this.minY > limit) ||
-      !(this.maxY - y > limit)
-    ) {
-      return false
-    }
+    const left = exactSum2(x, -this.boundsX)
+    const right = exactSum3(this.boundsX, this.boundsWidth, -x)
+    const bottom = exactSum2(y, -this.boundsY)
+    const top = exactSum3(this.boundsY, this.boundsHeight, -y)
+    const clearance = Math.min(left, right, bottom, top)
+    if (!Number.isFinite(clearance) || clearance <= limit) return false
 
     const point = this.pointScratch
     point.x = x
     point.y = y
     for (const obstacle of this.obstacles) {
       if (
-        x < obstacle.minX - limit ||
-        x > obstacle.maxX + limit ||
-        y < obstacle.minY - limit ||
-        y > obstacle.maxY + limit
+        (x < obstacle.minX && obstacle.minX - x > limit) ||
+        (x > obstacle.maxX && x - obstacle.maxX > limit) ||
+        (y < obstacle.minY && obstacle.minY - y > limit) ||
+        (y > obstacle.maxY && y - obstacle.maxY > limit)
       ) {
         continue
       }
@@ -184,10 +218,10 @@ export class PreparedPhysicsGeometry {
 
     const limit = radiusM + GEOMETRY_EPSILON
     if (!Number.isFinite(limit)) return false
-    const pathMinX = Math.min(fromX, toX) - limit
-    const pathMaxX = Math.max(fromX, toX) + limit
-    const pathMinY = Math.min(fromY, toY) - limit
-    const pathMaxY = Math.max(fromY, toY) + limit
+    const pathMinX = Math.min(fromX, toX)
+    const pathMaxX = Math.max(fromX, toX)
+    const pathMinY = Math.min(fromY, toY)
+    const pathMaxY = Math.max(fromY, toY)
     const from = this.fromPoint
     const to = this.toPoint
     from.x = fromX
@@ -197,20 +231,38 @@ export class PreparedPhysicsGeometry {
 
     for (const obstacle of this.obstacles) {
       if (
-        obstacle.maxX < pathMinX ||
-        obstacle.minX > pathMaxX ||
-        obstacle.maxY < pathMinY ||
-        obstacle.minY > pathMaxY
+        (obstacle.maxX < pathMinX &&
+          pathMinX - obstacle.maxX > limit) ||
+        (obstacle.minX > pathMaxX &&
+          obstacle.minX - pathMaxX > limit) ||
+        (obstacle.maxY < pathMinY &&
+          pathMinY - obstacle.maxY > limit) ||
+        (obstacle.minY > pathMaxY &&
+          obstacle.minY - pathMaxY > limit)
       ) {
         continue
       }
       for (const segment of obstacle.segments) {
         const segmentMinX = Math.min(segment.start.x, segment.end.x)
         const segmentMaxX = Math.max(segment.start.x, segment.end.x)
-        if (segmentMaxX < pathMinX || segmentMinX > pathMaxX) continue
+        if (
+          (segmentMaxX < pathMinX &&
+            pathMinX - segmentMaxX > limit) ||
+          (segmentMinX > pathMaxX &&
+            segmentMinX - pathMaxX > limit)
+        ) {
+          continue
+        }
         const segmentMinY = Math.min(segment.start.y, segment.end.y)
         const segmentMaxY = Math.max(segment.start.y, segment.end.y)
-        if (segmentMaxY < pathMinY || segmentMinY > pathMaxY) continue
+        if (
+          (segmentMaxY < pathMinY &&
+            pathMinY - segmentMaxY > limit) ||
+          (segmentMinY > pathMaxY &&
+            segmentMinY - pathMaxY > limit)
+        ) {
+          continue
+        }
         const distance = distanceBetweenSegments(
           from,
           to,

@@ -91,6 +91,39 @@ describe('подготовленная геометрия физики', () => {
     }
   })
 
+  it('сверяет границу на координатах со смещением 10¹⁶ с публичной геометрией', () => {
+    const offset = 1e16
+    const map = makeMap([])
+    map.bounds = { x: offset, y: 0, width: 11, height: 12 }
+    const geometry = new PreparedPhysicsGeometry(map)
+    const point = { x: offset + 8, y: 5 }
+    expect(checkPosition(map, point, 1.5).allowed).toBe(true)
+    expect(geometry.isPositionAllowed(point.x, point.y, 1.5)).toBe(true)
+
+    const candidate = offset + 10
+    const oracle = checkPosition(map, { x: candidate, y: 5 }, 1.5)
+    expect(oracle.allowed).toBe(false)
+    expect(geometry.isPositionAllowed(candidate, 5, 1.5)).toBe(false)
+
+    for (const dx of [0, 1, 2, 4, 7, 8, 9, 10, 11, 12]) {
+      for (const radius of [0, 0.2, 1.5, 3]) {
+        expect(
+          geometry.isPositionAllowed(offset + dx, 5, radius),
+        ).toBe(checkPosition(map, { x: offset + dx, y: 5 }, radius).allowed)
+      }
+    }
+    expect(
+      geometry.isPathAllowed(offset + 8, 5, offset + 9, 5, 1.5),
+    ).toBe(
+      checkPath(
+        map,
+        { x: offset + 8, y: 5 },
+        { x: offset + 9, y: 5 },
+        1.5,
+      ).allowed,
+    )
+  })
+
   it('блокирует касание диском стены, препятствия и границы', () => {
     const map = makeMap([
       {
