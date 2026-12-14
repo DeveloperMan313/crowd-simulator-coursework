@@ -1,4 +1,5 @@
 import 'fake-indexeddb/auto'
+import { StrictMode, type ReactNode } from 'react'
 import { act, cleanup, configure, renderHook, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
@@ -421,7 +422,8 @@ describe('документы расписания поверх Zustand и Indexe
     await waitFor(() => expect(result.current.busy).toBe(false))
     expect(result.current.draft?.id).toBe(newerId)
     expect(result.current.draft?.name).toBe('Новый черновик')
-    expect(result.current.notice?.message).toContain('не заменён')
+    expect(result.current.notice?.message).toContain('Создано расписание')
+    expect(result.current.notice?.message).not.toContain('импортировано')
     expect(await repo.getSchedule('schedule-late')).toBeDefined()
   }, 20000)
 
@@ -926,13 +928,12 @@ describe('документы расписания поверх Zustand и Indexe
     await waitFor(() => expect(result.current.draft?.name).toBe('Новый слот'))
     const newerId = result.current.draft!.id
     releaseSlotRead()
-    await waitFor(() =>
-      expect(result.current.notice?.message).toContain(
-        'изменился во время чтения',
-      ),
-    )
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
     expect(result.current.draft?.id).toBe(newerId)
     expect(result.current.draft?.name).toBe('Новый слот')
+    expect(result.current.notice?.message).toContain('Создано расписание')
   }, 20000)
 
   it('сообщает об удалённой записи при открытии и убирает её из списка', async () => {
@@ -1012,6 +1013,216 @@ describe('документы расписания поверх Zustand и Indexe
     })
     expect(result.current.draft?.id).toBe(second.id)
     expect(result.current.draft?.name).toBe('Новый')
+  }, 20000)
+
+  it('не применяет старое открытие после начала более нового Save, даже до завершения записи', async () => {
+    const repo = createRepo()
+    await repo.saveMap(makeMap())
+    await repo.saveGroup(makeGroup())
+    const schedule = makeSchedule({
+      id: 'schedule-open-vs-save',
+      name: 'Оригинал',
+      experiment: { start: '2026-03-04T00:00', end: '2026-03-05T00:00' },
+    })
+    await repo.saveSchedule(schedule)
+    const { result } = setup(repo)
+    await waitFor(() => expect(result.current.loading).toBe(false))
+    act(() => {
+      result.current.openStoredSchedule(schedule)
+    })
+    await waitFor(() => expect(result.current.draft?.id).toBe(schedule.id))
+    act(() => {
+      useEditorStore.getState().updateScheduleDraft((draft) => ({
+        ...draft,
+        experiment: { ...draft.experiment, end: '2026-03-05T05:30' },
+      }))
+    })
+    expect(result.current.draftDirty).toBe(true)
+
+    const originalReadSchedule = repo.readSchedule.bind(repo)
+    let releaseOpen!: () => void
+    let signalOpenStarted!: () => void
+    const openStarted = new Promise<void>((resolve) => {
+      signalOpenStarted = resolve
+    })
+    const openGate = new Promise<void>((resolve) => {
+      releaseOpen = resolve
+    })
+    vi.spyOn(repo, 'readSchedule').mockImplementationOnce(async (id) => {
+      const value = await originalReadSchedule(id)
+      signalOpenStarted()
+      await openGate
+      return value
+    })
+    const originalReadMaps = repo.readMaps.bind(repo)
+    let releaseSaveReads!: () => void
+    let signalSaveStarted!: () => void
+    const saveStarted = new Promise<void>((resolve) => {
+      signalSaveStarted = resolve
+    })
+    const saveGate = new Promise<void>((resolve) => {
+      releaseSaveReads = resolve
+    })
+    vi.spyOn(repo, 'readMaps').mockImplementationOnce(async () => {
+      const value = await originalReadMaps()
+      signalSaveStarted()
+      await saveGate
+      return value
+    })
+
+    act(() => {
+      result.current.openStoredSchedule(schedule)
+    })
+    expect(result.current.pendingReplacement).not.toBeNull()
+    act(() => {
+      result.current.confirmPendingReplacement()
+    })
+    await openStarted
+
+    let savePromise!: Promise<boolean>
+    act(() => {
+      savePromise = result.current.saveCurrentSchedule()
+    })
+    await saveStarted
+    releaseOpen()
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    expect(result.current.draft?.experiment.end).toBe('2026-03-05T05:30')
+    expect(result.current.draftDirty).toBe(true)
+    releaseSaveReads()
+    await act(async () => {
+      expect(await savePromise).toBe(true)
+    })
+    await waitFor(() =>
+      expect(result.current.notice?.message).toContain('сохранено в IndexedDB'),
+    )
+    expect(result.current.draft?.experiment.end).toBe('2026-03-05T05:30')
+    expect(result.current.draftDirty).toBe(false)
+    expect((await repo.getSchedule(schedule.id))?.experiment.end).toBe(
+      '2026-03-05T05:30',
+    )
+
+    await act(async () => {
+      expect(await result.current.saveCurrentSchedule()).toBe(true)
+    })
+    expect((await repo.getSchedule(schedule.id))?.experiment.end).toBe(
+      '2026-03-05T05:30',
+    )
+  }, 20000)
+
+  it('не применяет старое открытие после размонтирования и не отменяет новый запрос B', async () => {
+    const repo = createRepo()
+    await repo.saveMap(makeMap())
+    await repo.saveGroup(makeGroup())
+    const first = makeSchedule({ id: 'schedule-old-a', name: 'Старое A' })
+    const second = makeSchedule({ id: 'schedule-new-b', name: 'Новое B' })
+    await repo.saveSchedule(first)
+    await repo.saveSchedule(second)
+
+    const originalReadSchedule = repo.readSchedule.bind(repo)
+    let releaseA!: () => void
+    let signalAStarted!: () => void
+    const aStarted = new Promise<void>((resolve) => {
+      signalAStarted = resolve
+    })
+    const aGate = new Promise<void>((resolve) => {
+      releaseA = resolve
+    })
+    let releaseB!: () => void
+    let signalBStarted!: () => void
+    const bStarted = new Promise<void>((resolve) => {
+      signalBStarted = resolve
+    })
+    const bGate = new Promise<void>((resolve) => {
+      releaseB = resolve
+    })
+    vi.spyOn(repo, 'readSchedule').mockImplementation(async (id) => {
+      const value = await originalReadSchedule(id)
+      if (id === first.id) {
+        signalAStarted()
+        await aGate
+      } else if (id === second.id) {
+        signalBStarted()
+        await bGate
+      }
+      return value
+    })
+
+    const firstHook = renderHook(() =>
+      useScheduleDocuments({ repository: repo }),
+    )
+    await waitFor(() =>
+      expect(
+        firstHook.result.current.storedSchedules.some(
+          (item) => item.id === first.id,
+        ),
+      ).toBe(true),
+    )
+    act(() => {
+      firstHook.result.current.openStoredSchedule(first)
+    })
+    await aStarted
+    firstHook.unmount()
+
+    const secondHook = renderHook(() =>
+      useScheduleDocuments({ repository: repo }),
+    )
+    await waitFor(() =>
+      expect(
+        secondHook.result.current.storedSchedules.some(
+          (item) => item.id === second.id,
+        ),
+      ).toBe(true),
+    )
+    act(() => {
+      secondHook.result.current.openStoredSchedule(second)
+    })
+    await bStarted
+    releaseA()
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    expect(useEditorStore.getState().schedules.draft).toBeNull()
+    releaseB()
+    await waitFor(() =>
+      expect(secondHook.result.current.draft?.id).toBe(second.id),
+    )
+    expect(secondHook.result.current.draft?.name).toBe('Новое B')
+    expect(secondHook.result.current.notice?.message).toContain(
+      'Открыто расписание «Новое B»',
+    )
+  }, 20000)
+
+  it('корректно переживает StrictMode-перемонтирование эффектов', async () => {
+    const repo = createRepo()
+    await repo.saveMap(makeMap())
+    await repo.saveGroup(makeGroup())
+    const schedule = makeSchedule({
+      id: 'schedule-strict-mode',
+      name: 'Строгий режим',
+    })
+    await repo.saveSchedule(schedule)
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <StrictMode>{children}</StrictMode>
+    )
+    const { result } = renderHook(
+      () => useScheduleDocuments({ repository: repo }),
+      { wrapper },
+    )
+    await waitFor(() =>
+      expect(
+        result.current.storedSchedules.some(
+          (item) => item.id === schedule.id,
+        ),
+      ).toBe(true),
+    )
+    await waitFor(() => expect(result.current.loading).toBe(false))
+    act(() => {
+      result.current.openStoredSchedule(schedule)
+    })
+    await waitFor(() => expect(result.current.draft?.id).toBe(schedule.id))
+    expect(result.current.notice?.message).toContain('Открыто расписание')
   }, 20000)
 
   it('блокирует сохранение, если точка карты исчезла после открытия', async () => {

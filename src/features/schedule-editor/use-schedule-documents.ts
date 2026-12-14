@@ -30,6 +30,11 @@ import {
   createScheduleCopy,
 } from './schedule-operations'
 import {
+  beginScheduleIntent,
+  invalidateScheduleIntents,
+  isCurrentScheduleIntent,
+} from './schedule-intents'
+import {
   analyzeScheduleDraft,
   getScheduleSaveBlockMessage,
 } from './schedule-validation'
@@ -108,6 +113,8 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
   const storedIdsRef = useRef<Set<string>>(new Set())
   const listRequestSeqRef = useRef(0)
   const openRequestSeqRef = useRef(0)
+  const scopeEpochRef = useRef(0)
+  const scopeActiveRef = useRef(false)
   const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState(false)
   const [autoPeriodSuggestion, setAutoPeriodSuggestion] = useState(false)
@@ -127,24 +134,44 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
     setStoredIds(ids)
   }, [])
 
+  const captureScopeEpoch = useCallback((): number => scopeEpochRef.current, [])
+
+  const isScopeActive = useCallback(
+    (epoch: number): boolean =>
+      scopeActiveRef.current && scopeEpochRef.current === epoch,
+    [],
+  )
+
   const invalidatePendingListRequests = useCallback((): void => {
     listRequestSeqRef.current += 1
     setLoading(false)
   }, [])
 
   const refreshData = useCallback(async (): Promise<void> => {
+    if (!scopeActiveRef.current) return
+    const scopeEpoch = scopeEpochRef.current
     const requestId = ++listRequestSeqRef.current
     setLoading(true)
     try {
       const snapshot = await loadStoredScheduleData(repository)
-      if (listRequestSeqRef.current !== requestId) return
+      if (
+        !isScopeActive(scopeEpoch) ||
+        listRequestSeqRef.current !== requestId
+      ) {
+        return
+      }
       setStoredSchedules(snapshot.schedules)
       setStoredMaps(snapshot.maps)
       setStoredGroups(snapshot.groups)
       setStorageDiagnostics(snapshot.diagnostics)
       updateStoredIds(new Set(snapshot.schedules.map((schedule) => schedule.id)))
     } catch (error) {
-      if (listRequestSeqRef.current !== requestId) return
+      if (
+        !isScopeActive(scopeEpoch) ||
+        listRequestSeqRef.current !== requestId
+      ) {
+        return
+      }
       setStorageDiagnostics([])
       setNotice({
         tone: 'error',
@@ -153,12 +180,24 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
         }`,
       })
     } finally {
-      if (listRequestSeqRef.current === requestId) setLoading(false)
+      if (
+        isScopeActive(scopeEpoch) &&
+        listRequestSeqRef.current === requestId
+      ) {
+        setLoading(false)
+      }
     }
-  }, [repository, updateStoredIds])
+  }, [isScopeActive, repository, updateStoredIds])
 
   useEffect(() => {
+    scopeActiveRef.current = true
+    scopeEpochRef.current += 1
     void refreshData()
+    return () => {
+      scopeActiveRef.current = false
+      scopeEpochRef.current += 1
+      invalidateScheduleIntents()
+    }
   }, [refreshData])
 
   const draft = scheduleSlot.draft
@@ -201,11 +240,17 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
   const openStoredScheduleFromRepository = useCallback(
     async (scheduleId: string, cachedName: string): Promise<void> => {
       const requestId = ++openRequestSeqRef.current
+      const scopeEpoch = captureScopeEpoch()
+      const intentToken = beginScheduleIntent()
       const draftSnapshot = captureScheduleDraftSnapshot()
       const staleMessage = `Открытие расписания «${cachedName}» отменено: черновик или открытый слот изменился во время чтения`
+      const isStillCurrent = (): boolean =>
+        isScopeActive(scopeEpoch) &&
+        isCurrentScheduleIntent(intentToken) &&
+        openRequestSeqRef.current === requestId
       try {
         const read = await repository.readSchedule(scheduleId)
-        if (openRequestSeqRef.current !== requestId) return
+        if (!isStillCurrent()) return
         if (!scheduleDraftMatchesSnapshot(draftSnapshot)) {
           setNotice({ tone: 'warning', message: staleMessage })
           return
@@ -253,7 +298,7 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
           message: `Открыто расписание «${fresh.name}»`,
         })
       } catch (error) {
-        if (openRequestSeqRef.current !== requestId) return
+        if (!isStillCurrent()) return
         if (!scheduleDraftMatchesSnapshot(draftSnapshot)) {
           setNotice({ tone: 'warning', message: staleMessage })
           return
@@ -266,20 +311,43 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
         })
       }
     },
-    [invalidatePendingListRequests, openDraft, repository, updateStoredIds],
+    [
+      captureScopeEpoch,
+      invalidatePendingListRequests,
+      isScopeActive,
+      openDraft,
+      repository,
+      updateStoredIds,
+    ],
   )
 
   const handleImportResult = useCallback(
     async (
       result: ImportResult,
-      options: { draftSnapshot?: ScheduleDraftSnapshot } = {},
+      options: {
+        draftSnapshot: ScheduleDraftSnapshot
+        scopeEpoch: number
+        intentToken: number
+      },
     ): Promise<void> => {
+      if (
+        !isScopeActive(options.scopeEpoch) ||
+        !isCurrentScheduleIntent(options.intentToken)
+      ) {
+        return
+      }
       if (result.status === 'imported') {
         if (result.document.kind !== 'schedule') {
           setNotice({ tone: 'error', message: 'Ожидался документ расписания' })
           return
         }
         await refreshData()
+        if (
+          !isScopeActive(options.scopeEpoch) ||
+          !isCurrentScheduleIntent(options.intentToken)
+        ) {
+          return
+        }
         const shouldOpen =
           options.draftSnapshot === undefined ||
           scheduleDraftMatchesSnapshot(options.draftSnapshot)
@@ -291,7 +359,6 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
           )
         } else {
           if (
-            options.draftSnapshot !== undefined &&
             useEditorStore
               .getState()
               .syncScheduleBaseFromImported(
@@ -312,10 +379,7 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
         return
       }
       if (result.status === 'conflict') {
-        if (
-          options.draftSnapshot !== undefined &&
-          !scheduleDraftMatchesSnapshot(options.draftSnapshot)
-        ) {
+        if (!scheduleDraftMatchesSnapshot(options.draftSnapshot)) {
           setNotice({
             tone: 'warning',
             message:
@@ -337,12 +401,14 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
       }
       setNotice({ tone: 'info', message: 'Импорт отменён' })
     },
-    [openImportedSchedule, refreshData],
+    [isScopeActive, openImportedSchedule, refreshData],
   )
 
   const executeAction = useCallback(
     async (action: PendingScheduleReplacement): Promise<void> => {
       if (action.kind === 'create') {
+        if (!scopeActiveRef.current) return
+        beginScheduleIntent()
         setAutoPeriodSuggestion(true)
         openDraft(action.schedule)
         setNotice({
@@ -358,12 +424,31 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
         )
         return
       }
+      const scopeEpoch = captureScopeEpoch()
+      const intentToken = beginScheduleIntent()
+      if (!isScopeActive(scopeEpoch)) return
+      const draftSnapshot = captureScheduleDraftSnapshot()
       setBusy(true)
       try {
-        const draftSnapshot = captureScheduleDraftSnapshot()
         const result = await repository.importDocument(action.document)
-        await handleImportResult(result, { draftSnapshot })
+        if (
+          !isScopeActive(scopeEpoch) ||
+          !isCurrentScheduleIntent(intentToken)
+        ) {
+          return
+        }
+        await handleImportResult(result, {
+          draftSnapshot,
+          scopeEpoch,
+          intentToken,
+        })
       } catch (error) {
+        if (
+          !isScopeActive(scopeEpoch) ||
+          !isCurrentScheduleIntent(intentToken)
+        ) {
+          return
+        }
         setNotice({
           tone: 'error',
           message: `Не удалось импортировать JSON: ${
@@ -371,10 +456,17 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
           }`,
         })
       } finally {
-        setBusy(false)
+        if (isScopeActive(scopeEpoch)) setBusy(false)
       }
     },
-    [handleImportResult, openDraft, openStoredScheduleFromRepository, repository],
+    [
+      captureScopeEpoch,
+      handleImportResult,
+      isScopeActive,
+      openDraft,
+      openStoredScheduleFromRepository,
+      repository,
+    ],
   )
 
   const requestReplacement = useCallback(
@@ -453,10 +545,13 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
 
   const importScheduleFile = useCallback(
     async (file: File): Promise<void> => {
+      const scopeEpoch = captureScopeEpoch()
       try {
         const text = await file.text()
+        if (!isScopeActive(scopeEpoch)) return
         importScheduleJson(text, file.name)
       } catch (error) {
+        if (!isScopeActive(scopeEpoch)) return
         setNotice({
           tone: 'error',
           message: `Не удалось прочитать файл: ${
@@ -465,19 +560,28 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
         })
       }
     },
-    [importScheduleJson],
+    [captureScopeEpoch, importScheduleJson, isScopeActive],
   )
 
   const resolveImportConflict = useCallback(
     async (decision: 'replace' | 'cancel'): Promise<void> => {
+      const scopeEpoch = captureScopeEpoch()
+      const intentToken = beginScheduleIntent()
       if (decision === 'cancel') {
         await useEditorStore.getState().resolveImportConflict(repository, 'cancel')
+        if (
+          !isScopeActive(scopeEpoch) ||
+          !isCurrentScheduleIntent(intentToken)
+        ) {
+          return
+        }
         setNotice({
           tone: 'info',
           message: 'Импорт отменён, сохранённое расписание не изменено',
         })
         return
       }
+      if (!isScopeActive(scopeEpoch)) return
       setBusy(true)
       try {
         const draftSnapshot = captureScheduleDraftSnapshot()
@@ -485,12 +589,28 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
           .getState()
           .resolveImportConflict(repository, 'replace')
         if (!result) return
+        if (
+          !isScopeActive(scopeEpoch) ||
+          !isCurrentScheduleIntent(intentToken)
+        ) {
+          return
+        }
         if (result.status === 'conflict') {
           setNotice({ tone: 'warning', message: conflictMessage(result.reason) })
           return
         }
-        await handleImportResult(result, { draftSnapshot })
+        await handleImportResult(result, {
+          draftSnapshot,
+          scopeEpoch,
+          intentToken,
+        })
       } catch (error) {
+        if (
+          !isScopeActive(scopeEpoch) ||
+          !isCurrentScheduleIntent(intentToken)
+        ) {
+          return
+        }
         setNotice({
           tone: 'error',
           message: `Не удалось выполнить импорт: ${
@@ -498,10 +618,15 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
           }`,
         })
       } finally {
-        setBusy(false)
+        if (isScopeActive(scopeEpoch)) setBusy(false)
       }
     },
-    [handleImportResult, repository],
+    [
+      captureScopeEpoch,
+      handleImportResult,
+      isScopeActive,
+      repository,
+    ],
   )
 
   const saveCurrentSchedule = useCallback(async (): Promise<boolean> => {
@@ -509,9 +634,13 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
     // асинхронного чтения ссылок; проверка выполняется по этому же снимку.
     const currentDraft = useEditorStore.getState().schedules.draft
     if (!currentDraft) {
-      setNotice({ tone: 'warning', message: 'Расписание не открыто' })
+      if (scopeActiveRef.current) {
+        setNotice({ tone: 'warning', message: 'Расписание не открыто' })
+      }
       return false
     }
+    const scopeEpoch = captureScopeEpoch()
+    const intentToken = beginScheduleIntent()
     const submitted = structuredClone(currentDraft)
     const validation: {
       block: {
@@ -520,7 +649,7 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
         diagnostics: Diagnostic[]
       } | null
     } = { block: null }
-    setBusy(true)
+    if (isScopeActive(scopeEpoch)) setBusy(true)
     try {
       const result = await useEditorStore
         .getState()
@@ -531,13 +660,15 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
             // Чтение актуальных карт/групп и проверка ссылок идут внутри
             // очереди по типу и ID, но по снимку на момент клика.
             const snapshot = await loadStoredScheduleData(repository)
-            setStoredSchedules(snapshot.schedules)
-            setStoredMaps(snapshot.maps)
-            setStoredGroups(snapshot.groups)
-            setStorageDiagnostics(snapshot.diagnostics)
-            updateStoredIds(
-              new Set(snapshot.schedules.map((schedule) => schedule.id)),
-            )
+            if (isScopeActive(scopeEpoch)) {
+              setStoredSchedules(snapshot.schedules)
+              setStoredMaps(snapshot.maps)
+              setStoredGroups(snapshot.groups)
+              setStorageDiagnostics(snapshot.diagnostics)
+              updateStoredIds(
+                new Set(snapshot.schedules.map((schedule) => schedule.id)),
+              )
+            }
             const map = snapshot.maps.find((item) => item.id === submitted.mapId)
             const analysis = analyzeScheduleDraft(submitted, {
               map,
@@ -567,14 +698,20 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
           },
         )
       if (result.status === 'saved') {
+        if (!isScopeActive(scopeEpoch)) return true
         await refreshData()
-        setAutoPeriodSuggestion(false)
-        setNotice({
-          tone: 'success',
-          message: `Расписание «${result.entity.name}» сохранено в IndexedDB`,
-        })
+        if (!isScopeActive(scopeEpoch)) return true
+        if (isCurrentScheduleIntent(intentToken)) {
+          setAutoPeriodSuggestion(false)
+          setNotice({
+            tone: 'success',
+            message: `Расписание «${result.entity.name}» сохранено в IndexedDB`,
+          })
+        }
         return true
       }
+      if (!isScopeActive(scopeEpoch)) return false
+      if (!isCurrentScheduleIntent(intentToken)) return false
       if (result.status === 'invalid') {
         if (validation.block) {
           setNotice({
@@ -600,17 +737,28 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
       setNotice({ tone: 'warning', message: 'Расписание не открыто' })
       return false
     } catch (error) {
-      setNotice({
-        tone: 'error',
-        message: `Не удалось сохранить расписание: ${
-          error instanceof Error ? error.message : 'неизвестная ошибка'
-        }`,
-      })
+      if (
+        isScopeActive(scopeEpoch) &&
+        isCurrentScheduleIntent(intentToken)
+      ) {
+        setNotice({
+          tone: 'error',
+          message: `Не удалось сохранить расписание: ${
+            error instanceof Error ? error.message : 'неизвестная ошибка'
+          }`,
+        })
+      }
       return false
     } finally {
-      setBusy(false)
+      if (isScopeActive(scopeEpoch)) setBusy(false)
     }
-  }, [refreshData, repository, updateStoredIds])
+  }, [
+    captureScopeEpoch,
+    isScopeActive,
+    refreshData,
+    repository,
+    updateStoredIds,
+  ])
 
   const downloadCurrentSchedule = useCallback((): void => {
     const current = useEditorStore.getState().schedules.draft
@@ -670,6 +818,7 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
       if (!pending) return
       const current = useEditorStore.getState().schedules.draft
       if (!current) return
+      beginScheduleIntent()
 
       if (mode === 'overwrite') {
         useEditorStore
