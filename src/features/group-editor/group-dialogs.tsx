@@ -1,4 +1,5 @@
 import { Button } from '@/components/ui/button'
+import { GroupModal } from './group-modal'
 import type { GroupDocumentsController } from './use-group-documents'
 
 function replacementDescription(
@@ -35,143 +36,67 @@ export function GroupDialogs({
   const pendingImport = documents.pendingImport
 
   if (pendingReplacement) {
-    const dialogTitleId = 'group-unsaved-dialog-title'
     return (
-      <div className="fixed inset-0 z-50 flex items-center justify-center bg-foreground/30 p-4">
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby={dialogTitleId}
-          data-testid="unsaved-dialog"
-          className="w-full max-w-md space-y-3 rounded-lg border bg-card p-4 text-card-foreground shadow-lg"
-        >
-          <h2 id={dialogTitleId} className="text-base font-semibold">
-            Несохранённые изменения
-          </h2>
-          <p className="text-sm text-muted-foreground">
-            {replacementDescription(pendingReplacement)}
-          </p>
-          <p className="text-xs text-muted-foreground">
-            Сохраните текущую группу кнопкой «Сохранить» или продолжите без сохранения —
-            несохранённые правки будут потеряны.
-          </p>
-          <div className="flex flex-wrap justify-end gap-2">
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={documents.cancelPendingReplacement}
-            >
-              Отмена
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="destructive"
-              onClick={documents.confirmPendingReplacement}
-            >
-              Продолжить без сохранения
-            </Button>
-          </div>
-        </div>
-      </div>
-    )
-  }
-
-  if (pendingDeletion) {
-    const dialogTitleId = 'group-delete-dialog-title'
-    return (
-      <div className="fixed inset-0 z-50 flex items-center justify-center bg-foreground/30 p-4">
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby={dialogTitleId}
-          data-testid="delete-dialog"
-          className="w-full max-w-md space-y-3 rounded-lg border bg-card p-4 text-card-foreground shadow-lg"
-        >
-          <h2 id={dialogTitleId} className="text-base font-semibold">
-            Удалить группу?
-          </h2>
-          <p className="text-sm text-muted-foreground">
-            Группа «{pendingDeletion.name}» ({pendingDeletion.id})
-            {pendingDeletion.stored
-              ? ' будет удалена из IndexedDB. Зависимые расписания не удаляются и сохранят ссылку на отсутствующую группу.'
-              : ' ещё не сохранена и будет удалена из черновика.'}
-          </p>
-          {pendingDeletion.unsavedChanges && (
-            <p className="text-xs text-destructive">
-              Несохранённые правки текущей группы будут потеряны.
-            </p>
-          )}
-          <div className="flex flex-wrap justify-end gap-2">
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={documents.cancelPendingDeletion}
-            >
-              Отмена
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="destructive"
-              disabled={documents.busy}
-              onClick={() => void documents.confirmPendingDeletion()}
-            >
-              Удалить
-            </Button>
-          </div>
-        </div>
-      </div>
-    )
-  }
-
-  if (!pendingImport) return null
-
-  const dialogTitleId = 'group-conflict-dialog-title'
-  const incomingName =
-    pendingImport.document.kind === 'group'
-      ? pendingImport.document.data.name
-      : pendingImport.id
-  const existing = pendingImport.existing
-
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-foreground/30 p-4">
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={dialogTitleId}
-        data-testid="import-conflict-dialog"
-        className="w-full max-w-md space-y-3 rounded-lg border bg-card p-4 text-card-foreground shadow-lg"
+      <GroupModal
+        open
+        onClose={documents.cancelPendingReplacement}
+        testId="unsaved-dialog"
+        title="Несохранённые изменения"
+        description={replacementDescription(pendingReplacement)}
       >
-        <h2 id={dialogTitleId} className="text-base font-semibold">
-          Конфликт ID при импорте
-        </h2>
-        <p className="text-sm text-muted-foreground">
-          {conflictReasonText(pendingImport.reason)}
-        </p>
-        <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 rounded-md border bg-muted/40 p-2 text-xs">
-          <dt className="text-muted-foreground">Импортируемая группа</dt>
-          <dd className="truncate">
-            {incomingName} · {pendingImport.id}
-          </dd>
-          <dt className="text-muted-foreground">В хранилище</dt>
-          <dd className="truncate">
-            {existing ? `${existing.name} · ${existing.id}` : 'запись отсутствует'}
-          </dd>
-        </dl>
         <p className="text-xs text-muted-foreground">
-          Замена выполняется с подтверждением актуального снимка записи. При изменении
-          записи в другом месте конфликт появится снова с новыми данными.
+          Нажмите «Отмена», чтобы вернуться и сохранить текущую группу кнопкой «Сохранить»,
+          или продолжите без сохранения — несохранённые правки будут потеряны.
         </p>
         <div className="flex flex-wrap justify-end gap-2">
           <Button
             type="button"
             size="sm"
             variant="outline"
-            disabled={documents.busy}
-            onClick={() => void documents.resolveImportConflict('cancel')}
+            onClick={documents.cancelPendingReplacement}
+          >
+            Отмена
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="destructive"
+            onClick={documents.confirmPendingReplacement}
+          >
+            Продолжить без сохранения
+          </Button>
+        </div>
+      </GroupModal>
+    )
+  }
+
+  if (pendingDeletion) {
+    return (
+      <GroupModal
+        open
+        onClose={documents.cancelPendingDeletion}
+        testId="delete-dialog"
+        title="Удалить группу?"
+        description={
+          <>
+            Группа «{pendingDeletion.name}» ({pendingDeletion.id})
+            {pendingDeletion.stored
+              ? ' будет удалена из IndexedDB. Зависимые расписания не удаляются и сохранят ссылку на отсутствующую группу.'
+              : ' ещё не сохранена и будет удалена из черновика.'}
+          </>
+        }
+      >
+        {pendingDeletion.unsavedChanges && (
+          <p className="text-xs text-destructive">
+            Несохранённые правки текущей группы будут потеряны.
+          </p>
+        )}
+        <div className="flex flex-wrap justify-end gap-2">
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={documents.cancelPendingDeletion}
           >
             Отмена
           </Button>
@@ -180,12 +105,65 @@ export function GroupDialogs({
             size="sm"
             variant="destructive"
             disabled={documents.busy}
-            onClick={() => void documents.resolveImportConflict('replace')}
+            onClick={() => void documents.confirmPendingDeletion()}
           >
-            {pendingImport.reason === 'deleted' ? 'Импортировать' : 'Заменить'}
+            Удалить
           </Button>
         </div>
+      </GroupModal>
+    )
+  }
+
+  if (!pendingImport) return null
+
+  const incomingName =
+    pendingImport.document.kind === 'group'
+      ? pendingImport.document.data.name
+      : pendingImport.id
+  const existing = pendingImport.existing
+
+  return (
+    <GroupModal
+      open
+      onClose={() => void documents.resolveImportConflict('cancel')}
+      testId="import-conflict-dialog"
+      title="Конфликт ID при импорте"
+      description={conflictReasonText(pendingImport.reason)}
+    >
+      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 rounded-md border bg-muted/40 p-2 text-xs">
+        <dt className="text-muted-foreground">Импортируемая группа</dt>
+        <dd className="truncate">
+          {incomingName} · {pendingImport.id}
+        </dd>
+        <dt className="text-muted-foreground">В хранилище</dt>
+        <dd className="truncate">
+          {existing ? `${existing.name} · ${existing.id}` : 'запись отсутствует'}
+        </dd>
+      </dl>
+      <p className="text-xs text-muted-foreground">
+        Замена выполняется с подтверждением актуального снимка записи. При изменении
+        записи в другом месте конфликт появится снова с новыми данными.
+      </p>
+      <div className="flex flex-wrap justify-end gap-2">
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={documents.busy}
+          onClick={() => void documents.resolveImportConflict('cancel')}
+        >
+          Отмена
+        </Button>
+        <Button
+          type="button"
+          size="sm"
+          variant="destructive"
+          disabled={documents.busy}
+          onClick={() => void documents.resolveImportConflict('replace')}
+        >
+          {pendingImport.reason === 'deleted' ? 'Импортировать' : 'Заменить'}
+        </Button>
       </div>
-    </div>
+    </GroupModal>
   )
 }
