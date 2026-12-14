@@ -6,11 +6,10 @@ import type {
   CanvasToolHandlers,
 } from '@/renderer/camera-controller'
 import {
+  MIN_ZONE_RECT_SIZE_M,
   normalizeZoneRect,
   pickZoneAtPoint,
   pickZoneResizeHandle,
-  resizeZoneRect,
-  zoneHandlePosition,
   zoneRectsEqual,
   type ZoneRect,
   type ZoneResizeHandle,
@@ -28,6 +27,7 @@ type ActiveInteraction =
   | {
       readonly kind: 'create'
       readonly pointerId: number
+      readonly phaseGeneration: number
       readonly start: Vec2
       rect: ZoneRect
       target: PointerCaptureElement | null
@@ -35,6 +35,7 @@ type ActiveInteraction =
   | {
       readonly kind: 'resize'
       readonly pointerId: number
+      readonly phaseGeneration: number
       readonly zoneId: string
       readonly handle: ZoneResizeHandle
       readonly original: ZoneRect
@@ -49,6 +50,7 @@ export interface ZoneToolHandlersOptions {
   readonly getMode: () => ZoneToolMode
   readonly getView: () => MapCanvasViewChange | null
   readonly isEditable: () => boolean
+  readonly getPhaseGeneration?: () => number
   readonly isPanActive?: () => boolean
   readonly onSelectZone: (zoneId: string | null) => void
   readonly onCreateRect: (rect: ZoneRect) => void
@@ -103,6 +105,55 @@ function releasePointer(
   }
 }
 
+function resizeRectByDelta(
+  original: ZoneRect,
+  handle: ZoneResizeHandle,
+  delta: Vec2,
+): ZoneRect {
+  if (delta.x === 0 && delta.y === 0) return { ...original }
+  const safeMin =
+    Number.isFinite(MIN_ZONE_RECT_SIZE_M) && MIN_ZONE_RECT_SIZE_M > 0
+      ? MIN_ZONE_RECT_SIZE_M
+      : 1e-6
+  const minWidth =
+    original.width > 0 ? Math.min(safeMin, original.width) : safeMin
+  const minHeight =
+    original.height > 0 ? Math.min(safeMin, original.height) : safeMin
+
+  let x = original.x
+  let y = original.y
+  let width = original.width
+  let height = original.height
+
+  if (handle === 'nw' || handle === 'w' || handle === 'sw') {
+    width = original.width - delta.x
+    if (width < minWidth) {
+      width = minWidth
+      x = original.x + original.width - minWidth
+    } else {
+      x = original.x + delta.x
+    }
+  } else if (handle === 'ne' || handle === 'e' || handle === 'se') {
+    width = original.width + delta.x
+    if (width < minWidth) width = minWidth
+  }
+
+  if (handle === 'nw' || handle === 'n' || handle === 'ne') {
+    height = original.height - delta.y
+    if (height < minHeight) {
+      height = minHeight
+      y = original.y + original.height - minHeight
+    } else {
+      y = original.y + delta.y
+    }
+  } else if (handle === 'sw' || handle === 's' || handle === 'se') {
+    height = original.height + delta.y
+    if (height < minHeight) height = minHeight
+  }
+
+  return { x, y, width, height }
+}
+
 /**
  * Обработчики инструмента зон для общего CameraController/MapCanvas.
  * Панорама (средняя кнопка и Space+ЛКМ) перехватывается контроллером камеры
@@ -124,6 +175,11 @@ export function createZoneToolHandlers(
   const isBlockedByPan = (event: CanvasPointerEvent): boolean =>
     options.isPanActive?.() === true || event.originalEvent?.defaultPrevented === true
 
+  const getPhaseGeneration = (): number => options.getPhaseGeneration?.() ?? 0
+
+  const isPhaseCurrent = (generation: number): boolean =>
+    options.isEditable() && getPhaseGeneration() === generation
+
   const clearActive = (current: ActiveInteraction): void => {
     if (current.kind === 'create') {
       options.onDraftChange?.(null)
@@ -144,21 +200,17 @@ export function createZoneToolHandlers(
   const resizedRectFromPointer = (
     current: Extract<ActiveInteraction, { kind: 'resize' }>,
     pointer: Vec2,
-  ): ZoneRect => {
-    const startHandle = zoneHandlePosition(current.original, current.handle)
-    const deltaX = pointer.x - current.start.x
-    const deltaY = pointer.y - current.start.y
-    return resizeZoneRect(current.original, current.handle, {
-      x: startHandle.x + deltaX,
-      y: startHandle.y + deltaY,
+  ): ZoneRect =>
+    resizeRectByDelta(current.original, current.handle, {
+      x: pointer.x - current.start.x,
+      y: pointer.y - current.start.y,
     })
-  }
 
   const finishActive = (event: CanvasPointerEvent, commit: boolean): void => {
     const current = active
     if (!current) return
-    if (!options.isEditable()) {
-      cancelActive()
+    if (!isPhaseCurrent(current.phaseGeneration)) {
+      cancelActive(true)
       return
     }
     active = null
@@ -184,14 +236,26 @@ export function createZoneToolHandlers(
       if (isBlockedByPan(event)) return
       cancelledPointerId = null
       if (!options.isEditable()) {
-        cancelActive(true)
+        if (active !== null) {
+          cancelActive(false)
+          cancelledPointerId = null
+        }
         callBase('onPointerDown', event)
         return
       }
-      if (event.button !== 0 || active !== null) {
+      if (active !== null) {
+        if (isPhaseCurrent(active.phaseGeneration)) {
+          callBase('onPointerDown', event)
+          return
+        }
+        cancelActive(false)
+        cancelledPointerId = null
+      }
+      if (event.button !== 0) {
         callBase('onPointerDown', event)
         return
       }
+      const phaseGeneration = getPhaseGeneration()
       const mode = options.getMode()
       if (mode === 'create') {
         event.originalEvent?.preventDefault?.()
@@ -201,6 +265,7 @@ export function createZoneToolHandlers(
         active = {
           kind: 'create',
           pointerId: event.pointerId,
+          phaseGeneration,
           start,
           rect,
           target,
@@ -229,6 +294,7 @@ export function createZoneToolHandlers(
             active = {
               kind: 'resize',
               pointerId: event.pointerId,
+              phaseGeneration,
               zoneId: selected.id,
               handle,
               original,
@@ -258,7 +324,7 @@ export function createZoneToolHandlers(
         callBase('onPointerMove', event)
         return
       }
-      if (!options.isEditable()) {
+      if (!isPhaseCurrent(current.phaseGeneration)) {
         cancelActive(true)
         return
       }
@@ -289,7 +355,7 @@ export function createZoneToolHandlers(
         callBase('onPointerUp', event)
         return
       }
-      if (!options.isEditable()) {
+      if (!isPhaseCurrent(current.phaseGeneration)) {
         cancelActive(true)
         return
       }
@@ -309,7 +375,7 @@ export function createZoneToolHandlers(
         callBase('onPointerCancel', event)
         return
       }
-      if (!options.isEditable()) {
+      if (!isPhaseCurrent(current.phaseGeneration)) {
         cancelActive(true)
         return
       }

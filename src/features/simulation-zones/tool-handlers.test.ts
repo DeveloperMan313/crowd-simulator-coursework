@@ -265,6 +265,135 @@ describe('обработчики инструмента зон', () => {
     })
   })
 
+  it('не пересчитывает дробный и узкий прямоугольник при клике без движения и меняет размер на дельту', () => {
+    const fractional: ZoneAnalyticsConfig = {
+      ...zone,
+      rect: { x: 10.1, y: 0, width: 5.2, height: 2 },
+    }
+    const onUpdateFractional = vi.fn()
+    const onPreviewFractional = vi.fn()
+    const fractionalHandlers = createZoneToolHandlers({
+      getZones: () => [fractional],
+      getSelectedZoneId: () => 'zone-1',
+      getMode: () => 'select',
+      getView: () => view,
+      isEditable: () => true,
+      onSelectZone: vi.fn(),
+      onCreateRect: vi.fn(),
+      onUpdateRect: onUpdateFractional,
+      onResizePreview: onPreviewFractional,
+    })
+    const fractionalSe = worldToScreen(
+      { x: 15.3, y: 2 },
+      view.camera,
+      view.viewport,
+    )
+    fractionalHandlers.onPointerDown?.(
+      makePointerEvent({ x: 15.3, y: 2 }, { screen: fractionalSe }),
+    )
+    fractionalHandlers.onPointerUp?.(
+      makePointerEvent({ x: 15.3, y: 2 }, { screen: fractionalSe }),
+    )
+    expect(onUpdateFractional).not.toHaveBeenCalled()
+
+    fractionalHandlers.onPointerDown?.(
+      makePointerEvent({ x: 15.3, y: 2 }, { screen: fractionalSe }),
+    )
+    fractionalHandlers.onPointerMove?.(makePointerEvent({ x: 16.3, y: 3 }))
+    expect(onPreviewFractional).toHaveBeenLastCalledWith({
+      zoneId: 'zone-1',
+      rect: { x: 10.1, y: 0, width: 6.2, height: 3 },
+    })
+    fractionalHandlers.onPointerUp?.(makePointerEvent({ x: 16.3, y: 3 }))
+    expect(onUpdateFractional).toHaveBeenCalledWith('zone-1', {
+      x: 10.1,
+      y: 0,
+      width: 6.2,
+      height: 3,
+    })
+
+    const narrow: ZoneAnalyticsConfig = {
+      ...zone,
+      rect: { x: 0, y: 0, width: 0.0005, height: 2 },
+    }
+    const onUpdateNarrow = vi.fn()
+    const narrowHandlers = createZoneToolHandlers({
+      getZones: () => [narrow],
+      getSelectedZoneId: () => 'zone-1',
+      getMode: () => 'select',
+      getView: () => view,
+      isEditable: () => true,
+      onSelectZone: vi.fn(),
+      onCreateRect: vi.fn(),
+      onUpdateRect: onUpdateNarrow,
+    })
+    const narrowSe = worldToScreen(
+      { x: 0.0005, y: 2 },
+      view.camera,
+      view.viewport,
+    )
+    narrowHandlers.onPointerDown?.(
+      makePointerEvent({ x: 0.0005, y: 2 }, { screen: narrowSe }),
+    )
+    narrowHandlers.onPointerUp?.(
+      makePointerEvent({ x: 0.0005, y: 2 }, { screen: narrowSe }),
+    )
+    expect(onUpdateNarrow).not.toHaveBeenCalled()
+
+    narrowHandlers.onPointerDown?.(
+      makePointerEvent({ x: 0.0005, y: 2 }, { screen: narrowSe }),
+    )
+    narrowHandlers.onPointerUp?.(
+      makePointerEvent({ x: 0.0015, y: 2 }, { screen: narrowSe }),
+    )
+    expect(onUpdateNarrow).toHaveBeenCalledWith('zone-1', {
+      x: 0,
+      y: 0,
+      width: 0.0015,
+      height: 2,
+    })
+  })
+
+  it('отменяет жест по поколению фазы до коммита, даже если новая фаза редактируема', () => {
+    let generation = 0
+    const onUpdateRect = vi.fn()
+    const handlers = createZoneToolHandlers({
+      getZones: () => [zone],
+      getSelectedZoneId: () => 'zone-1',
+      getMode: () => 'select',
+      getView: () => view,
+      isEditable: () => true,
+      getPhaseGeneration: () => generation,
+      onSelectZone: vi.fn(),
+      onCreateRect: vi.fn(),
+      onUpdateRect,
+    })
+    const seScreen = worldToScreen(
+      { x: 10, y: 5 },
+      view.camera,
+      view.viewport,
+    )
+    handlers.onPointerDown?.(
+      makePointerEvent({ x: 10, y: 5 }, { screen: seScreen }),
+    )
+    handlers.onPointerMove?.(makePointerEvent({ x: 12, y: 7 }))
+    generation = 1
+    handlers.onPointerUp?.(makePointerEvent({ x: 12, y: 7 }))
+    expect(onUpdateRect).not.toHaveBeenCalled()
+
+    handlers.onPointerDown?.(
+      makePointerEvent({ x: 10, y: 5 }, { screen: seScreen }),
+    )
+    handlers.onPointerMove?.(makePointerEvent({ x: 11, y: 6 }))
+    handlers.onPointerUp?.(makePointerEvent({ x: 11, y: 6 }))
+    expect(onUpdateRect).toHaveBeenCalledWith('zone-1', {
+      x: 0,
+      y: 0,
+      width: 11,
+      height: 6,
+    })
+  })
+
   it('не перехватывает Space+ЛКМ: панорама имеет приоритет над созданием зоны', () => {
     const host = document.createElement('div')
     host.tabIndex = 0
