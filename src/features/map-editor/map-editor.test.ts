@@ -246,6 +246,61 @@ describe('инструмент «Новое препятствие»', () => {
     ])
   })
 
+  it('на пороге минимума убирает второе нажатие и оставляет рисование активным при нехватке вершин', () => {
+    const openHarness = createHarness(makeMap())
+    const openEditor = createMapEditor(openHarness.binding, { snapToGrid: false })
+    openEditor.startObstacleTool(false)
+    click(openEditor, { x: 20, y: 20 })
+    click(openEditor, { x: 20.25, y: 20.1 }, { detail: 2 })
+    expect(openEditor.obstacleDraft?.vertices).toHaveLength(2)
+    expect(openEditor.handleDoubleClick()).toBe(false)
+    expect(openEditor.mode).toBe('create-obstacle')
+    expect(openEditor.issue?.code).toBe('INVALID_OBSTACLE')
+    expect(openEditor.obstacleDraft?.vertices).toEqual([{ x: 20, y: 20 }])
+    expect(openEditor.map?.obstacles).toHaveLength(2)
+    expect(openEditor.canUndo).toBe(false)
+    expect(openEditor.dirty).toBe(false)
+
+    const samePlaceHarness = createHarness(makeMap())
+    const samePlaceEditor = createMapEditor(samePlaceHarness.binding, {
+      snapToGrid: false,
+    })
+    samePlaceEditor.startObstacleTool(false)
+    click(samePlaceEditor, { x: 20, y: 20 })
+    click(samePlaceEditor, { x: 20, y: 20 }, { detail: 2 })
+    expect(samePlaceEditor.handleDoubleClick()).toBe(false)
+    expect(samePlaceEditor.mode).toBe('create-obstacle')
+    expect(samePlaceEditor.obstacleDraft?.vertices).toEqual([{ x: 20, y: 20 }])
+    expect(samePlaceEditor.map?.obstacles).toHaveLength(2)
+
+    const closedHarness = createHarness(makeMap())
+    const closedEditor = createMapEditor(closedHarness.binding, { snapToGrid: false })
+    closedEditor.startObstacleTool(true)
+    click(closedEditor, { x: 10, y: 10 })
+    click(closedEditor, { x: 20, y: 20 })
+    click(closedEditor, { x: 20.25, y: 20.1 }, { detail: 2 })
+    expect(closedEditor.obstacleDraft?.vertices).toHaveLength(3)
+    expect(closedEditor.handleDoubleClick()).toBe(false)
+    expect(closedEditor.mode).toBe('create-obstacle')
+    expect(closedEditor.obstacleDraft?.vertices).toEqual([
+      { x: 10, y: 10 },
+      { x: 20, y: 20 },
+    ])
+    expect(closedEditor.issue?.code).toBe('INVALID_OBSTACLE')
+    expect(closedEditor.map?.obstacles).toHaveLength(2)
+    expect(closedEditor.canUndo).toBe(false)
+
+    // Продолжение после неудачного dblclick завершает контур обычным способом.
+    click(closedEditor, { x: 30, y: 10 })
+    expect(closedEditor.mode).toBe('create-obstacle')
+    expect(closedEditor.finishObstacleDraft()).toBe(true)
+    expect(closedEditor.map?.obstacles.at(-1)?.vertices).toEqual([
+      { x: 10, y: 10 },
+      { x: 20, y: 20 },
+      { x: 30, y: 10 },
+    ])
+  })
+
   it('игнорирует dblclick вне черновика и не завершает по detail у pointerdown', () => {
     const harness = createHarness(makeMap())
     const editor = createMapEditor(harness.binding)

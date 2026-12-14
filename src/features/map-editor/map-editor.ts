@@ -530,17 +530,16 @@ export class MapEditorController {
     this.synchronize()
     const draft = this.currentObstacleDraft
     if (this.currentMode !== 'create-obstacle' || !draft) return false
-    const minimum = draft.closed ? 3 : 2
     let vertices = draft.vertices
     const pointerVertexCount = this.lastObstaclePointerVertexCount
     this.lastObstaclePointerVertexCount = null
     if (
       pointerVertexCount !== null &&
-      vertices.length === pointerVertexCount &&
-      vertices.length - 1 >= minimum
+      vertices.length === pointerVertexCount
     ) {
       // Второй клик двойного щелчка добавляет вершину даже при смещении
-      // на несколько пикселей; убираем именно его вклад, а не только равные точки.
+      // на несколько пикселей; убираем именно его вклад до проверки минимума,
+      // сохраняя первую вершину двойного клика и оставляя рисование активным.
       vertices = vertices.slice(0, -1)
     } else {
       while (vertices.length >= 2) {
