@@ -469,6 +469,128 @@ describe('геометрия карты и допустимость точек',
     )
   })
 
+  it('сохраняет короткие ненулевые рёбра и инварианты разбиения, ориентации и сдвига', () => {
+    const edgeLength = 2 ** -31
+    const y = 10 + edgeLength / 2
+    const standard = [
+      { x: 5, y: 5 },
+      { x: 10, y: 5 },
+      { x: 10, y: 15 },
+      { x: 5, y: 15 },
+    ]
+    const subdivided = [
+      { x: 5, y: 5 },
+      { x: 10, y: 5 },
+      { x: 10, y: 10 },
+      { x: 10, y: 10 + edgeLength },
+      { x: 10, y: 15 },
+      { x: 5, y: 15 },
+    ]
+    const shift = { x: 4096, y: 8192 }
+    const shiftedSubdivided = subdivided.map((point) => ({
+      x: point.x + shift.x,
+      y: point.y + shift.y,
+    }))
+    const shiftedStandard = standard.map((point) => ({
+      x: point.x + shift.x,
+      y: point.y + shift.y,
+    }))
+    const largeBounds = { x: 0, y: 0, width: 10000, height: 10000 }
+    const cases = [
+      { label: 'standard', vertices: standard, dx: 0, dy: 0, bounds: undefined },
+      {
+        label: 'zero subdivision',
+        vertices: [
+          { x: 5, y: 5 },
+          { x: 10, y: 5 },
+          { x: 10, y: 10 },
+          { x: 10, y: 10 },
+          { x: 10, y: 15 },
+          { x: 5, y: 15 },
+        ],
+        dx: 0,
+        dy: 0,
+        bounds: undefined,
+      },
+      { label: 'short edge', vertices: subdivided, dx: 0, dy: 0, bounds: undefined },
+      {
+        label: 'short edge reversed',
+        vertices: [...subdivided].reverse(),
+        dx: 0,
+        dy: 0,
+        bounds: undefined,
+      },
+      {
+        label: 'standard shifted',
+        vertices: shiftedStandard,
+        dx: shift.x,
+        dy: shift.y,
+        bounds: largeBounds,
+      },
+      {
+        label: 'short edge shifted',
+        vertices: shiftedSubdivided,
+        dx: shift.x,
+        dy: shift.y,
+        bounds: largeBounds,
+      },
+    ] as const
+
+    for (const testCase of cases) {
+      const inside = { x: 7 + testCase.dx, y: y + testCase.dy }
+      const outside = { x: 4 + testCase.dx, y: y + testCase.dy }
+      const map = makeMap({
+        bounds: testCase.bounds,
+        obstacles: [
+          { id: 'room', closed: true, vertices: [...testCase.vertices] },
+        ],
+        points: [
+          { id: 'inside', name: 'Внутри', position: inside },
+          { id: 'outside', name: 'Снаружи', position: outside },
+        ],
+      })
+
+      expect(isPointInFilledPolygon(outside, testCase.vertices), testCase.label).toBe(
+        false,
+      )
+      expect(isPointInFilledPolygon(inside, testCase.vertices), testCase.label).toBe(
+        true,
+      )
+      expect(
+        checkPath(
+          map,
+          { x: 6 + testCase.dx, y: y + testCase.dy },
+          { x: 8 + testCase.dx, y: y + testCase.dy },
+          0.25,
+        ).reason,
+        testCase.label,
+      ).toBe('OBSTACLE')
+      expect(isPositionAllowed(map, outside, 0.25), testCase.label).toBe(true)
+      expect(
+        validateMapGeometry(map).issues.map((issue) => issue.pointId),
+        testCase.label,
+      ).toEqual(['inside'])
+    }
+
+    const withExtraVertex = [
+      { x: 5, y: 5 },
+      { x: 7.5, y: 5 },
+      { x: 10, y: 5 },
+      { x: 10, y: 15 },
+      { x: 5, y: 15 },
+    ]
+    for (const vertices of [standard, withExtraVertex, [...withExtraVertex].reverse()]) {
+      expect(isPointInFilledPolygon({ x: 7, y: 10 }, vertices)).toBe(true)
+      expect(isPointInFilledPolygon({ x: 4, y: 10 }, vertices)).toBe(false)
+      expect(
+        getNormalizedPolygonSegments(vertices).every(
+          (segment) =>
+            segment.start.x !== segment.end.x || segment.start.y !== segment.end.y,
+        ),
+      ).toBe(true)
+    }
+  })
+
   it('сохраняет открытые стены и объединение разных заполненных контуров', () => {
     const map = makeMap({
       obstacles: [

@@ -305,7 +305,6 @@ interface NormalizedEdgeState {
   length: number
   ux: number
   uy: number
-  tolerance: number
   splits: EdgeSplit[]
   intervals: EdgeInterval[]
 }
@@ -333,10 +332,20 @@ function projectEdgeDistance(edge: NormalizedEdgeState, point: Vec2): number {
   )
 }
 
+function samePoint(first: Vec2, second: Vec2): boolean {
+  return first.x === second.x && first.y === second.y
+}
+
 function addEdgeSplit(edge: NormalizedEdgeState, point: Vec2): void {
+  if (
+    samePoint(point, edge.segment.start) ||
+    samePoint(point, edge.segment.end)
+  ) {
+    return
+  }
   const distance = projectEdgeDistance(edge, point)
   if (!Number.isFinite(distance)) return
-  if (distance <= edge.tolerance || distance >= edge.length - edge.tolerance) return
+  if (distance <= 0 || distance >= edge.length) return
   edge.splits.push({ distance, point: clonePoint(point) })
 }
 
@@ -358,7 +367,6 @@ function normalizeClosedEdges(edges: readonly GeometrySegment[]): GeometrySegmen
       length,
       ux,
       uy,
-      tolerance: Math.max(GEOMETRY_EPSILON, length * 1e-12),
       splits: [
         { distance: 0, point: clonePoint(segment.start) },
         { distance: length, point: clonePoint(segment.end) },
@@ -421,7 +429,7 @@ function normalizeClosedEdges(edges: readonly GeometrySegment[]): GeometrySegmen
     const uniqueSplits: EdgeSplit[] = []
     for (const split of state.splits) {
       const last = uniqueSplits[uniqueSplits.length - 1]
-      if (last && Math.abs(split.distance - last.distance) <= state.tolerance) {
+      if (last && (samePoint(last.point, split.point) || split.distance <= last.distance)) {
         continue
       }
       uniqueSplits.push(split)
