@@ -356,6 +356,7 @@ describe('IndexedDB через Dexie', () => {
           groupId: 'group-owners',
           groupName: 'Владельцы',
           targetGroupId: 'group-new',
+          groupIds: ['group-owners', 'group-new'],
         },
       }),
     ])
@@ -369,6 +370,22 @@ describe('IndexedDB через Dexie', () => {
     }
     await expect(repo.saveGroup(edited)).resolves.toEqual(edited)
     expect(await repo.getGroup('group-owners')).toEqual(edited)
+
+    const target = makeGroup({
+      id: 'group-save-target',
+      name: 'Целевая сохранения',
+      memberIds: ['agent-target-save'],
+    })
+    await repo.saveGroup(target)
+    const blockedReplacement = {
+      ...target,
+      name: 'Недопустимая замена',
+      members: [makeAgent('agent-target-save'), makeAgent('shared-agent')],
+    }
+    await expect(repo.saveGroup(blockedReplacement)).rejects.toBeInstanceOf(
+      GroupMembershipConflictError,
+    )
+    expect(await repo.getGroup('group-save-target')).toEqual(target)
   })
 
   it('отклоняет импорт новой и заменяемой группы с пересечением агентов без записи', async () => {
@@ -414,6 +431,7 @@ describe('IndexedDB через Dexie', () => {
             agentId: 'agent-shared',
             groupId: 'group-owner',
             targetGroupId: 'group-import-new',
+            groupIds: ['group-owner', 'group-import-new'],
           }),
         }),
       ])

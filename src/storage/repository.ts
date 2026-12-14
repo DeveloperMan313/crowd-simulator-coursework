@@ -134,6 +134,7 @@ function findGroupMembershipConflicts(
         groupId: owner.groupId,
         groupName: owner.groupName,
         targetGroupId: group.id,
+        groupIds: [owner.groupId, group.id],
       },
     })
   })
