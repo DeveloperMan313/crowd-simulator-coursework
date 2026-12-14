@@ -758,6 +758,104 @@ describe('одновременность, стены, границы и поме
   })
 })
 
+describe('точечное размещение агента', () => {
+  it('меняет только выбранный слот, обнуляет скорость и не трогает остальных', () => {
+    const world = createWorld(
+      [
+        { x: 5, y: 5, vx: 1, vy: -0.5, radius: 0.2 },
+        { x: 20, y: 20, vx: 0.7, vy: 0.3, radius: 0.2 },
+      ],
+      { separationWeight: 0 },
+    )
+    const state = world.state
+    const xRef = state.x
+    const yRef = state.y
+    const vxRef = state.vx
+    const vyRef = state.vy
+    const otherBefore = {
+      x: state.x[0]!,
+      y: state.y[0]!,
+      vx: state.vx[0]!,
+      vy: state.vy[0]!,
+    }
+
+    world.placeAgent(1, 8.5, 9.25)
+
+    expect(world.state).toBe(state)
+    expect(world.state.x).toBe(xRef)
+    expect(world.state.y).toBe(yRef)
+    expect(world.state.vx).toBe(vxRef)
+    expect(world.state.vy).toBe(vyRef)
+    expect(world.state.x[1]).toBe(8.5)
+    expect(world.state.y[1]).toBe(9.25)
+    expect(world.state.vx[1]).toBe(0)
+    expect(world.state.vy[1]).toBe(0)
+    expect({
+      x: world.state.x[0]!,
+      y: world.state.y[0]!,
+      vx: world.state.vx[0]!,
+      vy: world.state.vy[0]!,
+    }).toEqual(otherBefore)
+  })
+
+  it('делает размещённого агента видимым соседям на следующем шаге', () => {
+    const map = makeMap()
+    const world = createWorld(
+      [
+        { x: 5, y: 5, radius: 0.2, maxSpeed: 1, acceleration: 1000 },
+        { x: 20, y: 20, radius: 0.2, maxSpeed: 1, acceleration: 1000 },
+        { x: 30, y: 30, vx: 0.4, radius: 0.2, maxSpeed: 1, acceleration: 1000 },
+      ],
+      { followWeight: 0, separationWeight: 1 },
+      map,
+    )
+    world.placeAgent(1, 5.5, 5)
+    const state = world.state
+    const farBefore = {
+      x: state.x[2]!,
+      y: state.y[2]!,
+      vx: state.vx[2]!,
+      vy: state.vy[2]!,
+    }
+    const noNav = directionField(3, 0, 0)
+    const active = [1, 1, 0]
+    stepWorld(world, noNav.directionX, noNav.directionY, 0.01, active)
+
+    // Сосед слева отталкивается от размещённого стационарного агента.
+    expect(world.state.vx[0]).toBeCloseTo(-0.75, 9)
+    expect(world.state.vx[1]).toBeCloseTo(0.75, 9)
+    expect({
+      x: world.state.x[2]!,
+      y: world.state.y[2]!,
+      vx: world.state.vx[2]!,
+      vy: world.state.vy[2]!,
+    }).toEqual(farBefore)
+  })
+
+  it('проверяет индекс, координаты и допустимость точки размещения', () => {
+    const map = makeMap([wall('barrier', 5, 0, 20)])
+    const world = createWorld(
+      [
+        { x: 4, y: 5, vx: 0.2, vy: 0.1, radius: 0.2 },
+        { x: 10, y: 10, vx: 0.3, vy: 0.2, radius: 0.2 },
+      ],
+      {},
+      map,
+    )
+    const before = snapshot(world)
+    expect(() => world.placeAgent(-1, 4, 5)).toThrow(RangeError)
+    expect(() => world.placeAgent(2, 4, 5)).toThrow(RangeError)
+    expect(() => world.placeAgent(0.5, 4, 5)).toThrow(RangeError)
+    expect(() => world.placeAgent(0, Number.NaN, 5)).toThrow(RangeError)
+    expect(() => world.placeAgent(0, 4, Number.POSITIVE_INFINITY)).toThrow(
+      RangeError,
+    )
+    expect(() => world.placeAgent(0, -1, 5)).toThrow(RangeError)
+    expect(() => world.placeAgent(0, 5, 5)).toThrow(RangeError)
+    expect(snapshot(world)).toEqual(before)
+  })
+})
+
 describe('детерминизм и сброс', () => {
   it('даёт побитово одинаковый результат при одинаковых входах и позволяет сбросить состояние', () => {
     const agents: AgentSpec[] = [

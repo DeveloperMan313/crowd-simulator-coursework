@@ -296,6 +296,36 @@ export class PhysicsWorld {
     this.loadState(this.buffers[this.currentIndex]!, initialState)
   }
 
+  /**
+   * Точечно размещает агента (например, вышедшего из помещения) в допустимой
+   * точке с обнулением скорости. Меняет только этот слот опубликованного
+   * буфера, не копирует и не сбрасывает остальную толпу; на следующем шаге
+   * агент попадает в SpatialHashGrid и становится виден соседям.
+   */
+  placeAgent(agentIndex: number, x: number, y: number): void {
+    if (
+      !Number.isSafeInteger(agentIndex) ||
+      agentIndex < 0 ||
+      agentIndex >= this.agentCount
+    ) {
+      throw new RangeError('Индекс агента выходит за границы мира физики')
+    }
+    if (!isSupportedNumber(x) || !isSupportedNumber(y)) {
+      throw new RangeError('Координаты размещения агента должны быть конечными числами')
+    }
+    const radius = this.radiusM[agentIndex]!
+    if (!this.geometry.isPositionAllowed(x, y, radius)) {
+      throw new RangeError(
+        `Точка размещения агента ${agentIndex} недоступна для радиуса ${radius}`,
+      )
+    }
+    const buffer = this.buffers[this.currentIndex]!
+    buffer.x[agentIndex] = x
+    buffer.y[agentIndex] = y
+    buffer.vx[agentIndex] = 0
+    buffer.vy[agentIndex] = 0
+  }
+
   step(input: PhysicsStepInput): PhysicsAgentState {
     const { dt, navigation, active = null } = input
     if (!isSupportedNumber(dt) || dt <= 0) {
