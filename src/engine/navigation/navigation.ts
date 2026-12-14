@@ -266,6 +266,53 @@ interface SampleContext {
   readonly geometry: PreparedNavigationGeometry
 }
 
+const gridComponentCache = new WeakMap<NavigationGrid, Int32Array>()
+
+function getGridComponents(grid: NavigationGrid): Int32Array {
+  const cached = gridComponentCache.get(grid)
+  if (cached) return cached
+  const components = new Int32Array(grid.cellCount)
+  components.fill(-1)
+  const stack = new Int32Array(grid.cellCount)
+  let label = 0
+  for (let start = 0; start < grid.cellCount; start += 1) {
+    if (grid.weights[start]! <= 0 || components[start] !== -1) continue
+    components[start] = label
+    let stackSize = 1
+    stack[0] = start
+    while (stackSize > 0) {
+      stackSize -= 1
+      const current = stack[stackSize]!
+      const mask = grid.transitions[current]!
+      if (mask === 0) continue
+      const column = current % grid.columns
+      const row = (current - column) / grid.columns
+      for (let direction = 0; direction < DIRECTION_COUNT; direction += 1) {
+        if ((mask & (1 << direction)) === 0) continue
+        const targetColumn = column + (DIRECTION_DX[direction] ?? 0)
+        const targetRow = row + (DIRECTION_DY[direction] ?? 0)
+        if (
+          targetColumn < 0 ||
+          targetColumn >= grid.columns ||
+          targetRow < 0 ||
+          targetRow >= grid.rows
+        ) {
+          continue
+        }
+        const neighbor = targetRow * grid.columns + targetColumn
+        if (grid.weights[neighbor]! <= 0) continue
+        if (components[neighbor] !== -1) continue
+        components[neighbor] = label
+        stack[stackSize] = neighbor
+        stackSize += 1
+      }
+    }
+    label += 1
+  }
+  gridComponentCache.set(grid, components)
+  return components
+}
+
 function isProbeSafe(
   context: SampleContext,
   x: number,
@@ -568,6 +615,8 @@ function findRecoveryAnchorCell(
   position: Vec2,
   exitPoint: Vec2,
   agentRadiusM: number,
+  components: Int32Array,
+  requiredComponent: number,
 ): number {
   const { grid, geometry } = context
   const commonRadius = grid.radiusM
@@ -596,6 +645,7 @@ function findRecoveryAnchorCell(
   const directions = field.directions
   if (!directions) return -1
   for (const candidate of candidateIndices) {
+    if (components[candidate.index] !== requiredComponent) continue
     const center = cellCenter(grid, candidate.index)
     if (!geometry.isSegmentClear(exitPoint, center, commonRadius)) continue
     if (!geometry.isSegmentClear(position, center, agentRadiusM)) continue
@@ -618,6 +668,65 @@ function findLocalRecoveryAnchor(
   if (agentRadiusM >= commonRadius) return null
   const position = { x, y }
   if (!geometry.pointAllowed(position, agentRadiusM)) return null
+  const containing = scalarCellIndex(grid, x, y)
+  if (containing < 0) return null
+  const components = getGridComponents(grid)
+  const directions = field.directions
+  const localMaxDistance =
+    commonRadius -
+    agentRadiusM +
+    grid.cellSizeM * Math.SQRT2 +
+    GEOMETRY_EPSILON
+  const visibilityRadius = Math.max(
+    localMaxDistance,
+    commonRadius + grid.cellSizeM * 2,
+  )
+  const maxRing = Math.min(
+    8,
+    Math.max(2, Math.ceil(visibilityRadius / grid.cellSizeM) + 1),
+  )
+  const baseRow = Math.floor(containing / grid.columns)
+  const baseColumn = containing - baseRow * grid.columns
+  const minRow = Math.max(0, baseRow - maxRing)
+  const maxRow = Math.min(grid.rows - 1, baseRow + maxRing)
+  const minColumn = Math.max(0, baseColumn - maxRing)
+  const maxColumn = Math.min(grid.columns - 1, baseColumn + maxRing)
+  let visibleComponent = -1
+  let visibleReachable = false
+  for (let row = minRow; row <= maxRow; row += 1) {
+    const centerY = cellCenterY(grid, row)
+    for (let column = minColumn; column <= maxColumn; column += 1) {
+      const index = row * grid.columns + column
+      if (grid.weights[index]! <= 0) continue
+      const centerX = cellCenterX(grid, column)
+      if (
+        Math.hypot(centerX - x, centerY - y) > visibilityRadius + 1e-9
+      ) {
+        continue
+      }
+      if (
+        !geometry.isSegmentClear(
+          position,
+          { x: centerX, y: centerY },
+          agentRadiusM,
+        )
+      ) {
+        continue
+      }
+      const component = components[index]!
+      if (visibleComponent === -1) {
+        visibleComponent = component
+      } else if (component !== visibleComponent) {
+        // Физически видимы ячейки разных компонент общего поля: локальный
+        // возврат неоднозначен (горловина/проём), выбираем консервативный отказ.
+        return null
+      }
+      if (directions[index] !== FLOW_DIRECTION_NONE) {
+        visibleReachable = true
+      }
+    }
+  }
+  if (visibleComponent === -1 || !visibleReachable) return null
   const exit = findNearestCommonSafeExit(context, position, agentRadiusM)
   if (!exit || exit.distanceM <= 1e-12) return null
   const anchorCell = findRecoveryAnchorCell(
@@ -626,6 +735,8 @@ function findLocalRecoveryAnchor(
     position,
     exit.point,
     agentRadiusM,
+    components,
+    visibleComponent,
   )
   if (anchorCell < 0) return null
   const direction = directionToPoint(x, y, exit.point)
