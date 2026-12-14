@@ -24,6 +24,23 @@
   --border: oklch(0.922 0 0);
   --input: oklch(0.922 0 0);
   --ring: oklch(0.708 0 0);
+
+  /*
+   * Палитра canvas. Контракт для будущего рендерера: общие токены
+   * переиспользуются там, где смысл совпадает с интерфейсом, а
+   * специфичные для карты цвета задаются отдельными токенами.
+   */
+  --canvas-background: var(--background);
+  --canvas-grid: oklch(0.9 0.01 255);
+  --canvas-boundary: var(--foreground);
+  --canvas-obstacle: var(--muted-foreground);
+  --canvas-point: oklch(0.62 0.17 55);
+  --canvas-agent: oklch(0.55 0.16 255);
+  --canvas-selection: var(--ring);
+  --canvas-route: oklch(0.58 0.19 295);
+  --canvas-speed: var(--destructive);
+  --canvas-zone: oklch(0.6 0.14 155);
+  --canvas-zone-fill: oklch(0.6 0.14 155 / 18%);
 }
 
 .dark {
@@ -46,6 +63,13 @@
   --border: oklch(1 0 0 / 10%);
   --input: oklch(1 0 0 / 15%);
   --ring: oklch(0.556 0 0);
+
+  --canvas-grid: oklch(0.3 0.02 255);
+  --canvas-point: oklch(0.74 0.15 55);
+  --canvas-agent: oklch(0.72 0.14 255);
+  --canvas-route: oklch(0.75 0.15 295);
+  --canvas-zone: oklch(0.72 0.13 155);
+  --canvas-zone-fill: oklch(0.72 0.13 155 / 22%);
 }
 
 @theme inline {
@@ -73,6 +97,18 @@
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
+
+  --color-canvas-background: var(--canvas-background);
+  --color-canvas-grid: var(--canvas-grid);
+  --color-canvas-boundary: var(--canvas-boundary);
+  --color-canvas-obstacle: var(--canvas-obstacle);
+  --color-canvas-point: var(--canvas-point);
+  --color-canvas-agent: var(--canvas-agent);
+  --color-canvas-selection: var(--canvas-selection);
+  --color-canvas-route: var(--canvas-route);
+  --color-canvas-speed: var(--canvas-speed);
+  --color-canvas-zone: var(--canvas-zone);
+  --color-canvas-zone-fill: var(--canvas-zone-fill);
 }
 
 @layer base {
