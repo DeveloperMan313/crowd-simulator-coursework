@@ -1,10 +1,19 @@
 import { describe, expect, it } from 'vitest'
 import type { Vec2 } from '@/models/common'
 import type { MapEntity, MapObstacle, MapPoint } from '@/models/map'
-import { checkPath, isPathAllowed } from '@/engine/geometry'
+import {
+  checkPath,
+  checkPosition,
+  isPathAllowed,
+  validateMapGeometry,
+} from '@/engine/geometry'
 import {
   DEFAULT_GRID_CELL_SIZE_M,
   FLOW_DIRECTION_NONE,
+  NAVIGATION_SAMPLE_AGENT_TOO_SMALL,
+  NAVIGATION_SAMPLE_AT_GOAL,
+  NAVIGATION_SAMPLE_OK,
+  NAVIGATION_SAMPLE_UNREACHABLE,
   cellCenter,
   cellIndex,
   containingCellIndex,
@@ -13,6 +22,7 @@ import {
   prepareNavigation,
   resolveMaxActiveRadius,
   type NavigationProgress,
+  type NavigationSystem,
 } from './index'
 
 function makePoint(id: string, x: number, y: number): MapPoint {
@@ -66,6 +76,86 @@ function pathLength(points: readonly Vec2[]): number {
     length += Math.hypot(current.x - previous.x, current.y - previous.y)
   }
   return length
+}
+
+function walkWithDirection(
+  map: MapEntity,
+  system: NavigationSystem,
+  goalPointId: string,
+  start: Vec2,
+  radius: number,
+  stepLength: number,
+  limit = 8000,
+): { state: 'reached' | 'blocked-step' | 'failed' | 'step-limit'; steps: number; at: Vec2 } {
+  const goal = system.getField(goalPointId)!.goalPosition
+  let at = { ...start }
+  for (let step = 0; step < limit; step += 1) {
+    if (Math.hypot(at.x - goal.x, at.y - goal.y) <= radius + 1e-9) {
+      return { state: 'reached', steps: step, at }
+    }
+    const sample = system.sampleDirection(goalPointId, at, radius)
+    if (sample.status !== 'ok') {
+      return { state: 'failed', steps: step, at }
+    }
+    if (sample.atGoal) {
+      return { state: 'reached', steps: step, at }
+    }
+    const length = Math.hypot(sample.direction.x, sample.direction.y)
+    if (length === 0) return { state: 'failed', steps: step, at }
+    const next = {
+      x: at.x + sample.direction.x * stepLength,
+      y: at.y + sample.direction.y * stepLength,
+    }
+    if (!checkPath(map, at, next, radius).allowed) {
+      return { state: 'blocked-step', steps: step, at }
+    }
+    at = next
+  }
+  return { state: 'step-limit', steps: limit, at }
+}
+
+function walkBuffered(
+  map: MapEntity,
+  system: NavigationSystem,
+  goalPointId: string,
+  start: Vec2,
+  radius: number,
+  stepLength: number,
+  limit = 8000,
+): { state: 'reached' | 'blocked-step' | 'failed' | 'step-limit'; steps: number; at: Vec2 } {
+  const handle = system.getGoalHandle(goalPointId)
+  const goal = handle.field.goalPosition
+  const output = new Float64Array(2)
+  const cells = new Int32Array(1)
+  let at = { ...start }
+  for (let step = 0; step < limit; step += 1) {
+    if (Math.hypot(at.x - goal.x, at.y - goal.y) <= radius + 1e-9) {
+      return { state: 'reached', steps: step, at }
+    }
+    const code = handle.sampleDirectionInto(
+      at.x,
+      at.y,
+      radius,
+      output,
+      0,
+      cells,
+    )
+    if (code === NAVIGATION_SAMPLE_AT_GOAL) {
+      return { state: 'reached', steps: step, at }
+    }
+    if (code !== NAVIGATION_SAMPLE_OK) {
+      return { state: 'failed', steps: step, at }
+    }
+    const next = {
+      x: at.x + output[0]! * stepLength,
+      y: at.y + output[1]! * stepLength,
+    }
+    if (!checkPath(map, at, next, radius).allowed) {
+      return { state: 'blocked-step', steps: step, at }
+    }
+    at = next
+  }
+  return { state: 'step-limit', steps: limit, at }
 }
 
 describe('подготовка навигации и максимальный радиус', () => {
@@ -569,24 +659,83 @@ describe('препятствия, диагонали и недостижимос
     expect(smallRoute.direct).toBe(true)
   })
 
-  it('помечает заблокированную цель явным статусом и считает её', () => {
+  it('находит безопасный подход к двери у границы и не считает её заблокированной', () => {
     const map = makeMap({
-      points: [makePoint('blocked', 0.15, 5)],
+      points: [makePoint('boundary', 0.15, 5)],
     })
     const system = prepareNavigation({
       map,
       activeParticipants: [{ radiusM: 0.2 }],
+      goalPointIds: ['boundary'],
+    })
+    const field = system.getField('boundary')!
+    expect(field.status).toBe('ready')
+    expect(field.approachPoint).not.toBeNull()
+    expect(field.approachDistanceM).toBeLessThanOrEqual(0.2)
+    expect(
+      checkPosition(map, field.approachPoint!, 0.2).allowed,
+    ).toBe(true)
+    const route = system.getRoute('boundary', { x: 5, y: 5 }, 0.2)
+    expect(route.status).toBe('ok')
+    expect(route.reason).toBeNull()
+    const last = route.points[route.points.length - 1]!
+    expect(
+      Math.hypot(last.x - 0.15, last.y - 5),
+    ).toBeLessThanOrEqual(0.2 + 1e-9)
+    for (let index = 1; index < route.points.length; index += 1) {
+      expect(
+        checkPath(
+          map,
+          route.points[index - 1]!,
+          route.points[index]!,
+          0.2,
+        ).allowed,
+      ).toBe(true)
+    }
+    const walk = walkWithDirection(
+      map,
+      system,
+      'boundary',
+      { x: 5, y: 5 },
+      0.2,
+      0.05,
+    )
+    expect(walk.state).toBe('reached')
+  })
+
+  it('помечает цель без подхода с общим радиусом диагностикой и считает её', () => {
+    const map = makeMap({
+      obstacles: [
+        openWall('lower', [
+          { x: 0, y: 4.8 },
+          { x: 10, y: 4.8 },
+        ]),
+        openWall('upper', [
+          { x: 0, y: 5.2 },
+          { x: 10, y: 5.2 },
+        ]),
+      ],
+      points: [makePoint('blocked', 5, 5)],
+    })
+    const system = prepareNavigation({
+      map,
+      activeParticipants: [{ radiusM: 0.3 }],
       goalPointIds: ['blocked'],
     })
     const field = system.getField('blocked')!
     expect(field.status).toBe('unreachable')
-    expect(field.unreachableReason).toBe('goal_blocked')
+    expect(field.unreachableReason).toBe('no_approach_point')
+    expect(field.approachPoint).toBeNull()
     expect(field.directions).toBeNull()
     expect(system.unreachableGoalCount).toBe(1)
     expect(system.unreachableGoalIds).toEqual(['blocked'])
-    const route = system.getRoute('blocked', { x: 5, y: 5 })
+    const route = system.getRoute('blocked', { x: 5, y: 2 }, 0.3)
     expect(route.status).toBe('unreachable')
+    expect(route.reason).toBe('no_approach_point')
     expect(system.unreachableQueryCount).toBe(1)
+    const sample = system.sampleDirection('blocked', { x: 5, y: 2 }, 0.3)
+    expect(sample.status).toBe('unreachable')
+    expect(sample.reason).toBe('no_approach_point')
   })
 
   it('не меняет статическое поле при запросах других агентов', () => {
@@ -618,5 +767,441 @@ describe('препятствия, диагонали и недостижимос
       system.sampleDirection('goal', start)
     }
     expect(Array.from(field.directions!)).toEqual(Array.from(snapshot))
+  })
+})
+
+describe('регрессии ревью: движение, дверь, якоря и границы', () => {
+  it('проводит агента вокруг конца стены без застревания и прохода сквозь стену', () => {
+    for (const radius of [0.2, 0.25, 0.3, 0.35]) {
+      const map = makeMap({
+        obstacles: [
+          openWall('wall', [
+            { x: 5, y: 0 },
+            { x: 5, y: 5.09 },
+          ]),
+        ],
+        points: [makePoint('door', 2.07, 2.13)],
+      })
+      expect(validateMapGeometry(map).valid).toBe(true)
+      const system = prepareNavigation({
+        map,
+        activeParticipants: [{ radiusM: radius }],
+        goalPointIds: ['door'],
+      })
+      const start = { x: 5 + radius + 0.005, y: 2.1 }
+      const route = system.getRoute('door', start, radius)
+      expect(route.status).toBe('ok')
+      for (let index = 1; index < route.points.length; index += 1) {
+        expect(
+          checkPath(
+            map,
+            route.points[index - 1]!,
+            route.points[index]!,
+            radius,
+          ).allowed,
+        ).toBe(true)
+      }
+      for (const step of [0.05, 0.02, 0.005]) {
+        const walk = walkWithDirection(
+          map,
+          system,
+          'door',
+          start,
+          radius,
+          step,
+        )
+        expect(walk.state, `r=${radius}, step=${step}`).toBe('reached')
+      }
+      const buffered = walkBuffered(
+        map,
+        system,
+        'door',
+        start,
+        radius,
+        0.02,
+      )
+      expect(buffered.state).toBe('reached')
+    }
+  })
+
+  it('единообразно находит допустимый якорь вне центров для направления и маршрута', () => {
+    const map = makeMap({
+      obstacles: [
+        openWall('wall', [
+          { x: 0.52, y: 0 },
+          { x: 0.52, y: 4 },
+        ]),
+      ],
+      points: [makePoint('door', 7, 2)],
+    })
+    expect(validateMapGeometry(map).valid).toBe(true)
+    const start = { x: 0.26, y: 3.82 }
+    const radius = 0.24
+    const system = prepareNavigation({
+      map,
+      activeParticipants: [{ radiusM: radius }],
+      goalPointIds: ['door'],
+    })
+    const route = system.getRoute('door', start, radius)
+    expect(route.status).toBe('ok')
+    expect(route.direct).toBe(false)
+    for (let index = 1; index < route.points.length; index += 1) {
+      expect(
+        checkPath(
+          map,
+          route.points[index - 1]!,
+          route.points[index]!,
+          radius,
+        ).allowed,
+      ).toBe(true)
+    }
+    const sample = system.sampleDirection('door', start, radius)
+    expect(sample.status).toBe('ok')
+    expect(Math.hypot(sample.direction.x, sample.direction.y)).toBeCloseTo(
+      1,
+      10,
+    )
+    for (const step of [0.05, 0.02]) {
+      const walk = walkWithDirection(
+        map,
+        system,
+        'door',
+        start,
+        radius,
+        step,
+      )
+      expect(walk.state, `step=${step}`).toBe('reached')
+    }
+    expect(
+      walkBuffered(map, system, 'door', start, radius, 0.02).state,
+    ).toBe('reached')
+  })
+
+  it('достигает дверь внутри диска фактического агента у стены и различает радиусы', () => {
+    const map = makeMap({
+      obstacles: [
+        openWall('wall', [
+          { x: 5, y: 0 },
+          { x: 5, y: 8 },
+        ]),
+      ],
+      points: [makePoint('door', 4.9, 3.04)],
+    })
+    const radius = 0.2
+    const start = { x: 3, y: 3.04 }
+    const system = prepareNavigation({
+      map,
+      activeParticipants: [{ radiusM: radius }],
+      goalPointIds: ['door'],
+    })
+    const field = system.getField('door')!
+    expect(field.status).toBe('ready')
+    expect(field.approachPoint).not.toBeNull()
+    expect(field.approachDistanceM).toBeGreaterThan(0)
+    expect(field.approachDistanceM).toBeLessThanOrEqual(radius)
+    expect(
+      checkPosition(map, field.approachPoint!, radius).allowed,
+    ).toBe(true)
+
+    const route = system.getRoute('door', start, radius)
+    expect(route.status).toBe('ok')
+    expect(route.reason).toBeNull()
+    const last = route.points[route.points.length - 1]!
+    expect(Math.hypot(last.x - 4.9, last.y - 3.04)).toBeLessThanOrEqual(
+      radius + 1e-9,
+    )
+    for (let index = 1; index < route.points.length; index += 1) {
+      expect(
+        checkPath(
+          map,
+          route.points[index - 1]!,
+          route.points[index]!,
+          radius,
+        ).allowed,
+      ).toBe(true)
+    }
+    for (const step of [0.05, 0.02, 0.005]) {
+      const walk = walkWithDirection(
+        map,
+        system,
+        'door',
+        start,
+        radius,
+        step,
+      )
+      expect(walk.state, `step=${step}`).toBe('reached')
+    }
+    expect(
+      walkBuffered(map, system, 'door', start, radius, 0.02).state,
+    ).toBe('reached')
+
+    const witness = { x: 4.75, y: 3.04 }
+    const largeSample = system.sampleDirection('door', witness, 0.2)
+    expect(largeSample.status).toBe('ok')
+    expect(largeSample.atGoal).toBe(true)
+    expect(largeSample.direction).toEqual({ x: 0, y: 0 })
+
+    const smallSample = system.sampleDirection('door', witness, 0.1)
+    expect(smallSample.status).toBe('unreachable')
+    expect(smallSample.atGoal).toBe(false)
+    expect(smallSample.reason).toBe('agent_too_small_for_common_approach')
+    const smallRoute = system.getRoute('door', start, 0.1)
+    expect(smallRoute.status).toBe('unreachable')
+    expect(smallRoute.reason).toBe('agent_too_small_for_common_approach')
+    expect(system.getRouteLength('door', start, 0.1)).toBeNull()
+
+    // Маленький агент уже физически накрывает дверь, даже если центр вне общей зоны.
+    const covered = system.sampleDirection(
+      'door',
+      { x: 4.82, y: 3.04 },
+      0.1,
+    )
+    expect(covered.status).toBe('ok')
+    expect(covered.atGoal).toBe(true)
+
+    const handle = system.getGoalHandle('door')
+    const output = new Float64Array(2)
+    expect(
+      handle.sampleDirectionInto(
+        witness.x,
+        witness.y,
+        0.2,
+        output,
+      ),
+    ).toBe(NAVIGATION_SAMPLE_AT_GOAL)
+    expect(
+      handle.sampleDirectionInto(
+        witness.x,
+        witness.y,
+        0.1,
+        output,
+      ),
+    ).toBe(NAVIGATION_SAMPLE_AGENT_TOO_SMALL)
+  })
+
+  it('не выставляет ложный atGoal малому агенту у доступной двери', () => {
+    const map = makeMap({
+      obstacles: [
+        openWall('wall', [
+          { x: 5, y: 0 },
+          { x: 5, y: 8 },
+        ]),
+      ],
+      points: [makePoint('door', 4.76, 3.04)],
+    })
+    const system = prepareNavigation({
+      map,
+      activeParticipants: [{ radiusM: 0.2 }],
+      goalPointIds: ['door'],
+    })
+    const witness = { x: 4.61, y: 3.04 }
+    const large = system.sampleDirection('door', witness, 0.2)
+    expect(large.status).toBe('ok')
+    expect(large.atGoal).toBe(true)
+    const small = system.sampleDirection('door', witness, 0.1)
+    expect(small.status).toBe('ok')
+    expect(small.atGoal).toBe(false)
+    expect(Math.hypot(small.direction.x, small.direction.y)).toBeCloseTo(
+      1,
+      10,
+    )
+    const route = system.getRoute('door', { x: 3, y: 3.04 }, 0.1)
+    expect(route.status).toBe('ok')
+    expect(route.points[route.points.length - 1]).toEqual({
+      x: 4.76,
+      y: 3.04,
+    })
+    const handle = system.getGoalHandle('door')
+    const output = new Float64Array(2)
+    expect(
+      handle.sampleDirectionInto(
+        witness.x,
+        witness.y,
+        0.2,
+        output,
+      ),
+    ).toBe(NAVIGATION_SAMPLE_AT_GOAL)
+    expect(
+      handle.sampleDirectionInto(
+        witness.x,
+        witness.y,
+        0.1,
+        output,
+      ),
+    ).toBe(NAVIGATION_SAMPLE_OK)
+    expect(
+      walkBuffered(map, system, 'door', { x: 3, y: 3.04 }, 0.2, 0.02)
+        .state,
+    ).toBe('reached')
+  })
+
+  it('возвращает прямой путь без свободных центров ячеек, не обходя общий радиус', () => {
+    const map = makeMap({
+      width: 0.49,
+      height: 4,
+      points: [makePoint('door', 0.25, 3)],
+    })
+    expect(validateMapGeometry(map).valid).toBe(true)
+    const start = { x: 0.25, y: 1 }
+    const radius = 0.23
+    const system = prepareNavigation({
+      map,
+      activeParticipants: [{ radiusM: radius }],
+      goalPointIds: ['door'],
+    })
+    const field = system.getField('door')!
+    expect(field.status).toBe('unreachable')
+    expect(field.unreachableReason).toBe('no_anchor_cell')
+    expect(isDirectPathClear(map, start, { x: 0.25, y: 3 }, radius)).toBe(
+      true,
+    )
+    const route = system.getRoute('door', start, radius)
+    expect(route.status).toBe('ok')
+    expect(route.direct).toBe(true)
+    expect(route.lengthM).toBeCloseTo(2, 10)
+    expect(route.points).toEqual([
+      start,
+      { x: 0.25, y: 3 },
+    ])
+    for (let index = 1; index < route.points.length; index += 1) {
+      expect(
+        checkPath(
+          map,
+          route.points[index - 1]!,
+          route.points[index]!,
+          radius,
+        ).allowed,
+      ).toBe(true)
+    }
+    const sample = system.sampleDirection('door', start, radius)
+    expect(sample.status).toBe('ok')
+    expect(sample.direction.y).toBeCloseTo(1, 10)
+    const handle = system.getGoalHandle('door')
+    const output = new Float64Array(2)
+    expect(
+      handle.sampleDirectionInto(
+        start.x,
+        start.y,
+        radius,
+        output,
+      ),
+    ).toBe(NAVIGATION_SAMPLE_OK)
+    expect(output[1]).toBeCloseTo(1, 10)
+    for (const step of [0.05, 0.02]) {
+      expect(
+        walkWithDirection(map, system, 'door', start, radius, step).state,
+      ).toBe('reached')
+      expect(
+        walkBuffered(map, system, 'door', start, radius, step).state,
+      ).toBe('reached')
+    }
+  })
+
+  it('сразу отклоняет невозможный огромный радиус и не зависает', () => {
+    for (const withWall of [false, true]) {
+      const map = makeMap({
+        obstacles: withWall
+          ? [
+              openWall('wall', [
+                { x: 5, y: 0 },
+                { x: 5, y: 5 },
+              ]),
+            ]
+          : [],
+        points: [makePoint('door', 8, 2)],
+      })
+      const startedAt = performance.now()
+      expect(() =>
+        prepareNavigation({
+          map,
+          activeParticipants: [{ radiusM: 1e16 }],
+          goalPointIds: ['door'],
+        }),
+      ).toThrow(RangeError)
+      expect(performance.now() - startedAt).toBeLessThan(1000)
+    }
+    const map = makeMap({ points: [makePoint('door', 8, 2)] })
+    expect(() =>
+      prepareNavigation({
+        map,
+        activeParticipants: [{ radiusM: 5 }],
+        goalPointIds: ['door'],
+      }),
+    ).toThrow(RangeError)
+  })
+
+  it('буферный API пишет направления со смещением и проверяет аргументы', () => {
+    const map = makeMap({
+      points: [makePoint('goal', 8.2, 4.3)],
+    })
+    const system = prepareNavigation({
+      map,
+      activeParticipants: [{ radiusM: 0.2 }],
+      goalPointIds: ['goal'],
+    })
+    const handle = system.getGoalHandle('goal')
+    expect(handle.goalPointId).toBe('goal')
+    expect(handle.field).toBe(system.getField('goal'))
+    expect(handle.approachPoint).toEqual({ x: 8.2, y: 4.3 })
+    expect(handle.approachDistanceM).toBe(0)
+
+    const output = new Float32Array(4)
+    const cells = new Int32Array(2)
+    const first = system.sampleDirectionInto(
+      'goal',
+      1.1,
+      2.2,
+      0.2,
+      output,
+      0,
+      cells,
+    )
+    expect(first).toBe(NAVIGATION_SAMPLE_OK)
+    const sample = system.sampleDirection('goal', { x: 1.1, y: 2.2 }, 0.2)
+    expect(sample.status).toBe('ok')
+    expect(output[0]).toBeCloseTo(sample.direction.x, 5)
+    expect(output[1]).toBeCloseTo(sample.direction.y, 5)
+    expect(cells[0]).toBe(sample.cellIndex)
+    const firstX = output[0]
+    const firstY = output[1]
+
+    const second = handle.sampleDirectionInto(5.2, 3.1, 0.2, output, 1, cells)
+    expect(second).toBe(NAVIGATION_SAMPLE_OK)
+    expect(output[0]).toBe(firstX)
+    expect(output[1]).toBe(firstY)
+    expect(output[2]).toBeCloseTo(
+      system.sampleDirection('goal', { x: 5.2, y: 3.1 }, 0.2).direction.x,
+      5,
+    )
+    expect(output[3]).toBeCloseTo(
+      system.sampleDirection('goal', { x: 5.2, y: 3.1 }, 0.2).direction.y,
+      5,
+    )
+    expect(typeof cells[1]).toBe('number')
+
+    expect(() =>
+      handle.sampleDirectionInto(1, 1, 0.2, output, -1),
+    ).toThrow(RangeError)
+    expect(() =>
+      handle.sampleDirectionInto(1, 1, 0.2, new Float32Array(1)),
+    ).toThrow(RangeError)
+    expect(() =>
+      handle.sampleDirectionInto(1, 1, 0.2, output, 2, cells),
+    ).toThrow(RangeError)
+    expect(() =>
+      handle.sampleDirectionInto(1, 1, -1, output),
+    ).toThrow(RangeError)
+    expect(() => system.getGoalHandle('missing')).toThrow(RangeError)
+
+    const started = system.sampleDirectionInto(
+      'goal',
+      Number.NaN,
+      1,
+      0.2,
+      output,
+    )
+    expect(started).toBe(NAVIGATION_SAMPLE_UNREACHABLE)
+    expect(output[0]).toBe(0)
+    expect(output[1]).toBe(0)
   })
 })
