@@ -648,40 +648,52 @@ export function distancePointToPolyline(
   return minimum
 }
 
-function twoSum(first: number, second: number): { hi: number; lo: number } {
-  const sum = first + second
-  const virtualSecond = sum - first
-  const error = first - (sum - virtualSecond) + (second - virtualSecond)
-  return { hi: sum, lo: error }
+function exactSum2(first: number, second: number): number {
+  const value = second
+  const sum = value + first
+  const virtualSecond = sum - value
+  const error = value - (sum - virtualSecond) + (first - virtualSecond)
+  if (error === 0) return 0 + sum
+  return (0 + sum) + error
 }
 
-function exactSum(terms: readonly number[]): number {
-  let partials: number[] = []
-  for (const term of terms) {
-    let value = term
-    const next: number[] = []
-    for (const partial of partials) {
-      const { hi, lo } = twoSum(value, partial)
-      if (lo !== 0) next.push(lo)
-      value = hi
-    }
-    next.push(value)
-    partials = next
+function exactSum3(first: number, second: number, third: number): number {
+  // Повторяет порядок точного суммирования прежнего exactSum без массивов.
+  let value = second
+  const sum1 = value + first
+  const virtual1 = sum1 - value
+  const error1 = value - (sum1 - virtual1) + (first - virtual1)
+  if (error1 === 0) {
+    value = third
+    const sum2 = value + sum1
+    const virtual2 = sum2 - value
+    const error2 = value - (sum2 - virtual2) + (sum1 - virtual2)
+    if (error2 === 0) return 0 + sum2
+    return (0 + sum2) + error2
   }
-  let result = 0
-  for (let index = partials.length - 1; index >= 0; index -= 1) {
-    result += partials[index]!
-  }
+
+  value = third
+  const sumA = value + error1
+  const virtualA = sumA - value
+  const errorA = value - (sumA - virtualA) + (error1 - virtualA)
+
+  const sumB = sumA + sum1
+  const virtualB = sumB - sumA
+  const errorB = sumA - (sumB - virtualB) + (sum1 - virtualB)
+
+  let result = 0 + sumB
+  if (errorB !== 0) result += errorB
+  if (errorA !== 0) result += errorA
   return result
 }
 
 /** Расстояние до ближайшей границы карты; вне прямоугольника значение отрицательное. */
 export function boundsClearance(bounds: MapBounds, point: Vec2): number {
   if (!isSupportedBounds(bounds) || !isSupportedPoint(point)) return Number.NaN
-  const left = exactSum([point.x, -bounds.x])
-  const right = exactSum([bounds.x, bounds.width, -point.x])
-  const bottom = exactSum([point.y, -bounds.y])
-  const top = exactSum([bounds.y, bounds.height, -point.y])
+  const left = exactSum2(point.x, -bounds.x)
+  const right = exactSum3(bounds.x, bounds.width, -point.x)
+  const bottom = exactSum2(point.y, -bounds.y)
+  const top = exactSum3(bounds.y, bounds.height, -point.y)
   const clearance = Math.min(left, right, bottom, top)
   return Number.isFinite(clearance) ? clearance : Number.NaN
 }
