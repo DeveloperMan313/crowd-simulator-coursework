@@ -8,11 +8,14 @@ import {
   getNormalizedPolygonSegments,
   isFinitePoint,
   isPointInFilledSegments,
+  isSupportedBounds,
+  isSupportedPoint,
   type GeometrySegment,
 } from './primitives'
 
 export type PositionBlockReason =
   | 'INVALID_POSITION'
+  | 'UNSUPPORTED_COORDINATES'
   | 'OUTSIDE_BOUNDS'
   | 'MAP_BOUNDARY'
   | 'WALL'
@@ -71,8 +74,8 @@ function assertRadius(radius: number): void {
   }
 }
 
-function hasFiniteVertices(obstacle: MapObstacle): boolean {
-  return obstacle.vertices.every(isFinitePoint)
+function hasSupportedVertices(obstacle: MapObstacle): boolean {
+  return obstacle.vertices.every(isSupportedPoint)
 }
 
 function createVerticesSnapshot(vertices: readonly Vec2[]): number[] {
@@ -111,7 +114,7 @@ function prepareObstacle(obstacle: MapObstacle): PreparedObstacle {
   const { vertices } = obstacle
   let segments: readonly GeometrySegment[]
 
-  if (!hasFiniteVertices(obstacle)) {
+  if (!hasSupportedVertices(obstacle)) {
     segments = []
   } else if (obstacle.closed) {
     segments = vertices.length < 3 ? [] : getNormalizedPolygonSegments(vertices)
@@ -140,21 +143,30 @@ function checkObstacleAtPosition(
   radius: number,
 ): PositionCheckResult | null {
   const contactDistance = radius + GEOMETRY_EPSILON
+  if (!Number.isFinite(contactDistance)) return blockedResult('UNSUPPORTED_COORDINATES')
 
   for (const obstacle of map.obstacles) {
-    if (!hasFiniteVertices(obstacle)) continue
+    if (!hasSupportedVertices(obstacle)) {
+      return blockedResult('UNSUPPORTED_COORDINATES', obstacle.id)
+    }
     const prepared = prepareObstacle(obstacle)
 
     if (obstacle.closed) {
       if (obstacle.vertices.length < 3 || prepared.segments.length === 0) continue
       const filled = isPointInFilledSegments(position, prepared.segments, GEOMETRY_EPSILON)
       const clearance = distancePointToSegments(position, prepared.segments)
+      if (!Number.isFinite(clearance)) {
+        return blockedResult('UNSUPPORTED_COORDINATES', obstacle.id)
+      }
       if (filled || clearance <= contactDistance) {
         return blockedResult('OBSTACLE', obstacle.id)
       }
     } else {
       if (prepared.segments.length === 0) continue
       const clearance = distancePointToSegments(position, prepared.segments)
+      if (!Number.isFinite(clearance)) {
+        return blockedResult('UNSUPPORTED_COORDINATES', obstacle.id)
+      }
       if (clearance <= contactDistance) {
         return blockedResult('WALL', obstacle.id)
       }
@@ -175,12 +187,16 @@ export function checkPosition(
 ): PositionCheckResult {
   assertRadius(radius)
   if (!isFinitePoint(position)) return blockedResult('INVALID_POSITION')
+  if (!isSupportedPoint(position) || !isSupportedBounds(map.bounds)) {
+    return blockedResult('UNSUPPORTED_COORDINATES')
+  }
 
   const clearance = boundsClearance(map.bounds, position)
-  if (!Number.isFinite(clearance) || clearance < 0) {
-    return blockedResult('OUTSIDE_BOUNDS')
-  }
-  if (clearance <= radius + GEOMETRY_EPSILON) {
+  if (!Number.isFinite(clearance)) return blockedResult('UNSUPPORTED_COORDINATES')
+  if (clearance < 0) return blockedResult('OUTSIDE_BOUNDS')
+  const boundaryLimit = radius + GEOMETRY_EPSILON
+  if (!Number.isFinite(boundaryLimit)) return blockedResult('UNSUPPORTED_COORDINATES')
+  if (clearance <= boundaryLimit) {
     return blockedResult('MAP_BOUNDARY')
   }
 
@@ -221,13 +237,20 @@ export function checkPath(
   if (!toCheck.allowed) return toCheck
 
   const contactDistance = radius + GEOMETRY_EPSILON
+  if (!Number.isFinite(contactDistance)) {
+    return blockedResult('UNSUPPORTED_COORDINATES')
+  }
   for (const obstacle of map.obstacles) {
-    if (!hasFiniteVertices(obstacle)) continue
+    if (!hasSupportedVertices(obstacle)) {
+      return blockedResult('UNSUPPORTED_COORDINATES', obstacle.id)
+    }
     const prepared = prepareObstacle(obstacle)
     for (const segment of prepared.segments) {
-      if (
-        distanceBetweenSegments(from, to, segment.start, segment.end) <= contactDistance
-      ) {
+      const distance = distanceBetweenSegments(from, to, segment.start, segment.end)
+      if (!Number.isFinite(distance)) {
+        return blockedResult('UNSUPPORTED_COORDINATES', obstacle.id)
+      }
+      if (distance <= contactDistance) {
         return blockedResult(obstacle.closed ? 'OBSTACLE' : 'WALL', obstacle.id)
       }
     }
@@ -251,8 +274,12 @@ export function distanceToObstacle(
   obstacle: MapObstacle,
   tolerance = GEOMETRY_EPSILON,
 ): number {
-  if (!isFinitePoint(point) || !hasFiniteVertices(obstacle)) {
-    return Number.POSITIVE_INFINITY
+  if (
+    !isSupportedPoint(point) ||
+    !Number.isFinite(tolerance) ||
+    !hasSupportedVertices(obstacle)
+  ) {
+    return Number.NaN
   }
 
   const prepared = prepareObstacle(obstacle)
@@ -278,18 +305,13 @@ function obstacleLabel(map: MapEntity, obstacleId: string | null): string {
 export function validateMapGeometry(map: MapEntity): MapGeometryValidationResult {
   const issues: MapGeometryIssue[] = []
   const { bounds } = map
-  const boundsValid =
-    Number.isFinite(bounds.x) &&
-    Number.isFinite(bounds.y) &&
-    Number.isFinite(bounds.width) &&
-    Number.isFinite(bounds.height) &&
-    bounds.width > 0 &&
-    bounds.height > 0
+  const boundsValid = isSupportedBounds(bounds)
 
   if (!boundsValid) {
     issues.push({
       code: 'INVALID_BOUNDS',
-      message: 'Границы карты должны быть конечными, а ширина и высота — положительными',
+      message:
+        'Границы карты должны быть конечными в поддерживаемом диапазоне, а ширина и высота — положительными',
       field: 'bounds',
     })
   }
@@ -307,10 +329,11 @@ export function validateMapGeometry(map: MapEntity): MapGeometryValidationResult
       })
       return
     }
-    if (!obstacle.vertices.every(isFinitePoint)) {
+    if (!hasSupportedVertices(obstacle)) {
       issues.push({
         code: 'INVALID_OBSTACLE',
-        message: 'Координаты вершин препятствия должны быть конечными',
+        message:
+          'Координаты вершин препятствия должны быть конечными и лежать в поддерживаемом диапазоне',
         field: `obstacles.${index}.vertices`,
         obstacleId: obstacle.id,
       })
@@ -319,10 +342,10 @@ export function validateMapGeometry(map: MapEntity): MapGeometryValidationResult
 
   map.points.forEach((point, index) => {
     const field = `points.${index}.position`
-    if (!isFinitePoint(point.position)) {
+    if (!isSupportedPoint(point.position)) {
       issues.push({
         code: 'INVALID_POINT',
-        message: `Точка «${point.name}» (${point.id}) должна иметь конечные координаты`,
+        message: `Точка «${point.name}» (${point.id}) должна иметь конечные координаты в поддерживаемом диапазоне`,
         field,
         pointId: point.id,
       })
@@ -375,6 +398,8 @@ export function validateMapGeometry(map: MapEntity): MapGeometryValidationResult
           field,
           pointId: point.id,
         })
+        break
+      case 'UNSUPPORTED_COORDINATES':
         break
       case null:
         break

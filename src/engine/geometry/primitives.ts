@@ -4,8 +4,36 @@ import type { MapBounds } from '@/models/map'
 /** Допуск геометрических вычислений в метрах. */
 export const GEOMETRY_EPSILON = 1e-9
 
+/** Максимальная поддерживаемая абсолютная координата, м. */
+export const MAX_SUPPORTED_COORDINATE = 1e100
+
+export function isSupportedNumber(value: number): boolean {
+  return Number.isFinite(value) && Math.abs(value) <= MAX_SUPPORTED_COORDINATE
+}
+
 export function isFinitePoint(point: Vec2): boolean {
   return Number.isFinite(point.x) && Number.isFinite(point.y)
+}
+
+export function isSupportedPoint(point: Vec2): boolean {
+  return isSupportedNumber(point.x) && isSupportedNumber(point.y)
+}
+
+export function isSupportedBounds(bounds: MapBounds): boolean {
+  if (
+    !isSupportedNumber(bounds.x) ||
+    !isSupportedNumber(bounds.y) ||
+    !isSupportedNumber(bounds.width) ||
+    !isSupportedNumber(bounds.height) ||
+    !(bounds.width > 0) ||
+    !(bounds.height > 0)
+  ) {
+    return false
+  }
+  return (
+    isSupportedNumber(bounds.x + bounds.width) &&
+    isSupportedNumber(bounds.y + bounds.height)
+  )
 }
 
 const exactDoubleBuffer = new ArrayBuffer(8)
@@ -56,7 +84,7 @@ function exactOrientationSign(a: Vec2, b: Vec2, c: Vec2): number {
 
 /** Знак ориентира (b − a) × (c − a); при близкой к нулю величине уточняется точно. */
 export function orientationSign(a: Vec2, b: Vec2, c: Vec2): number {
-  if (!isFinitePoint(a) || !isFinitePoint(b) || !isFinitePoint(c)) {
+  if (!isSupportedPoint(a) || !isSupportedPoint(b) || !isSupportedPoint(c)) {
     return Number.NaN
   }
   const dx1 = b.x - a.x
@@ -80,11 +108,13 @@ export function orientationSign(a: Vec2, b: Vec2, c: Vec2): number {
 }
 
 export function distanceBetweenPoints(a: Vec2, b: Vec2): number {
-  return Math.hypot(a.x - b.x, a.y - b.y)
+  if (!isSupportedPoint(a) || !isSupportedPoint(b)) return Number.NaN
+  const result = Math.hypot(a.x - b.x, a.y - b.y)
+  return Number.isFinite(result) ? result : Number.NaN
 }
 
 export function distancePointToSegment(point: Vec2, start: Vec2, end: Vec2): number {
-  if (!isFinitePoint(point) || !isFinitePoint(start) || !isFinitePoint(end)) {
+  if (!isSupportedPoint(point) || !isSupportedPoint(start) || !isSupportedPoint(end)) {
     return Number.NaN
   }
   const dx = end.x - start.x
@@ -122,10 +152,10 @@ export function segmentsIntersectExactly(
   bEnd: Vec2,
 ): boolean {
   if (
-    !isFinitePoint(aStart) ||
-    !isFinitePoint(aEnd) ||
-    !isFinitePoint(bStart) ||
-    !isFinitePoint(bEnd)
+    !isSupportedPoint(aStart) ||
+    !isSupportedPoint(aEnd) ||
+    !isSupportedPoint(bStart) ||
+    !isSupportedPoint(bEnd)
   ) {
     return false
   }
@@ -175,10 +205,10 @@ export function distanceBetweenSegments(
   bEnd: Vec2,
 ): number {
   if (
-    !isFinitePoint(aStart) ||
-    !isFinitePoint(aEnd) ||
-    !isFinitePoint(bStart) ||
-    !isFinitePoint(bEnd)
+    !isSupportedPoint(aStart) ||
+    !isSupportedPoint(aEnd) ||
+    !isSupportedPoint(bStart) ||
+    !isSupportedPoint(bEnd)
   ) {
     return Number.NaN
   }
@@ -204,15 +234,17 @@ export function segmentsIntersect(
   bEnd: Vec2,
   tolerance = GEOMETRY_EPSILON,
 ): boolean {
-  if (segmentsIntersectExactly(aStart, aEnd, bStart, bEnd)) return true
   if (
-    !isFinitePoint(aStart) ||
-    !isFinitePoint(aEnd) ||
-    !isFinitePoint(bStart) ||
-    !isFinitePoint(bEnd)
+    !Number.isFinite(tolerance) ||
+    tolerance < 0 ||
+    !isSupportedPoint(aStart) ||
+    !isSupportedPoint(aEnd) ||
+    !isSupportedPoint(bStart) ||
+    !isSupportedPoint(bEnd)
   ) {
     return false
   }
+  if (segmentsIntersectExactly(aStart, aEnd, bStart, bEnd)) return true
   const distance = endpointDistanceBetweenNonIntersectingSegments(
     aStart,
     aEnd,
@@ -259,13 +291,11 @@ function matchesVerticesSnapshot(
 
 function rawClosedEdges(vertices: readonly Vec2[]): GeometrySegment[] {
   const edges: GeometrySegment[] = []
-  if (vertices.length < 2) return edges
+  if (vertices.length < 2 || !vertices.every(isSupportedPoint)) return edges
   for (let index = 0; index < vertices.length; index += 1) {
     const start = vertices[index]!
     const end = vertices[(index + 1) % vertices.length]!
     if (start.x === end.x && start.y === end.y) continue
-    if (!Number.isFinite(start.x) || !Number.isFinite(start.y)) continue
-    if (!Number.isFinite(end.x) || !Number.isFinite(end.y)) continue
     edges.push({ start, end })
   }
   return edges
@@ -414,7 +444,13 @@ export function isPointInFilledSegments(
   segments: readonly GeometrySegment[],
   tolerance = GEOMETRY_EPSILON,
 ): boolean {
-  if (segments.length === 0) return false
+  if (
+    !isSupportedPoint(point) ||
+    !Number.isFinite(tolerance) ||
+    segments.length === 0
+  ) {
+    return false
+  }
   if (isPointOnBoundarySegments(point, segments, tolerance)) return true
   let inside = false
   for (const segment of segments) {
@@ -441,6 +477,13 @@ export function isPointOnPolygonBoundary(
   vertices: readonly Vec2[],
   tolerance = GEOMETRY_EPSILON,
 ): boolean {
+  if (
+    !isSupportedPoint(point) ||
+    !Number.isFinite(tolerance) ||
+    !vertices.every(isSupportedPoint)
+  ) {
+    return false
+  }
   return isPointOnBoundarySegments(point, getNormalizedPolygonSegments(vertices), tolerance)
 }
 
@@ -449,6 +492,13 @@ export function isPointOnPolyline(
   vertices: readonly Vec2[],
   tolerance = GEOMETRY_EPSILON,
 ): boolean {
+  if (
+    !isSupportedPoint(point) ||
+    !Number.isFinite(tolerance) ||
+    !vertices.every(isSupportedPoint)
+  ) {
+    return false
+  }
   for (let index = 0; index < vertices.length - 1; index += 1) {
     const start = vertices[index]!
     const end = vertices[index + 1]!
@@ -463,7 +513,14 @@ export function isPointInPolygon(
   vertices: readonly Vec2[],
   tolerance = GEOMETRY_EPSILON,
 ): boolean {
-  if (vertices.length < 3) return false
+  if (
+    vertices.length < 3 ||
+    !isSupportedPoint(point) ||
+    !Number.isFinite(tolerance) ||
+    !vertices.every(isSupportedPoint)
+  ) {
+    return false
+  }
   const segments = getNormalizedPolygonSegments(vertices)
   if (segments.length === 0) return false
   if (isPointOnBoundarySegments(point, segments, tolerance)) return false
@@ -480,7 +537,14 @@ export function isPointInFilledPolygon(
   vertices: readonly Vec2[],
   tolerance = GEOMETRY_EPSILON,
 ): boolean {
-  if (vertices.length < 3) return false
+  if (
+    vertices.length < 3 ||
+    !isSupportedPoint(point) ||
+    !Number.isFinite(tolerance) ||
+    !vertices.every(isSupportedPoint)
+  ) {
+    return false
+  }
   return isPointInFilledSegments(point, getNormalizedPolygonSegments(vertices), tolerance)
 }
 
@@ -489,6 +553,7 @@ export function distancePointToPolyline(
   vertices: readonly Vec2[],
   closed = false,
 ): number {
+  if (!isSupportedPoint(point) || !vertices.every(isSupportedPoint)) return Number.NaN
   if (closed) {
     return distancePointToSegments(point, getNormalizedPolygonSegments(vertices))
   }
@@ -505,11 +570,18 @@ export function distancePointToPolyline(
 
 /** Расстояние до ближайшей границы карты; вне прямоугольника значение отрицательное. */
 export function boundsClearance(bounds: MapBounds, point: Vec2): number {
+  if (!isSupportedBounds(bounds) || !isSupportedPoint(point)) return Number.NaN
   const minX = bounds.x
   const minY = bounds.y
   const maxX = bounds.x + bounds.width
   const maxY = bounds.y + bounds.height
-  return Math.min(point.x - minX, maxX - point.x, point.y - minY, maxY - point.y)
+  const clearance = Math.min(
+    point.x - minX,
+    maxX - point.x,
+    point.y - minY,
+    maxY - point.y,
+  )
+  return Number.isFinite(clearance) ? clearance : Number.NaN
 }
 
 /** Точка находится строго внутри прямоугольника с заданным запасом до границ. */
@@ -518,5 +590,7 @@ export function isPointInsideBounds(
   point: Vec2,
   clearance = 0,
 ): boolean {
-  return isFinitePoint(point) && boundsClearance(bounds, point) > clearance
+  if (!Number.isFinite(clearance)) return false
+  const value = boundsClearance(bounds, point)
+  return Number.isFinite(value) && value > clearance
 }

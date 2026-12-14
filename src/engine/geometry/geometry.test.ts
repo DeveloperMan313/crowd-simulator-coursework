@@ -649,6 +649,103 @@ describe('радиус диска, границы и траектория', () =
     expect(checkPath(map, { x: 3, y: 17 }, { x: 17, y: 17 }, 2).reason).toBe('OBSTACLE')
   })
 
+  it('отклоняет переполнение границ и неподдерживаемые координаты', () => {
+    const hugeBounds = makeMap({
+      bounds: { x: 1.1e308, y: -5e307, width: 7e307, height: 1e308 },
+    })
+    const hugeValidation = validateMapGeometry(hugeBounds)
+    expect(hugeValidation.valid).toBe(false)
+    expect(hugeValidation.issues.map((issue) => issue.code)).toContain('INVALID_BOUNDS')
+    expect(checkPosition(hugeBounds, { x: 1.7e308, y: 0 }, 2e307)).toMatchObject({
+      allowed: false,
+      reason: 'UNSUPPORTED_COORDINATES',
+    })
+
+    const overflowingSum = makeMap()
+    overflowingSum.bounds = { x: 6e99, y: 0, width: 6e99, height: 1 }
+    expect(validateMapGeometry(overflowingSum).issues[0]?.code).toBe('INVALID_BOUNDS')
+    expect(checkPosition(overflowingSum, { x: 5e99, y: 0.5 }).reason).toBe(
+      'UNSUPPORTED_COORDINATES',
+    )
+
+    const hugeWall = {
+      id: 'huge-wall',
+      name: 'Огромная стена',
+      closed: false,
+      vertices: [
+        { x: 5e199, y: 1e199 },
+        { x: 5e199, y: 9e199 },
+      ],
+    }
+    const hugeWallMap = makeMap({
+      bounds: { x: 0, y: 0, width: 1e200, height: 1e200 },
+      obstacles: [hugeWall],
+      points: [
+        { id: 'wall-door', name: 'Дверь', position: { x: 5e199, y: 5e199 } },
+      ],
+    })
+    expect(validateMapGeometry(hugeWallMap).valid).toBe(false)
+    expect(checkPath(hugeWallMap, { x: 2e199, y: 5e199 }, { x: 8e199, y: 5e199 })).toMatchObject({
+      allowed: false,
+      reason: 'UNSUPPORTED_COORDINATES',
+    })
+    expect(validateMapGeometry(makeMap({ bounds: hugeWallMap.bounds, obstacles: [hugeWall] })).valid).toBe(
+      false,
+    )
+    expect(
+      Number.isNaN(
+        distancePointToSegment(
+          { x: 5e199, y: 5e199 },
+          hugeWall.vertices[0]!,
+          hugeWall.vertices[1]!,
+        ),
+      ),
+    ).toBe(true)
+    expect(
+      Number.isNaN(
+        distanceBetweenSegments(
+          { x: 2e199, y: 5e199 },
+          { x: 8e199, y: 5e199 },
+          hugeWall.vertices[0]!,
+          hugeWall.vertices[1]!,
+        ),
+      ),
+    ).toBe(true)
+
+    const supportedHuge = makeMap({
+      bounds: { x: 0, y: 0, width: 1e99, height: 1e99 },
+    })
+    expect(validateMapGeometry(supportedHuge).valid).toBe(true)
+    expect(isPositionAllowed(supportedHuge, { x: 5e98, y: 5e98 }, 1e97)).toBe(true)
+  })
+
+  it('не пропускает путь и точку при нечисловых данных препятствия', () => {
+    const map = makeMap()
+    map.obstacles.push({
+      id: 'nan-wall',
+      name: '',
+      closed: false,
+      vertices: [
+        { x: Number.NaN, y: 0 },
+        { x: 1, y: 1 },
+      ],
+    })
+
+    expect(checkPosition(map, { x: 5, y: 5 })).toMatchObject({
+      allowed: false,
+      reason: 'UNSUPPORTED_COORDINATES',
+      obstacleId: 'nan-wall',
+    })
+    expect(checkPath(map, { x: 5, y: 5 }, { x: 6, y: 6 })).toMatchObject({
+      allowed: false,
+      reason: 'UNSUPPORTED_COORDINATES',
+      obstacleId: 'nan-wall',
+    })
+    expect(validateMapGeometry(map).issues.some((issue) => issue.code === 'INVALID_OBSTACLE')).toBe(
+      true,
+    )
+  })
+
   it('запрещает нулевой путь на стене и некорректный радиус', () => {
     const map = makeMap({
       obstacles: [
