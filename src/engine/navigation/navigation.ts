@@ -55,6 +55,7 @@ export type NavigationQueryReason =
   | FlowFieldUnreachableReason
   | 'position_blocked'
   | 'route_not_found'
+  | 'no_local_anchor'
   | 'agent_too_small_for_common_approach'
 
 export interface NavigationDirectionSample {
@@ -337,6 +338,88 @@ function sampleFieldUnavailable(
   return NAVIGATION_SAMPLE_OK
 }
 
+interface LocalRecoveryAnchor {
+  readonly anchorCell: number
+  readonly directionX: number
+  readonly directionY: number
+}
+
+function findLocalRecoveryAnchor(
+  context: SampleContext,
+  field: FlowField,
+  x: number,
+  y: number,
+  agentRadiusM: number,
+): LocalRecoveryAnchor | null {
+  if (field.status !== 'ready' || !field.directions) return null
+  const { grid, geometry } = context
+  const commonRadius = grid.radiusM
+  if (agentRadiusM >= commonRadius) return null
+  const position = { x, y }
+  if (!geometry.pointAllowed(position, agentRadiusM)) return null
+  const containing = scalarCellIndex(grid, x, y)
+  if (containing < 0) return null
+  const baseRow = Math.floor(containing / grid.columns)
+  const baseColumn = containing - baseRow * grid.columns
+  const localMaxDistance =
+    commonRadius -
+    agentRadiusM +
+    grid.cellSizeM * Math.SQRT2 +
+    GEOMETRY_EPSILON
+  const maxRing = Math.min(
+    8,
+    Math.max(2, Math.ceil(localMaxDistance / grid.cellSizeM) + 1),
+  )
+  const minRow = Math.max(0, baseRow - maxRing)
+  const maxRow = Math.min(grid.rows - 1, baseRow + maxRing)
+  const minColumn = Math.max(0, baseColumn - maxRing)
+  const maxColumn = Math.min(grid.columns - 1, baseColumn + maxRing)
+  const directions = field.directions
+  const candidates: {
+    anchorCell: number
+    centerX: number
+    centerY: number
+    distance: number
+  }[] = []
+  let hasUnreachableLocalCell = false
+  for (let row = minRow; row <= maxRow; row += 1) {
+    const centerY = cellCenterY(grid, row)
+    for (let column = minColumn; column <= maxColumn; column += 1) {
+      const index = row * grid.columns + column
+      if (grid.weights[index]! <= 0) continue
+      const centerX = cellCenterX(grid, column)
+      const distance = Math.hypot(centerX - x, centerY - y)
+      if (distance > localMaxDistance + 1e-9) continue
+      if (directions[index] === FLOW_DIRECTION_NONE) {
+        hasUnreachableLocalCell = true
+        continue
+      }
+      candidates.push({
+        anchorCell: index,
+        centerX,
+        centerY,
+        distance,
+      })
+    }
+  }
+  // Не перепрыгиваем в достижимую часть поля через узкий коридор или стену:
+  // рядом есть допустимая, но недостижимая ячейка общего поля.
+  if (hasUnreachableLocalCell) return null
+  candidates.sort((left, right) => left.distance - right.distance)
+  for (const candidate of candidates) {
+    const center = { x: candidate.centerX, y: candidate.centerY }
+    if (!geometry.isSegmentClear(position, center, agentRadiusM)) continue
+    const direction = directionToPoint(x, y, center)
+    if (direction.length === 0) continue
+    return {
+      anchorCell: candidate.anchorCell,
+      directionX: direction.x,
+      directionY: direction.y,
+    }
+  }
+  return null
+}
+
 interface WeightedNode {
   readonly column: number
   readonly row: number
@@ -415,6 +498,7 @@ function sampleDirty(
   field: FlowField,
   x: number,
   y: number,
+  agentRadiusM: number,
   output: NavigationDirectionBuffer,
   outputIndex: number,
   offset: number,
@@ -426,6 +510,18 @@ function sampleDirty(
   writeZeroDirection(output, outputIndex)
   if (cellIndices) cellIndices[offset] = scalarCellIndex(grid, x, y)
   if (!geometry.pointAllowed(position, radius)) {
+    const recovery = findLocalRecoveryAnchor(
+      context,
+      field,
+      x,
+      y,
+      agentRadiusM,
+    )
+    if (recovery) {
+      output[outputIndex] = recovery.directionX
+      output[outputIndex + 1] = recovery.directionY
+      return NAVIGATION_SAMPLE_OK
+    }
     return NAVIGATION_SAMPLE_UNREACHABLE
   }
 
@@ -600,6 +696,19 @@ function sampleCore(
   const { grid, geometry } = context
   const radius = grid.radiusM
   if (!insideBoundsForRadius(grid, x, y, radius)) {
+    const recovery = findLocalRecoveryAnchor(
+      context,
+      field,
+      x,
+      y,
+      agentRadiusM,
+    )
+    if (recovery) {
+      if (cellIndices) cellIndices[offset] = scalarCellIndex(grid, x, y)
+      output[outputIndex] = recovery.directionX
+      output[outputIndex + 1] = recovery.directionY
+      return NAVIGATION_SAMPLE_OK
+    }
     if (cellIndices) cellIndices[offset] = -1
     return NAVIGATION_SAMPLE_UNREACHABLE
   }
@@ -679,6 +788,7 @@ function sampleCore(
       field,
       x,
       y,
+      agentRadiusM,
       output,
       outputIndex,
       offset,
@@ -758,6 +868,7 @@ function sampleCore(
     field,
     x,
     y,
+    agentRadiusM,
     output,
     outputIndex,
     offset,
@@ -808,16 +919,27 @@ function sampleUnreachableReason(
   context: SampleContext,
   field: FlowField,
   position: Vec2,
+  agentRadiusM: number,
 ): NavigationQueryReason {
   if (field.status !== 'ready' || !field.directions) {
     return field.unreachableReason ?? 'route_not_found'
   }
   if (
     !isSupportedPoint(position) ||
-    !insideBoundsForRadius(context.grid, position.x, position.y, context.grid.radiusM) ||
-    !context.geometry.pointAllowed(position, context.grid.radiusM)
+    !context.geometry.pointAllowed(position, agentRadiusM)
   ) {
     return 'position_blocked'
+  }
+  if (
+    !insideBoundsForRadius(
+      context.grid,
+      position.x,
+      position.y,
+      context.grid.radiusM,
+    ) ||
+    !context.geometry.pointAllowed(position, context.grid.radiusM)
+  ) {
+    return 'no_local_anchor'
   }
   return 'route_not_found'
 }
@@ -1096,7 +1218,12 @@ class NavigationSystemImpl implements NavigationSystem {
       direction: { x: 0, y: 0 },
       cellIndex: SCRATCH_CELL[0]!,
       atGoal: false,
-      reason: sampleUnreachableReason(this.context, handle.field, position),
+      reason: sampleUnreachableReason(
+        this.context,
+        handle.field,
+        position,
+        agentRadiusM,
+      ),
     }
   }
 
@@ -1143,9 +1270,6 @@ class NavigationSystemImpl implements NavigationSystem {
         reason: null,
       }
     }
-    if (!this.geometry.pointAllowed(startPosition, radius)) {
-      return unreachable('position_blocked')
-    }
 
     let target: Vec2 | null = null
     if (field.status === 'ready' && field.approachPoint) {
@@ -1165,44 +1289,66 @@ class NavigationSystemImpl implements NavigationSystem {
       return unreachable(field.unreachableReason ?? 'route_not_found')
     }
 
-    const targetDistance = Math.hypot(
-      target.x - startPosition.x,
-      target.y - startPosition.y,
-    )
-    if (targetDistance <= 1e-9) {
-      return {
-        goalPointId,
-        status: 'ok',
-        points: [clonePoint(startPosition)],
-        lengthM: 0,
-        direct: true,
-        reason: null,
-      }
-    }
-    if (this.geometry.isSegmentClear(startPosition, target, radius)) {
-      const points = [clonePoint(startPosition), clonePoint(target)]
-      return {
-        goalPointId,
-        status: 'ok',
-        points,
-        lengthM: targetDistance,
-        direct: true,
-        reason: null,
-      }
-    }
-    if (field.status !== 'ready' || !field.directions) {
-      return unreachable(field.unreachableReason ?? 'route_not_found')
-    }
-
-    const directions = field.directions
-    const startAnchor = findAnchorCell(
-      this.grid,
-      this.geometry,
+    const commonStartAllowed = this.geometry.pointAllowed(
       startPosition,
       radius,
-      (index) => directions[index] !== FLOW_DIRECTION_NONE,
     )
-    if (startAnchor < 0) return unreachable('route_not_found')
+    let startAnchor = -1
+    if (!commonStartAllowed) {
+      if (!this.geometry.pointAllowed(startPosition, agentRadiusM)) {
+        return unreachable('position_blocked')
+      }
+      if (field.status !== 'ready' || !field.directions) {
+        return unreachable(field.unreachableReason ?? 'position_blocked')
+      }
+      const recovery = findLocalRecoveryAnchor(
+        this.context,
+        field,
+        startPosition.x,
+        startPosition.y,
+        agentRadiusM,
+      )
+      if (!recovery) return unreachable('no_local_anchor')
+      startAnchor = recovery.anchorCell
+    } else {
+      const targetDistance = Math.hypot(
+        target.x - startPosition.x,
+        target.y - startPosition.y,
+      )
+      if (targetDistance <= 1e-9) {
+        return {
+          goalPointId,
+          status: 'ok',
+          points: [clonePoint(startPosition)],
+          lengthM: 0,
+          direct: true,
+          reason: null,
+        }
+      }
+      if (this.geometry.isSegmentClear(startPosition, target, radius)) {
+        const points = [clonePoint(startPosition), clonePoint(target)]
+        return {
+          goalPointId,
+          status: 'ok',
+          points,
+          lengthM: targetDistance,
+          direct: true,
+          reason: null,
+        }
+      }
+      if (field.status !== 'ready' || !field.directions) {
+        return unreachable(field.unreachableReason ?? 'route_not_found')
+      }
+      const directions = field.directions
+      startAnchor = findAnchorCell(
+        this.grid,
+        this.geometry,
+        startPosition,
+        radius,
+        (index) => directions[index] !== FLOW_DIRECTION_NONE,
+      )
+      if (startAnchor < 0) return unreachable('route_not_found')
+    }
     const cellPath = traceCellPath(
       this,
       field,
