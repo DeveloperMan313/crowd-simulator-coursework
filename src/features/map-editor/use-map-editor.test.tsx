@@ -146,6 +146,62 @@ describe('подключение редактора карт к Zustand и MapCa
     expect(useEditorStore.getState().maps.dirty).toBe(false)
   })
 
+  it('undo к сохранённому снимку с иным порядком ключей снимает dirty', async () => {
+    const map = makeMap()
+    const reordered: MapEntity = {
+      points: map.points,
+      obstacles: map.obstacles,
+      bounds: map.bounds,
+      name: map.name,
+      id: map.id,
+    }
+    useEditorStore.getState().openMapDraft(reordered)
+    const { result } = renderHook(() => useMapEditor({ attachKeyboard: false }))
+    const editor = result.current
+
+    act(() => {
+      editor.updatePointName('point-start', 'Saved A')
+    })
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const saving = useEditorStore.getState().saveMapDraft({
+      saveMap: async (submitted) => {
+        await gate
+        return MapSchema.parse(submitted)
+      },
+    })
+    act(() => {
+      editor.updatePointName('point-start', 'Unsaved B')
+    })
+    await act(async () => {
+      release()
+      expect((await saving).status).toBe('saved')
+    })
+    expect(editor.map?.points[0]?.name).toBe('Unsaved B')
+    expect(editor.hasUnsavedChanges).toBe(true)
+
+    act(() => {
+      expect(editor.undo()).toBe(true)
+    })
+    expect(editor.map?.points[0]?.name).toBe('Saved A')
+    expect(useEditorStore.getState().maps.draft).toEqual(
+      useEditorStore.getState().maps.original,
+    )
+    expect(Object.keys(editor.map!)).not.toEqual(
+      Object.keys(useEditorStore.getState().maps.original!),
+    )
+    expect(useEditorStore.getState().maps.dirty).toBe(false)
+    expect(editor.hasUnsavedChanges).toBe(false)
+
+    act(() => {
+      expect(editor.redo()).toBe(true)
+    })
+    expect(editor.map?.points[0]?.name).toBe('Unsaved B')
+    expect(editor.hasUnsavedChanges).toBe(true)
+  })
+
   it('явное повторное открытие того же содержимого начинает свежий сеанс', async () => {
     useEditorStore.getState().openMapDraft(makeMap())
     const { result } = renderHook(() => useMapEditor({ attachKeyboard: false }))

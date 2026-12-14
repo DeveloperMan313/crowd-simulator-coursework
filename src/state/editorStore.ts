@@ -130,6 +130,22 @@ function cloneValue<T>(value: T): T {
   return structuredClone(value)
 }
 
+/** Сериализация для сравнения черновика без зависимости от порядка ключей. */
+function semanticJson(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map(semanticJson).join(',')}]`
+  }
+  if (value !== null && typeof value === 'object') {
+    const record = value as Record<string, unknown>
+    const entries = Object.keys(record)
+      .filter((key) => record[key] !== undefined)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${semanticJson(record[key])}`)
+    return `{${entries.join(',')}}`
+  }
+  return JSON.stringify(value) ?? 'undefined'
+}
+
 function emptySlot<T>(): DraftSlot<T> {
   return { original: null, draft: null, dirty: false }
 }
@@ -145,7 +161,7 @@ function updateSlot<T>(slot: DraftSlot<T>, updater: (draft: T) => T): DraftSlot<
   }
   const candidate = updater(cloneValue(slot.draft))
   const dirty =
-    slot.original === null || JSON.stringify(slot.original) !== JSON.stringify(candidate)
+    slot.original === null || semanticJson(slot.original) !== semanticJson(candidate)
   return { ...slot, draft: candidate, dirty }
 }
 
@@ -158,13 +174,13 @@ function applySavedSlot<T>(
   if (slot.draft === null) {
     return { original: savedCopy, draft: null, dirty: false }
   }
-  if (JSON.stringify(slot.draft) === submittedDraftJson) {
+  if (semanticJson(slot.draft) === submittedDraftJson) {
     return { original: savedCopy, draft: cloneValue(savedCopy), dirty: false }
   }
   return {
     original: savedCopy,
     draft: slot.draft,
-    dirty: JSON.stringify(slot.draft) !== JSON.stringify(savedCopy),
+    dirty: semanticJson(slot.draft) !== semanticJson(savedCopy),
   }
 }
 
@@ -217,7 +233,7 @@ export const useEditorStore = create<EditorState>()((set, get) => ({
     if (!parsed.success) {
       return { status: 'invalid', issues: formatZodIssues(parsed.error) }
     }
-    const submittedDraftJson = JSON.stringify(draft)
+    const submittedDraftJson = semanticJson(draft)
     const submitted = cloneValue(parsed.data)
     const tracker = draftTrackers.maps
     const { generation, seq } = beginDraftSave('maps')
@@ -267,7 +283,7 @@ export const useEditorStore = create<EditorState>()((set, get) => ({
     if (!parsed.success) {
       return { status: 'invalid', issues: formatZodIssues(parsed.error) }
     }
-    const submittedDraftJson = JSON.stringify(draft)
+    const submittedDraftJson = semanticJson(draft)
     const submitted = cloneValue(parsed.data)
     const tracker = draftTrackers.groups
     const { generation, seq } = beginDraftSave('groups')
@@ -317,7 +333,7 @@ export const useEditorStore = create<EditorState>()((set, get) => ({
     if (!parsed.success) {
       return { status: 'invalid', issues: formatZodIssues(parsed.error) }
     }
-    const submittedDraftJson = JSON.stringify(draft)
+    const submittedDraftJson = semanticJson(draft)
     const submitted = cloneValue(parsed.data)
     const tracker = draftTrackers.schedules
     const { generation, seq } = beginDraftSave('schedules')
