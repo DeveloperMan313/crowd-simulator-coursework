@@ -56,6 +56,7 @@ export class SpatialHashGrid {
 
   private agentCapacity = 0
   private stagingCapacity = 0
+  private rebuilding = false
   private countValue = 0
   private activeCountValue = 0
   private positionX = new Float64Array(0)
@@ -127,8 +128,28 @@ export class SpatialHashGrid {
    * Перестраивает индекс по снимку SoA-координат `0..count-1`.
    * Неактивные агенты исключаются; их координаты не проверяются.
    * Массивы переиспользуются, пока хватает ёмкости.
+   * Повторный вход в `rebuild` того же экземпляра запрещён.
    */
   rebuild(
+    count: number,
+    x: ArrayLike<number>,
+    y: ArrayLike<number>,
+    activeMask?: SpatialActiveMask | null,
+  ): void {
+    if (this.rebuilding) {
+      throw new Error(
+        'Повторный вход в rebuild того же пространственного индекса не поддерживается',
+      )
+    }
+    this.rebuilding = true
+    try {
+      this.rebuildInternal(count, x, y, activeMask)
+    } finally {
+      this.rebuilding = false
+    }
+  }
+
+  private rebuildInternal(
     count: number,
     x: ArrayLike<number>,
     y: ArrayLike<number>,

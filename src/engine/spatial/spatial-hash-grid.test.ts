@@ -670,6 +670,118 @@ describe('SpatialHashGrid: перестроение и ошибки', () => {
     ])
   })
 
+  it('запрещает вложенный rebuild того же экземпляра и не портит внешний снимок', () => {
+    const grid = new SpatialHashGrid({
+      bounds: { x: -4.3, y: -1.25, width: 10.1, height: 8.7 },
+      cellSizeM: 2,
+    })
+    grid.rebuild(2, [1, 2], [1, 1])
+    let nestedError: unknown
+    let nestedCalls = 0
+    const xs: ArrayLike<number> = {
+      length: 2,
+      0: 5,
+      get 1() {
+        nestedCalls += 1
+        try {
+          grid.rebuild(2, [8, 9], [1, 1])
+        } catch (error) {
+          nestedError = error
+        }
+        return 6
+      },
+    }
+
+    expect(() => grid.rebuild(2, xs, [1, 1])).not.toThrow()
+    expect(nestedCalls).toBe(1)
+    expect(nestedError).toBeInstanceOf(Error)
+    expect((nestedError as Error).message).toMatch(/Повторный вход в rebuild/)
+    expect(grid.agentCount).toBe(2)
+    expect(grid.activeAgentCount).toBe(2)
+    expect(collectCircle(grid, 0, 0, 20).map((neighbor) => neighbor.index).sort()).toEqual([
+      0, 1,
+    ])
+    expect(collectNeighbors(grid, 0, 20)).toEqual([
+      { index: 1, deltaX: 1, deltaY: 0, distanceSquared: 1 },
+    ])
+
+    // После выхода флаг сбрасывается, обычный rebuild снова работает.
+    grid.rebuild(2, [8, 9], [1, 1])
+    expect(collectCircle(grid, 8, 1, 0).map((neighbor) => neighbor.index)).toEqual([0])
+    expect(collectCircle(grid, 9, 1, 0).map((neighbor) => neighbor.index)).toEqual([1])
+  })
+
+  it('сохраняет старый снимок при неперехваченной ошибке вложенного rebuild', () => {
+    const grid = new SpatialHashGrid({
+      bounds: { x: -4.3, y: -1.25, width: 10.1, height: 8.7 },
+      cellSizeM: 2,
+    })
+    grid.rebuild(2, [1, 2], [1, 1])
+    const beforeCircle = collectCircle(grid, 0, 0, 20)
+    const beforeNeighbors = collectNeighbors(grid, 0, 20)
+
+    const xs: ArrayLike<number> = {
+      length: 2,
+      0: 5,
+      get 1() {
+        grid.rebuild(2, [8, 9], [1, 1])
+        return 6
+      },
+    }
+    expect(() => grid.rebuild(2, xs, [1, 1])).toThrow(/Повторный вход в rebuild/)
+    expect(grid.agentCount).toBe(2)
+    expect(grid.activeAgentCount).toBe(2)
+    expect(collectCircle(grid, 0, 0, 20)).toEqual(beforeCircle)
+    expect(collectNeighbors(grid, 0, 20)).toEqual(beforeNeighbors)
+
+    grid.rebuild(2, [8, 9], [1, 1])
+    expect(grid.agentCount).toBe(2)
+    expect(grid.activeAgentCount).toBe(2)
+    expect(collectCircle(grid, 8, 1, 0).map((neighbor) => neighbor.index)).toEqual([0])
+    expect(collectCircle(grid, 9, 1, 0).map((neighbor) => neighbor.index)).toEqual([1])
+  })
+
+  it('разрешает вложенный rebuild другого экземпляра', () => {
+    const firstGrid = new SpatialHashGrid({
+      bounds: { x: -4.3, y: -1.25, width: 10.1, height: 8.7 },
+      cellSizeM: 2,
+    })
+    const secondGrid = new SpatialHashGrid({
+      bounds: { x: -4.3, y: -1.25, width: 10.1, height: 8.7 },
+      cellSizeM: 2,
+    })
+    const xs: ArrayLike<number> = {
+      length: 2,
+      0: 5,
+      get 1() {
+        secondGrid.rebuild(2, [8, 9], [1, 1])
+        return 6
+      },
+    }
+
+    firstGrid.rebuild(2, xs, [1, 1])
+    expect(firstGrid.activeAgentCount).toBe(2)
+    expect(secondGrid.activeAgentCount).toBe(2)
+    expect(
+      collectCircle(firstGrid, 0, 0, 20).map((neighbor) => neighbor.index).sort(),
+    ).toEqual([0, 1])
+    expect(
+      collectCircle(secondGrid, 0, 0, 20).map((neighbor) => neighbor.index).sort(),
+    ).toEqual([0, 1])
+    expect(
+      collectCircle(firstGrid, 5, 1, 0).map((neighbor) => neighbor.index),
+    ).toEqual([0])
+    expect(
+      collectCircle(firstGrid, 6, 1, 0).map((neighbor) => neighbor.index),
+    ).toEqual([1])
+    expect(
+      collectCircle(secondGrid, 8, 1, 0).map((neighbor) => neighbor.index),
+    ).toEqual([0])
+    expect(
+      collectCircle(secondGrid, 9, 1, 0).map((neighbor) => neighbor.index),
+    ).toEqual([1])
+  })
+
   it('проверяет аргументы перестроения и запросов', () => {
     const grid = new SpatialHashGrid({
       bounds: { x: 0, y: 0, width: 10, height: 10 },
