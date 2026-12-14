@@ -21,6 +21,24 @@ const ALIGNMENT_FAST_PATH_MARGIN = 1e-10
 /** Компенсация округления double при вычислении угла ровно у границы. */
 const ANGLE_ROUNDING_GUARD = 8 * Number.EPSILON
 const MAX_ARRAY_LENGTH = 0x7fffffff
+const TWO_PI = 2 * Math.PI
+
+/**
+ * Детерминированный угол направления от агента с меньшим индексом к агенту
+ * с большим индексом при совпадающих центрах. Зависит только от пары
+ * индексов, поэтому одинаков между шагами и запусками и не создаёт дрейфа.
+ * Для обратного порядка пары направление берётся с противоположным знаком.
+ */
+function coincidentPairAngle(first: number, second: number): number {
+  const low = first < second ? first : second
+  const high = first < second ? second : first
+  let hash = Math.imul(low + 1, 0x9e3779b1)
+  hash ^= Math.imul(high + 1, 0x85ebca6b)
+  hash = Math.imul(hash ^ (hash >>> 16), 0x7feb352d)
+  hash = Math.imul(hash ^ (hash >>> 15), 0x846ca68b)
+  hash = (hash ^ (hash >>> 16)) >>> 0
+  return (hash / 0x100000000) * TWO_PI
+}
 
 export interface PhysicsOptions {
   readonly neighborRadiusM?: number
@@ -397,12 +415,11 @@ export class PhysicsWorld {
         if (distance > 0) {
           awayX = -deltaX / distance
           awayY = -deltaY / distance
-        } else if (selfIndex < neighborIndex) {
-          awayX = -1
-          awayY = 0
         } else {
-          awayX = 1
-          awayY = 0
+          const angle = coincidentPairAngle(selfIndex, neighborIndex)
+          const sign = selfIndex < neighborIndex ? -1 : 1
+          awayX = sign * Math.cos(angle)
+          awayY = sign * Math.sin(angle)
         }
         const falloff = 1 - distance / neighborRadiusM
         if (falloff > 0) {
@@ -592,8 +609,9 @@ export class PhysicsWorld {
             normalX = deltaX / distance
             normalY = deltaY / distance
           } else {
-            normalX = 1
-            normalY = 0
+            const angle = coincidentPairAngle(pairFirst, neighborIndex)
+            normalX = Math.cos(angle)
+            normalY = Math.sin(angle)
           }
           const halfPenetration = (targetDistance - distance) * 0.5
           correctionX[pairFirst] =

@@ -520,10 +520,29 @@ describe('separation и разрешение пересечений', () => {
       noNav.directionY,
       0.01,
     )
-    expect(coincidentWorld.state.vx[0]).toBeCloseTo(-1, 9)
-    expect(coincidentWorld.state.vx[1]).toBeCloseTo(1, 9)
-    expect(coincidentWorld.state.vy[0]).toBeCloseTo(0, 12)
-    expect(coincidentWorld.state.vy[1]).toBeCloseTo(0, 12)
+    const vx0 = coincidentWorld.state.vx[0]!
+    const vy0 = coincidentWorld.state.vy[0]!
+    expect(Math.hypot(vx0, vy0)).toBeCloseTo(1, 9)
+    expect(coincidentWorld.state.vx[1]).toBeCloseTo(-vx0, 12)
+    expect(coincidentWorld.state.vy[1]).toBeCloseTo(-vy0, 12)
+    // Совпадающие центры расходятся детерминированно в 2D, а не по оси X.
+    expect(Math.abs(vx0)).toBeGreaterThan(0.1)
+    expect(Math.abs(vy0)).toBeGreaterThan(0.1)
+
+    const repeatedWorld = createWorld(
+      [
+        { x: 5, y: 5, maxSpeed: 1, acceleration: 1000 },
+        { x: 5, y: 5, maxSpeed: 1, acceleration: 1000 },
+      ],
+      { separationWeight: 1, followWeight: 0 },
+    )
+    stepWorld(
+      repeatedWorld,
+      noNav.directionX,
+      noNav.directionY,
+      0.01,
+    )
+    expect(snapshot(repeatedWorld)).toEqual(snapshot(coincidentWorld))
 
     const noSeparationWorld = createWorld(
       [
@@ -586,12 +605,18 @@ describe('separation и разрешение пересечений', () => {
     stepWorld(second, noNav2.directionX, noNav2.directionY, 0.1)
     const firstState = snapshot(first)
     expect(firstState).toEqual(snapshot(second))
-    expect(firstState.x[0]).toBeCloseTo(4.81, 10)
-    expect(firstState.x[1]).toBeCloseTo(5.19, 10)
-    expect(firstState.y[0]).toBe(5)
-    expect(firstState.y[1]).toBe(5)
+    expect(firstState.x[0]! + firstState.x[1]!).toBeCloseTo(10, 10)
+    expect(firstState.y[0]! + firstState.y[1]!).toBeCloseTo(10, 10)
+    const deltaX = firstState.x[1]! - firstState.x[0]!
+    const deltaY = firstState.y[1]! - firstState.y[0]!
+    expect(Math.hypot(deltaX, deltaY)).toBeCloseTo(0.38, 10)
+    // Направление коррекции в 2D и антисимметрично для пары.
+    expect(Math.abs(deltaX)).toBeGreaterThan(0.1)
+    expect(Math.abs(deltaY)).toBeGreaterThan(0.1)
     expect(firstState.vx[0]).toBe(0)
     expect(firstState.vx[1]).toBe(0)
+    expect(firstState.vy[0]).toBe(0)
+    expect(firstState.vy[1]).toBe(0)
   })
 
   it('не пропускает коррекцию пересечений сквозь стену и оставляет допустимый остаточный нахлёст', () => {
