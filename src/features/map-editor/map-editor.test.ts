@@ -678,6 +678,42 @@ describe('перенос: финальная позиция, потеря зах
     expect(editor.map?.points[0]?.position).toEqual({ x: 5, y: 5 })
   })
 
+  it('простой клик по дробной точке не двигает её и не создаёт undo', () => {
+    const map = makeMap()
+    map.points[1]!.position = { x: 20.25, y: 20.375 }
+    const harness = createHarness(map)
+    const editor = createMapEditor(harness.binding)
+    expect(editor.snapToGrid).toBe(true)
+
+    click(editor, { x: 20.25, y: 20.375 })
+    expect(editor.dragging?.target).toEqual({ kind: 'point', pointId: 'point-room' })
+    editor.toolHandlers.onPointerUp?.(
+      pointerEvent({ x: 20.25, y: 20.375 }),
+    )
+
+    expect(editor.selection).toEqual({ kind: 'point', pointId: 'point-room' })
+    expect(editor.map?.points[1]?.position).toEqual({ x: 20.25, y: 20.375 })
+    expect(editor.dragging).toBeNull()
+    expect(editor.canUndo).toBe(false)
+    expect(editor.dirty).toBe(false)
+    expect(editor.snapToGrid).toBe(true)
+  })
+
+  it('применяет финальные координаты pointerup, если перенос сдвинулся без move', () => {
+    const harness = createHarness(makeMap())
+    const editor = createMapEditor(harness.binding)
+
+    click(editor, { x: 5, y: 5 })
+    editor.toolHandlers.onPointerUp?.(
+      pointerEvent({ x: 7.4, y: 8.6 }),
+    )
+    expect(editor.map?.points[0]?.position).toEqual({ x: 7, y: 9 })
+    expect(editor.dragging).toBeNull()
+    expect(editor.canUndo).toBe(true)
+    expect(editor.undo()).toBe(true)
+    expect(editor.map?.points[0]?.position).toEqual({ x: 5, y: 5 })
+  })
+
   it('завершает перенос при hover без нажатой кнопки и не двигает объект', () => {
     const harness = createHarness(makeMap())
     const editor = createMapEditor(harness.binding)

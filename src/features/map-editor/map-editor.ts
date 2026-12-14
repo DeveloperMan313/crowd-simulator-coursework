@@ -82,6 +82,8 @@ interface DragSession {
   target: MapEditorDragTarget
   pointerId: number | null
   grabOffset: Vec2
+  pointerStartWorld: Vec2
+  moved: boolean
   /** Временный снимок только для группировки перетаскивания и отмены. */
   startMap: MapEntity
 }
@@ -783,6 +785,8 @@ export class MapEditorController {
       target: { ...target },
       pointerId: options.pointerId ?? null,
       grabOffset: { x: anchor.x - pointerWorld.x, y: anchor.y - pointerWorld.y },
+      pointerStartWorld: { x: pointerWorld.x, y: pointerWorld.y },
+      moved: false,
       startMap: cloneMap(map),
     }
     this.currentSelection = selection
@@ -801,6 +805,7 @@ export class MapEditorController {
     if (!drag || !isFinitePoint(pointerWorld)) return false
     const current = this.binding.getMap()
     if (!current) return false
+    drag.moved = true
 
     const rawTarget = {
       x: pointerWorld.x + drag.grabOffset.x,
@@ -1426,7 +1431,11 @@ export class MapEditorController {
     if (!drag) return
     if (drag.pointerId !== null && drag.pointerId !== event.pointerId) return
     if (event.button !== 0) return
-    this.updateDrag(event.world, { shiftKey: event.shiftKey })
+    const moved =
+      drag.moved || !samePoint(event.world, drag.pointerStartWorld)
+    if (moved) {
+      this.updateDrag(event.world, { shiftKey: event.shiftKey })
+    }
     this.endDrag()
   }
 
