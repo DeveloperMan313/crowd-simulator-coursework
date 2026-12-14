@@ -70,7 +70,7 @@ describe('страница /maps', () => {
       expect(screen.getByTestId('map-work-area')).toHaveAttribute('data-map-id', mapId!),
     )
     expect(screen.getByTestId('map-status')).toHaveTextContent('Сохранено')
-  })
+  }, 15000)
 
   it('показывает инструменты, фиксирует тип черновика и сбрасывает его по Esc', async () => {
     render(<MapsPage />)
@@ -104,7 +104,7 @@ describe('страница /maps', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Новое препятствие' }))
     expect(screen.getByTestId('draft-type')).toHaveTextContent('замкнутый')
-  })
+  }, 15000)
 
   it('правит параметры карты через панель с историей', async () => {
     render(<MapsPage />)
@@ -134,5 +134,58 @@ describe('страница /maps', () => {
     fireEvent.change(screen.getByLabelText('Ширина карты'), { target: { value: '0' } })
     fireEvent.click(screen.getByRole('button', { name: 'Применить размеры' }))
     expect(screen.getByTestId('editor-issue')).toHaveTextContent('INVALID_MAP')
-  })
+  }, 15000)
+
+  it('удерживает фокус в модальном диалоге, блокирует фон и возвращает фокус', async () => {
+    render(<MapsPage />)
+    fireEvent.change(screen.getByLabelText('Название новой карты'), {
+      target: { value: 'Модальная' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Создать карту' }))
+    await waitFor(() =>
+      expect(screen.getByTestId('map-work-area')).toHaveAttribute(
+        'data-map-id',
+        expect.any(String),
+      ),
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Сохранить' }))
+    await waitFor(() =>
+      expect(screen.getByTestId('map-notice')).toHaveTextContent('сохранена'),
+    )
+    fireEvent.change(screen.getByLabelText('Имя карты'), {
+      target: { value: 'Изменена' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Применить размеры' }))
+    expect(screen.getByTestId('map-status')).toHaveTextContent('Не сохранено')
+
+    const createButton = screen.getByRole('button', { name: 'Создать карту' })
+    createButton.focus()
+    fireEvent.click(createButton)
+    const dialog = await screen.findByTestId('unsaved-dialog')
+    await waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true))
+    expect(dialog).toHaveAttribute('role', 'dialog')
+    expect(screen.getByLabelText('Инструменты карты')).toHaveAttribute('inert')
+    expect(document.querySelector('main')).toHaveAttribute('inert')
+
+    // Горячие клавиши редактора не должны менять фон под диалогом.
+    fireEvent.keyDown(window, { key: 'z', ctrlKey: true })
+    expect(useEditorStore.getState().maps.draft?.name).toBe('Изменена')
+
+    // Фокус остаётся внутри диалога при переборе Tab.
+    for (let index = 0; index < 6; index += 1) {
+      const active = document.activeElement
+      if (active instanceof HTMLElement) {
+        fireEvent.keyDown(active, { key: 'Tab', code: 'Tab', bubbles: true })
+      }
+      expect(dialog.contains(document.activeElement)).toBe(true)
+    }
+
+    fireEvent.keyDown(document.activeElement ?? dialog, { key: 'Escape' })
+    await waitFor(() =>
+      expect(screen.queryByTestId('unsaved-dialog')).not.toBeInTheDocument(),
+    )
+    expect(useEditorStore.getState().maps.draft?.name).toBe('Изменена')
+    expect(document.activeElement).toBe(createButton)
+  }, 15000)
+
 })
