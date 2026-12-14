@@ -5,6 +5,11 @@ import {
   type ZoneAnalyticsSummary,
 } from '@/engine/analytics'
 import { SimulationRecorder } from '@/engine/recording'
+import { buildFlowFieldViewSnapshot } from '@/engine/flow-field-view/snapshot'
+import type {
+  FlowFieldViewField,
+  FlowFieldViewSnapshot,
+} from '@/engine/flow-field-view/types'
 import type { AnalyticsEntity } from '@/models/analytics'
 import type {
   AppliedSimulationSettings,
@@ -302,6 +307,62 @@ export class SimulationRun {
     this.recordingFinalizePromise = promise
     void promise.catch(() => undefined)
     return promise
+  }
+
+  /**
+   * Собирает компактный снимок фактически рассчитанных полей направлений.
+   * Направления копируются в пределах бюджета и не отсоединяют буферы навигации.
+   */
+  createFlowFieldViewSnapshot(
+    runId: string,
+    budgetBytes?: number,
+  ): FlowFieldViewSnapshot {
+    const navigation = this.navigation
+    if (!navigation) {
+      throw new Error('Навигация ещё не подготовлена')
+    }
+    const metadataList = navigation.listFlowFieldMetadata()
+    return buildFlowFieldViewSnapshot({
+      runId,
+      map: this.launch.map,
+      grid: navigation.getFlowFieldGrid(),
+      fields: metadataList.map((metadata) => ({
+        metadata,
+        copyDirections: () =>
+          navigation.copyFlowFieldDirections(metadata.goalPointId),
+      })),
+      ...(budgetBytes !== undefined ? { budgetBytes } : {}),
+    })
+  }
+
+  /** Возвращает метаданные и копию направлений выбранного рассчитанного поля. */
+  getFlowFieldViewField(goalPointId: string): FlowFieldViewField | null {
+    const navigation = this.navigation
+    if (!navigation) {
+      throw new Error('Навигация ещё не подготовлена')
+    }
+    const metadata = navigation.getFlowFieldMetadata(goalPointId)
+    if (!metadata) return null
+    if (metadata.status !== 'ready') {
+      return {
+        ...metadata,
+        directionsStatus: 'unreachable',
+        directions: null,
+      }
+    }
+    const directions = navigation.copyFlowFieldDirections(goalPointId)
+    if (!directions) {
+      return {
+        ...metadata,
+        directionsStatus: 'deferred',
+        directions: null,
+      }
+    }
+    return {
+      ...metadata,
+      directionsStatus: 'included',
+      directions,
+    }
   }
 
   get analyticsModelTimeMs(): number | null {

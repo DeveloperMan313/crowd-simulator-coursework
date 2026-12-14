@@ -2,9 +2,14 @@ import type { Vec2 } from '@/models/common'
 import type { MapEntity } from '@/models/map'
 import {
   createNavigationPreparation,
+  type FlowField,
   type NavigationProgress,
   type NavigationSystem,
 } from '@/engine/navigation'
+import type {
+  FlowFieldViewFieldMetadata,
+  FlowFieldViewGrid,
+} from '@/engine/flow-field-view/types'
 import {
   PhysicsWorld,
   sampleNavigationDirections,
@@ -43,7 +48,30 @@ export interface SimulationNavigationAdapter {
     startPosition: Vec2,
     agentRadiusM?: number,
   ): number | null
+  /** Метаданные и копии направлений рассчитанных полей без доступа к буферам движка. */
+  getFlowFieldGrid(): FlowFieldViewGrid
+  listFlowFieldMetadata(): readonly FlowFieldViewFieldMetadata[]
+  getFlowFieldMetadata(goalPointId: string): FlowFieldViewFieldMetadata | null
+  copyFlowFieldDirections(goalPointId: string): Uint8Array | null
   resetCounters(): void
+}
+
+function flowFieldMetadataFromField(
+  field: FlowField,
+): FlowFieldViewFieldMetadata {
+  return {
+    goalPointId: field.goalPointId,
+    goalPosition: { x: field.goalPosition.x, y: field.goalPosition.y },
+    status: field.status,
+    unreachableReason: field.unreachableReason,
+    anchorCellIndex: field.anchorCellIndex,
+    approachPoint: field.approachPoint
+      ? { x: field.approachPoint.x, y: field.approachPoint.y }
+      : null,
+    approachDistanceM: field.approachDistanceM,
+    reachableCellCount: field.reachableCellCount,
+    directionsBytes: field.directions?.byteLength ?? 0,
+  }
 }
 
 class NavigationSystemAdapter implements SimulationNavigationAdapter {
@@ -116,6 +144,44 @@ class NavigationSystemAdapter implements SimulationNavigationAdapter {
       return this.system.getRouteLength(goalPointId, point)
     }
     return this.system.getRouteLength(goalPointId, point, agentRadiusM)
+  }
+
+  getFlowFieldGrid(): FlowFieldViewGrid {
+    const grid = this.system.grid
+    return {
+      bounds: {
+        x: grid.bounds.x,
+        y: grid.bounds.y,
+        width: grid.bounds.width,
+        height: grid.bounds.height,
+      },
+      cellSizeM: grid.cellSizeM,
+      columns: grid.columns,
+      rows: grid.rows,
+      cellCount: grid.cellCount,
+      radiusM: grid.radiusM,
+    }
+  }
+
+  listFlowFieldMetadata(): readonly FlowFieldViewFieldMetadata[] {
+    const result: FlowFieldViewFieldMetadata[] = []
+    for (const field of this.system.fields.values()) {
+      result.push(flowFieldMetadataFromField(field))
+    }
+    return result
+  }
+
+  getFlowFieldMetadata(
+    goalPointId: string,
+  ): FlowFieldViewFieldMetadata | null {
+    const field = this.system.fields.get(goalPointId)
+    return field ? flowFieldMetadataFromField(field) : null
+  }
+
+  copyFlowFieldDirections(goalPointId: string): Uint8Array | null {
+    const field = this.system.fields.get(goalPointId)
+    if (!field || field.status !== 'ready' || !field.directions) return null
+    return field.directions.slice()
   }
 
   resetCounters(): void {
