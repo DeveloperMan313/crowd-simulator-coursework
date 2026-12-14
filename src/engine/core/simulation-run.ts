@@ -291,7 +291,7 @@ export class SimulationRun {
     const recorder = this.recorder
     const promise = (async () => {
       try {
-        return await recorder.finalize(this.captureStateSnapshot())
+        return await recorder.finalize(this.captureRecordingState())
       } catch (error) {
         if (this.recordingVersion === token) {
           this.recordingError = errorMessage(error)
@@ -389,7 +389,7 @@ export class SimulationRun {
   private recordInitialSnapshot(): void {
     if (this.recordingError !== null) return
     try {
-      this.recorder.recordInitialSnapshot(this.captureStateSnapshot())
+      this.recorder.recordInitialSnapshot(this.captureRecordingState())
     } catch (error) {
       this.recordingError = errorMessage(error)
     }
@@ -407,7 +407,7 @@ export class SimulationRun {
     if (this.recordingError !== null) return
     try {
       this.recorder.observeStep(observation, () =>
-        this.captureStateSnapshot(),
+        this.captureRecordingState(),
       )
     } catch (error) {
       this.recordingError = errorMessage(error)
@@ -524,6 +524,12 @@ export class SimulationRun {
   }
 
   captureStateSnapshot(): SimulationStateSnapshot {
+    return this.buildStateSnapshot(true)
+  }
+
+  private buildStateSnapshot(
+    includeSelectedAgent: boolean,
+  ): SimulationStateSnapshot {
     const schedule = this.schedule
     const physics = this.physics
     const navigation = this.navigation
@@ -553,7 +559,9 @@ export class SimulationRun {
       entryQueueLength: rooms.getQueuedEntryAgentIds(point.id).length,
       exitQueueLength: rooms.getQueuedExitAgentIds(point.id).length,
     }))
-    const selectedAgent = this.buildSelectedAgentDetails()
+    const selectedAgent = includeSelectedAgent
+      ? this.buildSelectedAgentDetails()
+      : null
     return {
       step: this.stepCount,
       modelTimeMs: this.modelTimeMs,
@@ -570,6 +578,10 @@ export class SimulationRun {
       unreachableGoalIds: [...navigation.unreachableGoalIds],
       selectedAgent,
     }
+  }
+
+  private captureRecordingState(): SimulationStateSnapshot {
+    return this.buildStateSnapshot(false)
   }
 
   private initializeRuntime(): void {

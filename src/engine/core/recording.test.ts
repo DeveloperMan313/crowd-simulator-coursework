@@ -96,15 +96,15 @@ describe('запись .crowdrec в SimulationRun', () => {
         ],
         settings: { stepFrequencyHz: 10, seed: 11 },
       }),
-      recordingIntervalSeconds: 0.2,
+      recordingIntervalSeconds: 0.5,
     }
     const result = createSimulationLaunchSnapshot(input)
     expect(result.ok).toBe(true)
     if (!result.ok) return
-    expect(result.snapshot.recordingIntervalSeconds).toBe(0.2)
+    expect(result.snapshot.recordingIntervalSeconds).toBe(0.5)
     const run = new SimulationRun(result.snapshot)
     prepareRun(run)
-    expect(run.recordingIntervalSeconds).toBe(0.2)
+    expect(run.recordingIntervalSeconds).toBe(0.5)
     expect(run.recordingSnapshotCount).toBe(1)
     expect(run.isRecordingFinalized).toBe(false)
 
@@ -112,7 +112,7 @@ describe('запись .crowdrec в SimulationRun', () => {
     const pausedBytes = await run.exportRecording()
     const pauseRecording = await readCrowdrec(pausedBytes)
     expect(pauseRecording.finalized).toBe(false)
-    expect(pauseRecording.intervalSeconds).toBe(0.2)
+    expect(pauseRecording.intervalSeconds).toBe(0.5)
     expect(pauseRecording.snapshotCount).toBeGreaterThan(2)
     expect(pauseRecording.metadata.launch.renderEnabled).toBe(false)
     const first = await pauseRecording.getSnapshot(0)
@@ -151,7 +151,9 @@ describe('запись .crowdrec в SimulationRun', () => {
     const last = await finalRecording.getSnapshot(
       finalRecording.snapshotCount - 1,
     )
-    expect(last.kind).toBe('final')
+    // Последний интервальный снимок пришёлся ровно на 3.5 с; финализация
+    // с тем же временем не дублирует его (см. контракт SimulationRecorder).
+    expect(last.kind).toBe('interval')
     expect(last.modelTimeMs).toBe(
       tryParseLocalDateTime(PERIOD.start)! + 3500,
     )
