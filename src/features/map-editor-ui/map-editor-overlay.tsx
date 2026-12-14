@@ -1,7 +1,7 @@
 import type { CSSProperties } from 'react'
 import type { Vec2 } from '@/models/common'
 import type { MapEditorController } from '@/features/map-editor'
-import { measureDraft, measureObstacle } from '@/features/map-editor'
+import { measureDraft, measureObstacle, previewPointOnGrid } from '@/features/map-editor'
 import { worldToScreen } from '@/renderer/camera'
 import type { MapCanvasViewChange } from '@/renderer/map-canvas'
 
@@ -9,6 +9,7 @@ interface MapEditorOverlayProps {
   editor: MapEditorController
   view: MapCanvasViewChange | null
   cursorWorld: Vec2 | null
+  shiftKey?: boolean
 }
 
 const COLORS = {
@@ -41,7 +42,7 @@ function labelStyle(fontSize: number): CSSProperties {
   }
 }
 
-export function MapEditorOverlay({ editor, view, cursorWorld }: MapEditorOverlayProps) {
+export function MapEditorOverlay({ editor, view, cursorWorld, shiftKey = false }: MapEditorOverlayProps) {
   if (!view) return null
   const map = editor.map
   if (!map) return null
@@ -67,14 +68,22 @@ export function MapEditorOverlay({ editor, view, cursorWorld }: MapEditorOverlay
   const draftScreenVertices = draft
     ? draft.vertices.map((vertex) => toScreen(vertex))
     : []
-  const cursorScreen = cursorWorld ? toScreen(cursorWorld) : null
+  const previewWorld = cursorWorld
+    ? previewPointOnGrid(cursorWorld, {
+        snapEnabled: editor.snapToGrid,
+        shiftKey,
+        stepMeters: editor.gridStepMeters,
+        origin: { x: map.bounds.x, y: map.bounds.y },
+      })
+    : null
+  const cursorScreen = previewWorld ? toScreen(previewWorld) : null
   const draftPreviewScreen =
-    draft && cursorWorld && draft.vertices.length > 0
+    draft && previewWorld && draft.vertices.length > 0
       ? [...draftScreenVertices, cursorScreen!]
       : draftScreenVertices
   const draftMeasurement =
     draft && mode === 'create-obstacle'
-      ? measureDraft(draft, cursorWorld)
+      ? measureDraft(draft, previewWorld)
       : null
 
   const selectedObstacleScreen = selectedObstacle
@@ -292,6 +301,7 @@ export function MapEditorOverlay({ editor, view, cursorWorld }: MapEditorOverlay
               stroke={COLORS.selection}
               strokeWidth={1.5}
               strokeDasharray="3 2"
+              data-testid="overlay-draft-preview-point"
             />
           )}
           {draftMeasurement && (
@@ -310,7 +320,11 @@ export function MapEditorOverlay({ editor, view, cursorWorld }: MapEditorOverlay
       )}
 
       {mode === 'create-point' && cursorScreen && (
-        <g data-testid="overlay-point-preview">
+        <g
+          data-testid="overlay-point-preview"
+          data-world-x={previewWorld?.x}
+          data-world-y={previewWorld?.y}
+        >
           <line
             x1={cursorScreen.x - 8}
             y1={cursorScreen.y}

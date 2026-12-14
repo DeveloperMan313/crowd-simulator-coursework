@@ -24,6 +24,12 @@ const POINT_STROKE_PIXELS = 1.5
 const POINT_STROKE_ALPHA = 0.9
 const CULL_MARGIN_PIXELS = 4
 
+export interface MapSceneGridOptions {
+  stepMeters: number
+  originX: number
+  originY: number
+}
+
 export function chooseGridStep(zoom: number): number {
   if (!Number.isFinite(zoom) || zoom <= 0) return 1
   const targetWorld = GRID_TARGET_PIXELS / zoom
@@ -85,6 +91,7 @@ export class MapScene {
   private lastPalette: CanvasPalette | null = null
   private lastCamera: CameraState | null = null
   private lastViewport: CanvasViewport | null = null
+  private lastGridKey = ''
   private dirty = true
 
   constructor() {
@@ -105,13 +112,19 @@ export class MapScene {
     camera: CameraState,
     viewport: CanvasViewport,
     palette: CanvasPalette,
+    grid?: MapSceneGridOptions | null,
   ): void {
+    const gridKey =
+      grid && Number.isFinite(grid.stepMeters) && grid.stepMeters > 0
+        ? `${grid.stepMeters}:${grid.originX}:${grid.originY}`
+        : ''
     if (
       !this.dirty &&
       this.lastMap === map &&
       this.lastPalette === palette &&
       this.lastCamera &&
       this.lastViewport &&
+      this.lastGridKey === gridKey &&
       camerasEqual(this.lastCamera, camera) &&
       this.lastViewport.cssWidth === viewport.cssWidth &&
       this.lastViewport.cssHeight === viewport.cssHeight &&
@@ -125,6 +138,7 @@ export class MapScene {
     this.lastPalette = palette
     this.lastCamera = { center: { ...camera.center }, zoom: camera.zoom }
     this.lastViewport = { ...viewport }
+    this.lastGridKey = gridKey
 
     // Локальное начало совпадает с центром камеры: все координаты,
     // передаваемые в PixiJS (Float32), остаются небольшими даже при
@@ -135,7 +149,7 @@ export class MapScene {
     this.layer.scale.set(camera.zoom)
 
     const visibleBounds = viewportLocalBounds(camera, viewport)
-    this.drawGrid(map, camera, visibleBounds, originX, originY, palette)
+    this.drawGrid(map, camera, visibleBounds, originX, originY, palette, grid)
     this.drawBoundary(map, camera, visibleBounds, originX, originY, palette)
     this.drawObstacles(map, camera, visibleBounds, originX, originY, palette)
     this.drawPoints(map, camera, visibleBounds, originX, originY, palette)
@@ -152,6 +166,7 @@ export class MapScene {
     originX: number,
     originY: number,
     palette: CanvasPalette,
+    grid?: MapSceneGridOptions | null,
   ): void {
     const graphics = this.gridGraphics
     graphics.clear()
@@ -170,18 +185,28 @@ export class MapScene {
       drawBounds = clipped
     }
 
-    const step = chooseGridStep(camera.zoom)
+    const customGrid =
+      grid &&
+      Number.isFinite(grid.stepMeters) &&
+      grid.stepMeters > 0 &&
+      Number.isFinite(grid.originX) &&
+      Number.isFinite(grid.originY)
+        ? grid
+        : null
+    const step = customGrid ? customGrid.stepMeters : chooseGridStep(camera.zoom)
+    const gridOriginX = customGrid ? customGrid.originX : 0
+    const gridOriginY = customGrid ? customGrid.originY : 0
     const columns = gridLineCoordinates(
       drawBounds.minX,
       drawBounds.maxX,
-      originX,
+      originX - gridOriginX,
       step,
       GRID_MAX_LINES_PER_AXIS,
     )
     const rows = gridLineCoordinates(
       drawBounds.minY,
       drawBounds.maxY,
-      originY,
+      originY - gridOriginY,
       step,
       GRID_MAX_LINES_PER_AXIS,
     )

@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { Application, UPDATE_PRIORITY, type Ticker } from 'pixi.js'
 import { cn } from '@/lib/utils'
+import type { Vec2 } from '@/models/common'
 import type { MapEntity } from '@/models/map'
 import { CameraController, type CanvasToolHandlers } from './camera-controller'
 import type { CameraState, CanvasViewport } from './camera'
-import { MapScene } from './map-scene'
+import { MapScene, type MapSceneGridOptions } from './map-scene'
 import {
   observeThemeChanges,
   palettesEqual,
@@ -18,8 +19,17 @@ export interface MapCanvasViewChange {
   viewport: CanvasViewport
 }
 
+export interface MapCanvasGridOptions {
+  /** Шаг видимой сетки в метрах (может быть кратен шагу привязки). */
+  stepMeters: number
+  origin: Vec2
+}
+
 export interface MapCanvasProps {
   map?: MapEntity | null
+  grid?: MapCanvasGridOptions | null
+  /** При false контроллер камеры и указателя временно отключается. */
+  interactive?: boolean
   className?: string
   ariaLabel?: string
   toolHandlers?: CanvasToolHandlers
@@ -34,6 +44,15 @@ function hasWebGLSupport(): boolean {
   return typeof WebGLRenderingContext !== 'undefined'
 }
 
+function sceneGridOptions(grid: MapCanvasGridOptions | null): MapSceneGridOptions | null {
+  if (!grid) return null
+  return {
+    stepMeters: grid.stepMeters,
+    originX: grid.origin.x,
+    originY: grid.origin.y,
+  }
+}
+
 function applyBackground(app: Application, palette: CanvasPalette): void {
   app.renderer.background.color = rgbaToNumber(palette.background)
   app.renderer.background.alpha = palette.background.a
@@ -41,6 +60,8 @@ function applyBackground(app: Application, palette: CanvasPalette): void {
 
 export function MapCanvas({
   map = null,
+  grid = null,
+  interactive = true,
   className,
   ariaLabel = 'Карта',
   toolHandlers,
@@ -50,12 +71,14 @@ export function MapCanvas({
   const containerRef = useRef<HTMLDivElement>(null)
   const controllerRef = useRef<CameraController | null>(null)
   const mapRef = useRef<MapEntity | null>(map)
+  const gridRef = useRef<MapCanvasGridOptions | null>(grid)
   const toolRef = useRef<CanvasToolHandlers>(toolHandlers ?? {})
   const onControllerChangeRef = useRef(onControllerChange)
   const onViewChangeRef = useRef(onViewChange)
   const [status, setStatus] = useState<CanvasStatus>('loading')
 
   mapRef.current = map
+  gridRef.current = grid
   toolRef.current = toolHandlers ?? {}
   onControllerChangeRef.current = onControllerChange
   onViewChangeRef.current = onViewChange
@@ -165,7 +188,13 @@ export function MapCanvas({
 
           palette = readDocumentCanvasPalette()
           applyBackground(nextApp, palette)
-          scene.render(mapRef.current, controller.camera, controller.viewport, palette)
+          scene.render(
+            mapRef.current,
+            controller.camera,
+            controller.viewport,
+            palette,
+            sceneGridOptions(gridRef.current),
+          )
 
           stopThemeObserver = observeThemeChanges(() => {
             if (disposed || !app || !scene) return
@@ -181,7 +210,13 @@ export function MapCanvas({
               if (disposed || !scene || !palette) return
               const deltaSeconds = Math.min(Math.max(ticker.deltaMS / 1000, 0), 0.1)
               controller.update(deltaSeconds)
-              scene.render(mapRef.current, controller.camera, controller.viewport, palette)
+              scene.render(
+                mapRef.current,
+                controller.camera,
+                controller.viewport,
+                palette,
+                sceneGridOptions(gridRef.current),
+              )
             },
             null,
             UPDATE_PRIORITY.HIGH,
@@ -236,6 +271,16 @@ export function MapCanvas({
   useEffect(() => {
     controllerRef.current?.setToolHandlers(toolHandlers ?? {})
   }, [toolHandlers])
+
+  useEffect(() => {
+    const controller = controllerRef.current
+    if (!controller) return
+    if (!interactive) {
+      controller.detach()
+    } else if (containerRef.current) {
+      controller.attach(containerRef.current)
+    }
+  }, [interactive])
 
   return (
     <div

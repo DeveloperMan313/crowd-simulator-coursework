@@ -60,3 +60,45 @@ describe('слой редактора поверх MapCanvas', () => {
     )
   })
 })
+
+describe('предпросмотр точки на привязанной сетке', () => {
+  it('совпадает с привязкой по шагу и origin и учитывает Shift', () => {
+    let current = makeMap()
+    current.bounds = { ...current.bounds, x: 3, y: 2 }
+    const editor = createMapEditor({
+      getMap: () => current,
+      setMap: (next) => {
+        current = next
+      },
+    })
+    editor.setGridStep(7)
+    editor.startPointTool('Привязанная')
+    const { getByTestId, rerender, unmount } = render(
+      <MapEditorOverlay
+        editor={editor}
+        view={view}
+        cursorWorld={{ x: 31.9, y: 38.9 }}
+      />,
+    )
+    const preview = getByTestId('overlay-point-preview')
+    expect(preview).toHaveAttribute('data-world-x', '31')
+    expect(preview).toHaveAttribute('data-world-y', '37')
+    const circle = preview.querySelector('circle')
+    // (31, 37) при центре (50, 50), масштабе 10 и холсте 800×600 → (210, 170).
+    expect(circle).toHaveAttribute('cx', '210')
+    expect(circle).toHaveAttribute('cy', '170')
+
+    rerender(
+      <MapEditorOverlay
+        editor={editor}
+        view={view}
+        cursorWorld={{ x: 31.9, y: 38.9 }}
+        shiftKey
+      />,
+    )
+    const shifted = getByTestId('overlay-point-preview')
+    expect(shifted).toHaveAttribute('data-world-x', '31.9')
+    expect(shifted).toHaveAttribute('data-world-y', '38.9')
+    unmount()
+  })
+})

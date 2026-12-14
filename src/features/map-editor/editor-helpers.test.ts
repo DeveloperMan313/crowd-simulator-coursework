@@ -5,8 +5,10 @@ import { validateMapForEditing } from './diagnostics'
 import {
   hitToleranceMeters,
   normalizeGridStep,
+  previewPointOnGrid,
   shouldSnapToGrid,
   snapPointToGrid,
+  visibleGridStepMeters,
 } from './grid'
 import { hitTestMap } from './hit-test'
 import {
@@ -27,6 +29,31 @@ describe('привязка к сетке', () => {
     expect(normalizeGridStep(0)).toBe(1)
     expect(normalizeGridStep(Number.NaN)).toBe(1)
     expect(normalizeGridStep(0.25)).toBe(0.25)
+  })
+
+  it('прореживает видимую сетку кратными узлами при плотном масштабе', () => {
+    expect(visibleGridStepMeters(7, 8.29)).toBe(7)
+    expect(visibleGridStepMeters(7, 1)).toBe(14)
+    expect(visibleGridStepMeters(1, 10)).toBe(1)
+    expect(visibleGridStepMeters(1, 3)).toBe(5)
+    expect(visibleGridStepMeters(1, 100)).toBe(1)
+    expect(visibleGridStepMeters(1, 0.05)).toBe(200)
+    expect(previewPointOnGrid({ x: 31.9, y: 38.9 }, {
+      snapEnabled: true,
+      stepMeters: 7,
+      origin: { x: 3, y: 2 },
+    })).toEqual({ x: 31, y: 37 })
+    expect(previewPointOnGrid({ x: 31.9, y: 38.9 }, {
+      snapEnabled: true,
+      shiftKey: true,
+      stepMeters: 7,
+      origin: { x: 3, y: 2 },
+    })).toEqual({ x: 31.9, y: 38.9 })
+    expect(previewPointOnGrid({ x: 31.9, y: 38.9 }, {
+      snapEnabled: false,
+      stepMeters: 7,
+      origin: { x: 3, y: 2 },
+    })).toEqual({ x: 31.9, y: 38.9 })
   })
 
   it('учитывает чекбокс и временный Shift независимо от масштаба', () => {
