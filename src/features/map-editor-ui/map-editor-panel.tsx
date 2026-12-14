@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Separator } from '@/components/ui/separator'
@@ -7,11 +7,13 @@ import { NameSchema } from '@/models/common'
 import { VirtualRoomSchema } from '@/models/map'
 import { visibleGridStepMeters, type MapEditorController } from '@/features/map-editor'
 import type { MapDocumentsController } from './use-map-documents'
+import type { useMapFlowField } from './use-map-flow-field'
 
 interface MapEditorPanelProps {
   editor: MapEditorController
   documents: MapDocumentsController
   inactive?: boolean
+  flowField: Pick<ReturnType<typeof useMapFlowField>, 'checked' | 'unavailableReason' | 'setChecked'>
 }
 
 interface PointFieldErrors {
@@ -67,7 +69,13 @@ function Field({
   )
 }
 
-export function MapEditorPanel({ editor, documents, inactive = false }: MapEditorPanelProps) {
+export function MapEditorPanel({
+  editor,
+  documents,
+  inactive = false,
+  flowField,
+}: MapEditorPanelProps) {
+  const flowFieldHintId = useId()
   const map = editor.map
   const selection = editor.selection
   const selectedPoint =
@@ -783,6 +791,22 @@ export function MapEditorPanel({ editor, documents, inactive = false }: MapEdito
                   {pointErrors.capacity && <p>{pointErrors.capacity}</p>}
                   {pointErrors.throughput && <p>{pointErrors.throughput}</p>}
                 </div>
+              )}
+              <label className="flex items-center gap-2 text-[11px] text-foreground">
+                <input
+                  type="checkbox"
+                  className={cn(checkboxClass, 'disabled:cursor-not-allowed disabled:opacity-50')}
+                  aria-describedby={flowField.unavailableReason ? flowFieldHintId : undefined}
+                  disabled={flowField.unavailableReason !== null}
+                  checked={flowField.unavailableReason === null && flowField.checked}
+                  onChange={(event) => flowField.setChecked(event.target.checked)}
+                />
+                Поле потоков
+              </label>
+              {flowField.unavailableReason && (
+                <p id={flowFieldHintId} className="text-[11px] text-muted-foreground">
+                  {flowField.unavailableReason}
+                </p>
               )}
               <div className="grid grid-cols-2 gap-1.5">
                 <Button type="submit" size="xs" variant="secondary">

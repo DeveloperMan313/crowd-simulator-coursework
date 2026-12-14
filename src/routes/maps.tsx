@@ -5,6 +5,7 @@ import { MapDialogs } from '@/features/map-editor-ui/map-dialogs'
 import { MapEditorOverlay } from '@/features/map-editor-ui/map-editor-overlay'
 import { MapEditorPanel } from '@/features/map-editor-ui/map-editor-panel'
 import { useMapDocuments } from '@/features/map-editor-ui/use-map-documents'
+import { useMapFlowField } from '@/features/map-editor-ui/use-map-flow-field'
 import { screenToWorld } from '@/renderer/camera'
 import type { CanvasToolHandlers } from '@/renderer/camera-controller'
 import { MapCanvas, type MapCanvasViewChange } from '@/renderer/map-canvas'
@@ -102,6 +103,8 @@ export function MapsPage() {
   }, [])
 
   const map = editor.map
+  const selection = editor.selection
+  const flowField = useMapFlowField(map, selection?.kind === 'point' ? selection.pointId : null)
   const cursorWorld = useMemo(() => {
     if (!cursorClient || !view || !mapAreaRef.current) return null
     const rect = mapAreaRef.current.getBoundingClientRect()
@@ -128,7 +131,12 @@ export function MapsPage() {
 
   return (
     <div className="flex h-[calc(100dvh-3.5625rem)] min-h-[32rem] w-full flex-col md:flex-row">
-      <MapEditorPanel editor={editor} documents={documents} inactive={modalOpen} />
+      <MapEditorPanel
+        editor={editor}
+        documents={documents}
+        inactive={modalOpen}
+        flowField={flowField}
+      />
 
       <main
         inert={modalOpen || undefined}
@@ -177,6 +185,7 @@ export function MapsPage() {
             ariaLabel="Рабочая область карты"
             toolHandlers={canvasToolHandlers}
             onViewChange={handleViewChange}
+            createLayer={flowField.createLayer}
           />
         </div>
 

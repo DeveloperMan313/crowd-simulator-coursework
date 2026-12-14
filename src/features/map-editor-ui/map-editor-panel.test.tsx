@@ -1,9 +1,15 @@
 import { fireEvent, render, screen } from '@testing-library/react'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { createMapEditor, type MapEditorController } from '@/features/map-editor'
 import { makeMap } from '@/test/fixtures'
 import { MapEditorPanel } from './map-editor-panel'
 import type { MapDocumentsController } from './use-map-documents'
+
+const unavailableFlowField = {
+  checked: false,
+  unavailableReason: 'Нет актуального поля. Сохраните карту, запустите симуляцию и выберите в ней эту точку-цель.',
+  setChecked: () => {},
+}
 
 function setupEditor(options: { invalidBounds?: boolean } = {}): MapEditorController {
   let current = makeMap()
@@ -49,10 +55,44 @@ function stubDocuments(
 }
 
 describe('панель редактора карт', () => {
+  it('показывает недоступную галочку потока с причиной только для выбранной точки', () => {
+    const editor = setupEditor()
+    const props = { editor, documents: stubDocuments(), flowField: unavailableFlowField }
+    const { rerender } = render(<MapEditorPanel {...props} />)
+    expect(screen.queryByRole('checkbox', { name: 'Поле потоков' })).not.toBeInTheDocument()
+
+    editor.selectPoint('point-start')
+    rerender(<MapEditorPanel {...props} />)
+    const checkbox = screen.getByRole('checkbox', { name: 'Поле потоков' })
+    expect(checkbox).toBeDisabled()
+    expect(checkbox).not.toBeChecked()
+    expect(checkbox).toHaveAccessibleDescription(unavailableFlowField.unavailableReason)
+  })
+
+  it('переключает просмотр поля, не редактируя карту и историю', () => {
+    const editor = setupEditor()
+    editor.selectPoint('point-start')
+    const state = editor.getState()
+    const setChecked = vi.fn()
+    render(
+      <MapEditorPanel
+        editor={editor}
+        documents={stubDocuments()}
+        flowField={{ checked: false, unavailableReason: null, setChecked }}
+      />,
+    )
+
+    const checkbox = screen.getByRole('checkbox', { name: 'Поле потоков' })
+    expect(checkbox).toBeEnabled()
+    fireEvent.click(checkbox)
+    expect(setChecked).toHaveBeenCalledWith(true)
+    expect(editor.getState()).toEqual(state)
+  })
+
   it('валидирует поля точки независимо и не теряет ошибку имени', () => {
     const editor = setupEditor()
     editor.selectPoint('point-start')
-    render(<MapEditorPanel editor={editor} documents={stubDocuments()} />)
+    render(<MapEditorPanel editor={editor} documents={stubDocuments()} flowField={unavailableFlowField} />)
 
     const nameInput = screen.getByLabelText('Название выбранной точки')
     fireEvent.change(nameInput, { target: { value: '' } })
@@ -82,7 +122,7 @@ describe('панель редактора карт', () => {
   it('показывает независимую ошибку параметров помещения', () => {
     const editor = setupEditor()
     editor.selectPoint('point-start')
-    render(<MapEditorPanel editor={editor} documents={stubDocuments()} />)
+    render(<MapEditorPanel editor={editor} documents={stubDocuments()} flowField={unavailableFlowField} />)
 
     fireEvent.change(screen.getByLabelText('Вместимость помещения'), {
       target: { value: '0' },
@@ -99,6 +139,7 @@ describe('панель редактора карт', () => {
       <MapEditorPanel
         editor={editor}
         documents={stubDocuments({ hasUnsavedChanges: true })}
+        flowField={unavailableFlowField}
       />,
     )
     expect(editor.validation?.valid).toBe(false)
@@ -115,7 +156,7 @@ describe('панель редактора карт', () => {
     editor.updateMapProperties({ bounds: { x: 3, y: 2, width: 100, height: 100 } })
     editor.setGridStep(7)
     editor.setViewZoom(8.29)
-    render(<MapEditorPanel editor={editor} documents={stubDocuments()} />)
+    render(<MapEditorPanel editor={editor} documents={stubDocuments()} flowField={unavailableFlowField} />)
     expect(screen.getByTestId('grid-info')).toHaveTextContent(
       'через 7 м от начала (3; 2) м',
     )
