@@ -38,6 +38,19 @@ describe('фильтр расписания', () => {
     expect(evaluateFilterExpression('!false', context)).toBe(true)
   })
 
+  it('сохраняет короткое замыкание && и || и проверяет типы только вычисленных операндов', () => {
+    const context = { year: 2026, month: 5, day: 4, weekday: 1 }
+    expect(evaluateFilterExpression('false && 1', context)).toBe(false)
+    expect(evaluateFilterExpression('true || 1', context)).toBe(true)
+    expect(evaluateFilterExpression('false && (1 / 0 == 0)', context)).toBe(false)
+    expect(evaluateFilterExpression('true || (1 / 0 == 0)', context)).toBe(true)
+    expect(() => evaluateFilterExpression('true && 1', context)).toThrow(FilterExpressionError)
+    expect(() => evaluateFilterExpression('false || 1', context)).toThrow(FilterExpressionError)
+    expect(() => evaluateFilterExpression('false || (1 / 0 == 0)', context)).toThrow(
+      FilterExpressionError,
+    )
+  })
+
   it.each([
     'window.location',
     'globalThis.alert(1)',
@@ -214,6 +227,78 @@ describe('конфликты интервалов расписания', () => {
     const filterDates = listRuleDatesInPeriod(schedule, 'filter', period)
     expect(filterDates).toContain('2026-05-04')
     expect(filterDates).not.toContain('2026-05-03')
+  })
+
+  it('не вычисляет фильтр для интервалов вне окна запуска и учитывает прошлую ночь только при пересечении', () => {
+    const map = makeMap()
+    const groups = [makeGroup()]
+    const filterRecord = makeRecord({
+      id: 'filtered',
+      interval: { start: '09:00', end: '10:00' },
+      rule: { kind: 'filter', expression: '10 / (day - 1) > 1' },
+    })
+
+    const daytime = makeSchedule({
+      experiment: { start: '2026-05-02T08:00', end: '2026-05-02T20:00' },
+      records: [filterRecord],
+    })
+    expect(validateScheduleContext(daytime, { map, groups })).toEqual([])
+
+    const afterEnd = makeSchedule({
+      experiment: { start: '2026-05-01T00:00', end: '2026-05-01T08:00' },
+      records: [filterRecord],
+    })
+    expect(validateScheduleContext(afterEnd, { map, groups })).toEqual([])
+
+    const night = makeSchedule({
+      experiment: { start: '2026-05-02T00:30', end: '2026-05-02T02:00' },
+      records: [
+        makeRecord({
+          id: 'night-filter',
+          interval: { start: '23:30', end: '01:00' },
+          rule: { kind: 'filter', expression: '10 / (day - 1) > 1' },
+        }),
+      ],
+    })
+    const nightDiagnostics = validateScheduleContext(night, { map, groups })
+    expect(nightDiagnostics.map((item) => item.code)).toContain('FILTER_EVALUATION_ERROR')
+  })
+
+  it('корректно учитывает предыдущий день ночной записи на границе 0100 года', () => {
+    const schedule = makeSchedule({
+      experiment: { start: '0100-01-01T00:00', end: '0100-01-02T00:00' },
+      records: [
+        makeRecord({
+          id: 'night-daily',
+          interval: { start: '23:30', end: '01:00' },
+          rule: { kind: 'daily' },
+        }),
+        makeRecord({
+          id: 'boundary-day',
+          interval: { start: '00:30', end: '02:00' },
+          rule: { kind: 'date', date: '0100-01-01' },
+        }),
+      ],
+    })
+
+    const conflicts = findScheduleConflicts(schedule, schedule.experiment)
+    const conflict = conflicts.find((item) => item.code === 'INTERVAL_CONFLICT')
+    expect(conflict).toBeDefined()
+    expect(conflict?.details?.overlapStart).toBe('0100-01-01T00:30')
+    expect(conflict?.details?.overlapEnd).toBe('0100-01-01T01:00')
+  })
+
+  it('возвращает PERIOD_INVALID для некорректного периода вместо исключения', () => {
+    const schedule = makeSchedule()
+    schedule.experiment.start = '2026-02-30T10:00'
+    expect(() =>
+      validateScheduleContext(schedule, { map: makeMap(), groups: [makeGroup()] }),
+    ).not.toThrow()
+    const diagnostics = validateScheduleContext(schedule, {
+      map: makeMap(),
+      groups: [makeGroup()],
+    })
+    expect(diagnostics.map((item) => item.code)).toContain('PERIOD_INVALID')
   })
 
   it('сообщает о конфликте через диагностику с датами пересечения', () => {

@@ -5,6 +5,8 @@ import {
   LocalDateSchema,
   LocalDateTimeSchema,
   LocalTimeSchema,
+  isValidLocalDateTime,
+  isValidLocalTime,
   parseLocalDateTime,
   timeToMinutes,
 } from './time'
@@ -17,7 +19,11 @@ export const ExperimentPeriodSchema = z
     end: LocalDateTimeSchema,
   })
   .superRefine((period, ctx) => {
-    if (parseLocalDateTime(period.start) >= parseLocalDateTime(period.end)) {
+    if (
+      isValidLocalDateTime(period.start) &&
+      isValidLocalDateTime(period.end) &&
+      parseLocalDateTime(period.start) >= parseLocalDateTime(period.end)
+    ) {
       ctx.addIssue({
         code: 'custom',
         path: ['end'],
@@ -98,7 +104,11 @@ export const TimeWindowSchema = z
     end: LocalTimeSchema,
   })
   .superRefine((interval, ctx) => {
-    if (timeToMinutes(interval.start) === timeToMinutes(interval.end)) {
+    if (
+      isValidLocalTime(interval.start) &&
+      isValidLocalTime(interval.end) &&
+      timeToMinutes(interval.start) === timeToMinutes(interval.end)
+    ) {
       ctx.addIssue({
         code: 'custom',
         path: ['end'],

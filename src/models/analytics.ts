@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import { FiniteNumberSchema, IdSchema, NameSchema, NonNegativeNumberSchema, PositiveNumberSchema } from './common'
 import { ExperimentPeriodSchema } from './schedule'
-import { LocalDateTimeSchema, parseLocalDateTime } from './time'
+import { LocalDateTimeSchema, isValidLocalDateTime, parseLocalDateTime } from './time'
 import { addDuplicateIdIssues } from './common'
 
 export const ZoneRectSchema = z.strictObject({
@@ -17,7 +17,11 @@ export const ObservationWindowSchema = z
     to: LocalDateTimeSchema,
   })
   .superRefine((window, ctx) => {
-    if (parseLocalDateTime(window.from) >= parseLocalDateTime(window.to)) {
+    if (
+      isValidLocalDateTime(window.from) &&
+      isValidLocalDateTime(window.to) &&
+      parseLocalDateTime(window.from) >= parseLocalDateTime(window.to)
+    ) {
       ctx.addIssue({
         code: 'custom',
         path: ['to'],
@@ -40,13 +44,38 @@ export const ZoneMetricsSchema = z.strictObject({
   averageSpeedMps: NonNegativeNumberSchema,
 })
 
-export const AnalyticsZoneSchema = z.strictObject({
-  id: IdSchema,
-  name: NameSchema,
-  rect: ZoneRectSchema,
-  observationWindow: ObservationWindowSchema,
-  metrics: ZoneMetricsSchema,
-})
+export const AnalyticsZoneSchema = z
+  .strictObject({
+    id: IdSchema,
+    name: NameSchema,
+    rect: ZoneRectSchema,
+    observationWindow: ObservationWindowSchema,
+    metrics: ZoneMetricsSchema,
+  })
+  .superRefine((zone, ctx) => {
+    const { metrics } = zone
+    if (metrics.completedVisits !== metrics.completedVisitDurationsS.length) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['metrics', 'completedVisitDurationsS'],
+        message: 'Число длительностей завершённых посещений должно совпадать с completedVisits',
+      })
+    }
+    if (metrics.completedVisits > metrics.entrances) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['metrics', 'completedVisits'],
+        message: 'Завершённых посещений не может быть больше числа входов',
+      })
+    }
+    if (metrics.completedVisits > metrics.exits) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['metrics', 'completedVisits'],
+        message: 'Завершённых посещений не может быть больше числа выходов',
+      })
+    }
+  })
 
 export const AnalyticsSchema = z
   .strictObject({

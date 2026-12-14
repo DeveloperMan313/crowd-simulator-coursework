@@ -19,6 +19,72 @@ export const LocalDateTimeSchema = z
   .string()
   .refine(isValidLocalDateTime, 'Ожидается корректная дата и время в формате ГГГГ-ММ-ДДTЧЧ:ММ')
 
+export interface LocalDateParts {
+  year: number
+  month: number
+  day: number
+}
+
+function pad2(value: number): string {
+  return String(value).padStart(2, '0')
+}
+
+function formatYear(year: number): string {
+  if (year >= 0 && year <= 9999) return String(year).padStart(4, '0')
+  const sign = year < 0 ? '-' : '+'
+  return `${sign}${String(Math.abs(year)).padStart(6, '0')}`
+}
+
+function isLeapYear(year: number): boolean {
+  return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0)
+}
+
+function daysInMonth(year: number, month: number): number {
+  if (month === 2) return isLeapYear(year) ? 29 : 28
+  if ([4, 6, 9, 11].includes(month)) return 30
+  return 31
+}
+
+/** Дни от 1970-01-01 по проспективному григорианскому календарю без часового пояса. */
+function daysFromCivil(year: number, month: number, day: number): number {
+  const adjustedYear = year - (month <= 2 ? 1 : 0)
+  const era = Math.floor(adjustedYear / 400)
+  const yearOfEra = adjustedYear - era * 400
+  const shiftedMonth = month + (month > 2 ? -3 : 9)
+  const dayOfYear = Math.floor((153 * shiftedMonth + 2) / 5) + day - 1
+  const dayOfEra =
+    yearOfEra * 365 +
+    Math.floor(yearOfEra / 4) -
+    Math.floor(yearOfEra / 100) +
+    dayOfYear
+  return era * 146097 + dayOfEra - 719468
+}
+
+function civilFromDays(epochDay: number): LocalDateParts {
+  const shifted = epochDay + 719468
+  const era = Math.floor(shifted / 146097)
+  const dayOfEra = shifted - era * 146097
+  const yearOfEra = Math.floor(
+    (dayOfEra -
+      Math.floor(dayOfEra / 1460) +
+      Math.floor(dayOfEra / 36524) -
+      Math.floor(dayOfEra / 146096)) /
+      365,
+  )
+  let year = yearOfEra + era * 400
+  const dayOfYear =
+    dayOfEra - (365 * yearOfEra + Math.floor(yearOfEra / 4) - Math.floor(yearOfEra / 100))
+  const shiftedMonth = Math.floor((5 * dayOfYear + 2) / 153)
+  const day = dayOfYear - Math.floor((153 * shiftedMonth + 2) / 5) + 1
+  const month = shiftedMonth + (shiftedMonth < 10 ? 3 : -9)
+  if (month <= 2) year += 1
+  return { year, month, day }
+}
+
+export function localDatePartsFromEpochDay(epochDay: number): LocalDateParts {
+  return civilFromDays(epochDay)
+}
+
 export function isValidLocalDate(value: string): boolean {
   const match = LOCAL_DATE_RE.exec(value)
   if (!match) return false
@@ -26,14 +92,8 @@ export function isValidLocalDate(value: string): boolean {
   const year = Number(match[1])
   const month = Number(match[2])
   const day = Number(match[3])
-  if (month < 1 || month > 12 || day < 1 || day > 31) return false
-
-  const date = new Date(Date.UTC(year, month - 1, day))
-  return (
-    date.getUTCFullYear() === year &&
-    date.getUTCMonth() === month - 1 &&
-    date.getUTCDate() === day
-  )
+  if (month < 1 || month > 12 || day < 1) return false
+  return day <= daysInMonth(year, month)
 }
 
 export function isValidLocalTime(value: string): boolean {
@@ -52,11 +112,12 @@ export function epochDayFromDate(value: string): number {
     throw new RangeError(`Некорректная дата: ${value}`)
   }
   const [year, month, day] = value.split('-').map(Number) as [number, number, number]
-  return Math.floor(Date.UTC(year, month - 1, day) / MS_PER_DAY)
+  return daysFromCivil(year, month, day)
 }
 
 export function dateFromEpochDay(epochDay: number): string {
-  return new Date(epochDay * MS_PER_DAY).toISOString().slice(0, 10)
+  const { year, month, day } = civilFromDays(epochDay)
+  return `${formatYear(year)}-${pad2(month)}-${pad2(day)}`
 }
 
 export function addDaysToDate(value: string, days: number): string {
@@ -64,10 +125,12 @@ export function addDaysToDate(value: string, days: number): string {
 }
 
 /** День недели: 1 — понедельник, 7 — воскресенье. */
+export function weekdayFromEpochDay(epochDay: number): number {
+  return (((epochDay + 3) % 7) + 7) % 7 + 1
+}
+
 export function weekdayFromDate(value: string): number {
-  const epochDay = epochDayFromDate(value)
-  const dayOfWeek = new Date(epochDay * MS_PER_DAY).getUTCDay()
-  return ((dayOfWeek + 6) % 7) + 1
+  return weekdayFromEpochDay(epochDayFromDate(value))
 }
 
 export function parseLocalDateTime(value: string): number {
@@ -75,13 +138,22 @@ export function parseLocalDateTime(value: string): number {
   if (!match || !isValidLocalDate(match[1]!) || !isValidLocalTime(match[2]!)) {
     throw new RangeError(`Некорректные дата и время: ${value}`)
   }
-  const [year, month, day] = match[1]!.split('-').map(Number) as [number, number, number]
-  const [hours, minutes] = match[2]!.split(':').map(Number) as [number, number]
-  return Date.UTC(year, month - 1, day, hours, minutes)
+  return epochDayFromDate(match[1]!) * MS_PER_DAY + timeToMinutes(match[2]!) * 60 * 1000
+}
+
+/** Возвращает null вместо исключения, если строка не является корректной датой-временем. */
+export function tryParseLocalDateTime(value: string): number | null {
+  if (!isValidLocalDateTime(value)) return null
+  return parseLocalDateTime(value)
 }
 
 export function formatLocalDateTime(ms: number): string {
-  return new Date(ms).toISOString().slice(0, 16)
+  const epochDay = Math.floor(ms / MS_PER_DAY)
+  const millisecondsInDay = ms - epochDay * MS_PER_DAY
+  const totalMinutes = Math.floor(millisecondsInDay / 60000)
+  const hours = Math.floor(totalMinutes / 60)
+  const minutes = totalMinutes % 60
+  return `${dateFromEpochDay(epochDay)}T${pad2(hours)}:${pad2(minutes)}`
 }
 
 export function timeToMinutes(value: string): number {

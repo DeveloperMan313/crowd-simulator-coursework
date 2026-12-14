@@ -7,12 +7,12 @@ import { evaluateFilterExpression, type FilterContext } from './filter'
 import {
   dateFromEpochDay,
   datePartOfLocalDateTime,
-  dateTimeAtMinutes,
   epochDayFromDate,
   formatLocalDateTime,
-  parseLocalDateTime,
+  localDatePartsFromEpochDay,
   timeToMinutes,
-  weekdayFromDate,
+  tryParseLocalDateTime,
+  weekdayFromEpochDay,
 } from './time'
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000
@@ -102,28 +102,31 @@ export function validateGroupMembership(groups: readonly GroupEntity[]): Diagnos
   return diagnostics
 }
 
-function dateToFilterContext(date: string): FilterContext {
-  const [year, month, day] = date.split('-').map(Number) as [number, number, number]
+function epochDayToFilterContext(epochDay: number): FilterContext {
+  const { year, month, day } = localDatePartsFromEpochDay(epochDay)
   return {
     year,
     month,
     day,
-    weekday: weekdayFromDate(date),
+    weekday: weekdayFromEpochDay(epochDay),
   }
 }
 
-function ruleMatchesDate(rule: RecurrenceRule, date: string): boolean {
+function ruleMatchesEpochDay(rule: RecurrenceRule, epochDay: number): boolean {
   switch (rule.kind) {
     case 'date':
-      return rule.date === date
+      return epochDayFromDate(rule.date) === epochDay
     case 'daily':
       return true
     case 'weekdays':
-      return rule.weekdays.includes(weekdayFromDate(date))
+      return rule.weekdays.includes(weekdayFromEpochDay(epochDay))
     case 'dateRange':
-      return date >= rule.startDate && date <= rule.endDate
+      return (
+        epochDay >= epochDayFromDate(rule.startDate) &&
+        epochDay <= epochDayFromDate(rule.endDate)
+      )
     case 'filter':
-      return evaluateFilterExpression(rule.expression, dateToFilterContext(date))
+      return evaluateFilterExpression(rule.expression, epochDayToFilterContext(epochDay))
   }
 }
 
@@ -166,12 +169,16 @@ function expandOccurrences(
     let filterFailureReported = false
 
     for (let offset = 0; offset < dayCount; offset += 1) {
-      const date = dateFromEpochDay(firstDay + offset)
-      if (record.rule.kind === 'date' && record.rule.date !== date) continue
+      const epochDay = firstDay + offset
+      const startMs = epochDay * MS_PER_DAY + startMinutes * 60000
+      const endMs = epochDay * MS_PER_DAY + endMinutes * 60000 + (crossesMidnight ? MS_PER_DAY : 0)
+
+      // Сначала отбрасываем даты, чей интервал заведомо вне периода: фильтр для них не вычисляется.
+      if (!(startMs < periodEndMs && endMs > periodStartMs)) continue
 
       let matches: boolean
       try {
-        matches = ruleMatchesDate(record.rule, date)
+        matches = ruleMatchesEpochDay(record.rule, epochDay)
       } catch (error) {
         if (!filterFailureReported) {
           diagnostics.push({
@@ -192,19 +199,14 @@ function expandOccurrences(
 
       if (!matches) continue
 
-      const startMs = dateTimeAtMinutes(date, startMinutes)
-      const endMs = dateTimeAtMinutes(date, endMinutes) + (crossesMidnight ? MS_PER_DAY : 0)
-
-      if (startMs < periodEndMs && endMs > periodStartMs) {
-        occurrences.push({
-          recordId: record.id,
-          groupId: record.groupId,
-          destinationPointId: record.destinationPointId,
-          ruleDate: date,
-          startMs,
-          endMs,
-        })
-      }
+      occurrences.push({
+        recordId: record.id,
+        groupId: record.groupId,
+        destinationPointId: record.destinationPointId,
+        ruleDate: dateFromEpochDay(epochDay),
+        startMs,
+        endMs,
+      })
     }
   }
 
@@ -215,9 +217,9 @@ export function findScheduleConflicts(
   schedule: ScheduleEntity,
   period: ExperimentPeriod = schedule.experiment,
 ): Diagnostic[] {
-  const periodStartMs = parseLocalDateTime(period.start)
-  const periodEndMs = parseLocalDateTime(period.end)
-  if (periodStartMs >= periodEndMs) return []
+  const periodStartMs = tryParseLocalDateTime(period.start)
+  const periodEndMs = tryParseLocalDateTime(period.end)
+  if (periodStartMs === null || periodEndMs === null || periodStartMs >= periodEndMs) return []
 
   const expanded = expandOccurrences(schedule, period, periodStartMs, periodEndMs)
   const diagnostics = [...expanded.diagnostics]
@@ -274,14 +276,10 @@ export function validateScheduleContext(
   const diagnostics: Diagnostic[] = []
   const period = options.period ?? schedule.experiment
 
+  const periodStartMs = tryParseLocalDateTime(period.start)
+  const periodEndMs = tryParseLocalDateTime(period.end)
   const periodValid =
-    (() => {
-      try {
-        return parseLocalDateTime(period.start) < parseLocalDateTime(period.end)
-      } catch {
-        return false
-      }
-    })()
+    periodStartMs !== null && periodEndMs !== null && periodStartMs < periodEndMs
 
   if (!periodValid) {
     diagnostics.push({
@@ -449,22 +447,21 @@ export function listRuleDatesInPeriod(
 ): string[] {
   const record = schedule.records.find((item) => item.id === recordId)
   if (!record) return []
-  const periodStartMs = parseLocalDateTime(period.start)
-  const periodEndMs = parseLocalDateTime(period.end)
+  const periodStartMs = tryParseLocalDateTime(period.start)
+  const periodEndMs = tryParseLocalDateTime(period.end)
+  if (periodStartMs === null || periodEndMs === null || periodStartMs >= periodEndMs) return []
   const startDay = epochDayFromDate(datePartOfLocalDateTime(period.start))
   const endDay = epochDayFromDate(datePartOfLocalDateTime(period.end))
   const startMinutes = timeToMinutes(record.interval.start)
   const endMinutes = timeToMinutes(record.interval.end)
   const crossesMidnight = endMinutes < startMinutes
   const dates: string[] = []
-  for (let day = startDay - 1; day <= endDay; day += 1) {
-    const date = dateFromEpochDay(day)
-    if (!ruleMatchesDate(record.rule, date)) continue
-    const startMs = dateTimeAtMinutes(date, startMinutes)
-    const endMs = dateTimeAtMinutes(date, endMinutes) + (crossesMidnight ? MS_PER_DAY : 0)
-    if (startMs < periodEndMs && endMs > periodStartMs) {
-      dates.push(date)
-    }
+  for (let epochDay = startDay - 1; epochDay <= endDay; epochDay += 1) {
+    const startMs = epochDay * MS_PER_DAY + startMinutes * 60000
+    const endMs = epochDay * MS_PER_DAY + endMinutes * 60000 + (crossesMidnight ? MS_PER_DAY : 0)
+    if (!(startMs < periodEndMs && endMs > periodStartMs)) continue
+    if (!ruleMatchesEpochDay(record.rule, epochDay)) continue
+    dates.push(dateFromEpochDay(epochDay))
   }
   return dates
 }

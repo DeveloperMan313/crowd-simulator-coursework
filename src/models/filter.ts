@@ -296,15 +296,19 @@ function evaluateNode(node: FilterNode, context: FilterContext): number | boolea
       return node.operator === '-' ? -number : number
     }
     case 'binary': {
-      const left = evaluateNode(node.left, context)
-      const right = evaluateNode(node.right, context)
-
       if (node.operator === '&&') {
-        return requireBoolean(left, '&&') && requireBoolean(right, '&&')
+        const left = requireBoolean(evaluateNode(node.left, context), '&&')
+        if (!left) return false
+        return requireBoolean(evaluateNode(node.right, context), '&&')
       }
       if (node.operator === '||') {
-        return requireBoolean(left, '||') || requireBoolean(right, '||')
+        const left = requireBoolean(evaluateNode(node.left, context), '||')
+        if (left) return true
+        return requireBoolean(evaluateNode(node.right, context), '||')
       }
+
+      const left = evaluateNode(node.left, context)
+      const right = evaluateNode(node.right, context)
 
       if (['==', '!='].includes(node.operator)) {
         if (typeof left !== typeof right) {

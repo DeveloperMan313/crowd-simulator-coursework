@@ -103,6 +103,76 @@ describe('версионированные JSON-документы', () => {
     }
   })
 
+  it('отклоняет некорректные календарные значения как INVALID_FORMAT, не выбрасывая RangeError', () => {
+    const badScheduleDate = makeSchedule()
+    badScheduleDate.experiment.start = '2026-02-30T10:00'
+    const parsedDate = parseExchangeDocument({
+      kind: 'schedule',
+      version: 1,
+      data: badScheduleDate,
+    })
+    expect(parsedDate.ok).toBe(false)
+    if (!parsedDate.ok) {
+      expect(parsedDate.error.code).toBe('INVALID_FORMAT')
+      expect(parsedDate.error.issues?.some((issue) => issue.path === 'experiment.start')).toBe(true)
+    }
+
+    const badScheduleTime = makeSchedule()
+    badScheduleTime.records[0]!.interval.start = '25:00'
+    const parsedTime = parseExchangeDocument({
+      kind: 'schedule',
+      version: 1,
+      data: badScheduleTime,
+    })
+    expect(parsedTime.ok).toBe(false)
+    if (!parsedTime.ok) {
+      expect(parsedTime.error.code).toBe('INVALID_FORMAT')
+      expect(
+        parsedTime.error.issues?.some((issue) => issue.path === 'records.0.interval.start'),
+      ).toBe(true)
+    }
+
+    const badAnalytics = makeAnalytics()
+    badAnalytics.zones[0]!.observationWindow.from = '2026-02-30T10:00'
+    const parsedAnalytics = parseExchangeDocument({
+      kind: 'analytics',
+      version: 1,
+      data: badAnalytics,
+    })
+    expect(parsedAnalytics.ok).toBe(false)
+    if (!parsedAnalytics.ok) {
+      expect(parsedAnalytics.error.code).toBe('INVALID_FORMAT')
+      expect(
+        parsedAnalytics.error.issues?.some(
+          (issue) => issue.path === 'zones.0.observationWindow.from',
+        ),
+      ).toBe(true)
+    }
+  })
+
+  it('отклоняет противоречивые агрегаты аналитики без потери допустимых отчётов', () => {
+    const analytics = makeAnalytics()
+    analytics.zones[0]!.metrics = {
+      ...analytics.zones[0]!.metrics,
+      completedVisits: 3,
+      completedVisitDurationsS: [],
+      entrances: 0,
+      exits: 0,
+    }
+    const parsed = parseExchangeDocument({
+      kind: 'analytics',
+      version: 1,
+      data: analytics,
+    })
+    expect(parsed.ok).toBe(false)
+    if (!parsed.ok) {
+      expect(parsed.error.code).toBe('INVALID_FORMAT')
+      expect(
+        parsed.error.issues?.some((issue) => issue.path === 'zones.0.metrics.completedVisitDurationsS'),
+      ).toBe(true)
+    }
+  })
+
   it('заполняет значения помещения по умолчанию только при разборе и сохраняет ID и порядок состава', () => {
     const group = makeGroup()
     const parsed = parseExchangeDocument(serializeExchangeDocument(createGroupDocument(group)))

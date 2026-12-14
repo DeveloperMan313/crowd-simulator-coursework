@@ -49,6 +49,7 @@ export type ExchangeFormatErrorCode =
   | 'UNSUPPORTED_KIND'
   | 'UNSUPPORTED_VERSION'
   | 'INVALID_FORMAT'
+  | 'DIAGNOSTICS_FAILED'
 
 export interface ExchangeFormatError {
   code: ExchangeFormatErrorCode
