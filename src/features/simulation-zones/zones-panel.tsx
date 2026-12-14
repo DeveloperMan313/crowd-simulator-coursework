@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import type {
   ZoneAnalyticsConfig,
   ZoneAnalyticsSummary,
@@ -164,8 +164,18 @@ export function ZonesPanel({
     selectedZone ? zoneToDraftFields(selectedZone) : EMPTY_FIELDS,
   )
   const [errors, setErrors] = useState<ZoneFieldErrors>({})
-  const [pendingAction, setPendingAction] =
-    useState<ZonePendingAction | null>(null)
+  const [pendingState, setPendingState] = useState<{
+    readonly action: ZonePendingAction
+    readonly phaseEpoch: number
+  } | null>(null)
+
+  const phaseRef = useRef({ phase, epoch: 0 })
+  if (phaseRef.current.phase !== phase) {
+    phaseRef.current = {
+      phase,
+      epoch: phaseRef.current.epoch + 1,
+    }
+  }
 
   const selectedKey = selectedZone
     ? [
@@ -185,6 +195,10 @@ export function ZonesPanel({
     setErrors({})
   }, [selectedKey])
 
+  useEffect(() => {
+    setPendingState(null)
+  }, [phase])
+
   const setField = (key: ZoneFieldKey, value: string): void => {
     setFields((current) => ({ ...current, [key]: value }))
     setErrors((current) => {
@@ -195,9 +209,19 @@ export function ZonesPanel({
     })
   }
 
+  const activePendingAction =
+    pendingState &&
+    pendingState.phaseEpoch === phaseRef.current.epoch &&
+    editable &&
+    requiresConfirmation
+      ? pendingState.action
+      : null
+
   const handleSave = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault()
-    if (!selectedZone || !editable || busy) return
+    if (!selectedZone || !canEditZonesInPhase(phaseRef.current.phase) || busy) {
+      return
+    }
     const result = validateZoneDraft(selectedZone.id, fields)
     if (!result.ok) {
       setErrors(result.errors)
@@ -207,26 +231,46 @@ export function ZonesPanel({
     setFields(zoneToDraftFields(config))
     setErrors({})
     if (sameZoneConfig(config, selectedZone)) return
-    if (requiresConfirmation) {
-      setPendingAction({ kind: 'update', zone: config })
+    if (zoneEditRequiresConfirmation(phaseRef.current.phase)) {
+      setPendingState({
+        action: { kind: 'update', zone: config },
+        phaseEpoch: phaseRef.current.epoch,
+      })
       return
     }
     void onUpdateZone(config, currentModelTimeMs)
   }
 
   const handleDelete = (): void => {
-    if (!selectedZone || !editable || busy) return
-    if (requiresConfirmation) {
-      setPendingAction({ kind: 'delete', zone: selectedZone })
+    if (
+      !selectedZone ||
+      !canEditZonesInPhase(phaseRef.current.phase) ||
+      busy
+    ) {
+      return
+    }
+    if (zoneEditRequiresConfirmation(phaseRef.current.phase)) {
+      setPendingState({
+        action: { kind: 'delete', zone: selectedZone },
+        phaseEpoch: phaseRef.current.epoch,
+      })
       return
     }
     void onDeleteZone(selectedZone.id, currentModelTimeMs)
   }
 
   const confirmPending = (): void => {
-    const action = pendingAction
+    const action = activePendingAction
     if (!action || busy) return
-    setPendingAction(null)
+    const currentPhase = phaseRef.current.phase
+    if (
+      !canEditZonesInPhase(currentPhase) ||
+      !zoneEditRequiresConfirmation(currentPhase)
+    ) {
+      setPendingState(null)
+      return
+    }
+    setPendingState(null)
     if (action.kind === 'delete') {
       void onDeleteZone(action.zone.id, currentModelTimeMs)
       return
@@ -236,6 +280,11 @@ export function ZonesPanel({
       return
     }
     void onUpdateZone(action.zone, currentModelTimeMs)
+  }
+
+  const handleExport = (): void => {
+    if (phaseRef.current.phase !== 'paused' || busy) return
+    void onExport?.()
   }
 
   const metrics = summary ? formatZoneMetricsSummary(summary) : []
@@ -562,7 +611,7 @@ export function ZonesPanel({
                 variant="outline"
                 data-testid="zones-export-button"
                 disabled={busy || !onExport}
-                onClick={() => void onExport?.()}
+                onClick={handleExport}
               >
                 Экспортировать аналитику JSON
               </Button>
@@ -576,10 +625,10 @@ export function ZonesPanel({
       </div>
 
       <ZoneConfirmDialog
-        pending={pendingAction}
+        pending={activePendingAction}
         busy={busy}
         onConfirm={confirmPending}
-        onCancel={() => setPendingAction(null)}
+        onCancel={() => setPendingState(null)}
       />
     </aside>
   )

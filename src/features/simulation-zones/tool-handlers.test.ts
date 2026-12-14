@@ -174,6 +174,97 @@ describe('обработчики инструмента зон', () => {
     })
   })
 
+  it('делегирует клик вне зон и не дублирует down на маркере или выборе зоны', () => {
+    const onSelectZone = vi.fn()
+    const baseDown = vi.fn()
+    const handlers = createZoneToolHandlers({
+      getZones: () => [zone],
+      getSelectedZoneId: () => 'zone-1',
+      getMode: () => 'select',
+      getView: () => view,
+      isEditable: () => true,
+      onSelectZone,
+      onCreateRect: vi.fn(),
+      onUpdateRect: vi.fn(),
+      delegate: { onPointerDown: baseDown },
+    })
+
+    const seScreen = worldToScreen(
+      { x: 10, y: 5 },
+      view.camera,
+      view.viewport,
+    )
+    handlers.onPointerDown?.(
+      makePointerEvent({ x: 10, y: 5 }, { screen: seScreen }),
+    )
+    expect(baseDown).not.toHaveBeenCalled()
+    expect(onSelectZone).not.toHaveBeenCalled()
+    handlers.onPointerCancel?.(
+      makePointerEvent({ x: 10, y: 5 }, { screen: seScreen }),
+    )
+
+    handlers.onPointerDown?.(makePointerEvent({ x: 2, y: 2 }))
+    expect(onSelectZone).toHaveBeenLastCalledWith('zone-1')
+    expect(baseDown).not.toHaveBeenCalled()
+
+    handlers.onPointerDown?.(makePointerEvent({ x: 50, y: 50 }))
+    expect(onSelectZone).toHaveBeenLastCalledWith(null)
+    expect(baseDown).toHaveBeenCalledTimes(1)
+    expect(baseDown).toHaveBeenCalledWith(
+      expect.objectContaining({ world: { x: 50, y: 50 } }),
+    )
+  })
+
+  it('не меняет размер при клике по маркеру без движения и применяет дельту от точки захвата', () => {
+    const onUpdateRect = vi.fn()
+    const onResizePreview = vi.fn()
+    const handlers = createZoneToolHandlers({
+      getZones: () => [zone],
+      getSelectedZoneId: () => 'zone-1',
+      getMode: () => 'select',
+      getView: () => view,
+      isEditable: () => true,
+      onSelectZone: vi.fn(),
+      onCreateRect: vi.fn(),
+      onUpdateRect,
+      onResizePreview,
+    })
+    const seScreen = worldToScreen(
+      { x: 10, y: 5 },
+      view.camera,
+      view.viewport,
+    )
+    const insideScreen = { x: seScreen.x - 3, y: seScreen.y }
+    const insideWorld = { x: 9.7, y: 5 }
+
+    handlers.onPointerDown?.(
+      makePointerEvent(insideWorld, { screen: insideScreen }),
+    )
+    handlers.onPointerUp?.(
+      makePointerEvent(insideWorld, { screen: insideScreen }),
+    )
+    expect(onUpdateRect).not.toHaveBeenCalled()
+    expect(onResizePreview).not.toHaveBeenCalledWith(
+      expect.objectContaining({ zoneId: 'zone-1' }),
+    )
+
+    handlers.onPointerDown?.(
+      makePointerEvent(insideWorld, { screen: insideScreen }),
+    )
+    handlers.onPointerMove?.(makePointerEvent({ x: 11.7, y: 7 }))
+    expect(onResizePreview).toHaveBeenLastCalledWith({
+      zoneId: 'zone-1',
+      rect: { x: 0, y: 0, width: 12, height: 7 },
+    })
+    handlers.onPointerUp?.(makePointerEvent({ x: 11.7, y: 7 }))
+    expect(onUpdateRect).toHaveBeenCalledWith('zone-1', {
+      x: 0,
+      y: 0,
+      width: 12,
+      height: 7,
+    })
+  })
+
   it('не перехватывает Space+ЛКМ: панорама имеет приоритет над созданием зоны', () => {
     const host = document.createElement('div')
     host.tabIndex = 0

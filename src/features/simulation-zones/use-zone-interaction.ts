@@ -75,24 +75,29 @@ export function useZoneInteraction(
   const [resizePreview, setResizePreview] = useState<ZoneResizePreview | null>(
     null,
   )
-  const [pendingAction, setPendingAction] =
-    useState<ZonePendingAction | null>(null)
+  const [pendingState, setPendingState] = useState<{
+    readonly action: ZonePendingAction
+    readonly phaseEpoch: number
+  } | null>(null)
 
   const optionsRef = useRef(options)
   optionsRef.current = options
   const baseRef = useRef<CanvasToolHandlers | undefined>(options.baseToolHandlers)
   baseRef.current = options.baseToolHandlers
 
-  const editable = canEditZonesInPhase(options.phase)
+  const phase = options.phase
+  const editable = canEditZonesInPhase(phase)
+  const requiresConfirmation = zoneEditRequiresConfirmation(phase)
 
-  useEffect(() => {
-    if (editable) return
-    setDraftRect(null)
-    setResizePreview(null)
-    setPendingAction(null)
-  }, [editable])
+  const phaseRef = useRef({ phase, epoch: 0 })
+  if (phaseRef.current.phase !== phase) {
+    phaseRef.current = {
+      phase,
+      epoch: phaseRef.current.epoch + 1,
+    }
+  }
 
-  const toolHandlers = useMemo<CanvasToolHandlers>(() => {
+  const toolHandlers = useMemo(() => {
     const delegate: CanvasToolHandlers = {
       onPointerDown: (event) => baseRef.current?.onPointerDown?.(event),
       onPointerMove: (event) => baseRef.current?.onPointerMove?.(event),
@@ -110,6 +115,7 @@ export function useZoneInteraction(
       onSelectZone: (zoneId) => optionsRef.current.onSelectZone(zoneId),
       onCreateRect: (rect) => {
         const current = optionsRef.current
+        if (!canEditZonesInPhase(current.phase)) return
         const window =
           current.defaultObservationWindow ??
           current.zones[0]?.observationWindow ??
@@ -124,13 +130,17 @@ export function useZoneInteraction(
               observationWindow: window,
             })
         if (zoneEditRequiresConfirmation(current.phase)) {
-          setPendingAction({ kind: 'create', zone: config })
+          setPendingState({
+            action: { kind: 'create', zone: config },
+            phaseEpoch: phaseRef.current.epoch,
+          })
           return
         }
         void current.onCreateZone(config, current.currentModelTimeMs)
       },
       onUpdateRect: (zoneId, rect) => {
         const current = optionsRef.current
+        if (!canEditZonesInPhase(current.phase)) return
         const zone = current.zones.find((item) => item.id === zoneId)
         if (!zone) return
         const updated: ZoneAnalyticsConfig = {
@@ -143,7 +153,10 @@ export function useZoneInteraction(
           },
         }
         if (zoneEditRequiresConfirmation(current.phase)) {
-          setPendingAction({ kind: 'update', zone: updated })
+          setPendingState({
+            action: { kind: 'update', zone: updated },
+            phaseEpoch: phaseRef.current.epoch,
+          })
           return
         }
         void current.onUpdateZone(updated, current.currentModelTimeMs)
@@ -154,11 +167,33 @@ export function useZoneInteraction(
     })
   }, [])
 
+  useEffect(() => {
+    toolHandlers.cancelActiveInteraction()
+    setDraftRect(null)
+    setResizePreview(null)
+    setPendingState(null)
+  }, [phase, toolHandlers])
+
+  const pendingAction =
+    pendingState &&
+    pendingState.phaseEpoch === phaseRef.current.epoch &&
+    editable &&
+    requiresConfirmation
+      ? pendingState.action
+      : null
+
   const confirmPendingAction = (): void => {
     const action = pendingAction
     if (!action || action.kind === 'delete') return
-    setPendingAction(null)
     const current = optionsRef.current
+    if (
+      !canEditZonesInPhase(current.phase) ||
+      !zoneEditRequiresConfirmation(current.phase)
+    ) {
+      setPendingState(null)
+      return
+    }
+    setPendingState(null)
     if (action.kind === 'create') {
       void current.onCreateZone(action.zone, current.currentModelTimeMs)
       return
@@ -167,7 +202,7 @@ export function useZoneInteraction(
   }
 
   const cancelPendingAction = (): void => {
-    setPendingAction(null)
+    setPendingState(null)
   }
 
   return {

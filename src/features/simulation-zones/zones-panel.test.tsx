@@ -164,6 +164,10 @@ describe('панель зон аналитики', () => {
     expect(metrics).toHaveTextContent('2.50 с')
     expect(metrics).toHaveTextContent('Фактическое наблюдение')
     expect(metrics).toHaveTextContent('10.00 с')
+    const displayed = (label: string) =>
+      screen.getByText(label).nextElementSibling?.textContent
+    expect(displayed('Входы')).toBe('3 шт.')
+    expect(displayed('Выходы')).toBe('2 шт.')
     expect(metrics).toHaveTextContent('3 шт.')
     expect(metrics).not.toHaveTextContent('3 чел.')
     expect(metrics).not.toHaveTextContent('2 чел.')
@@ -210,6 +214,76 @@ describe('панель зон аналитики', () => {
       { ...zone, name: 'Изменённая зона' },
       5_000,
     )
+  })
+
+  it('закрывает подтверждение при возобновлении и не применяет отложенную запись после повторной паузы', () => {
+    const onUpdateZone = vi.fn()
+    const first = render(
+      <ZonesPanel
+        {...baseProps({
+          phase: 'paused',
+          onUpdateZone,
+          currentModelTimeMs: 5_000,
+        })}
+      />,
+    )
+    fireEvent.change(screen.getByTestId('zone-width-input'), {
+      target: { value: '6' },
+    })
+    fireEvent.click(screen.getByTestId('zone-save-button'))
+    expect(screen.getByTestId('zone-confirm-dialog')).toBeInTheDocument()
+
+    first.rerender(
+      <ZonesPanel
+        {...baseProps({
+          phase: 'running',
+          onUpdateZone,
+          currentModelTimeMs: 6_000,
+        })}
+      />,
+    )
+    expect(screen.queryByTestId('zone-confirm-dialog')).toBeNull()
+    expect(screen.queryByTestId('zone-confirm-accept')).toBeNull()
+
+    first.rerender(
+      <ZonesPanel
+        {...baseProps({
+          phase: 'paused',
+          onUpdateZone,
+          currentModelTimeMs: 7_000,
+        })}
+      />,
+    )
+    expect(screen.queryByTestId('zone-confirm-dialog')).toBeNull()
+    expect(screen.queryByTestId('zone-confirm-accept')).toBeNull()
+    expect(onUpdateZone).not.toHaveBeenCalled()
+  })
+
+  it('закрывает подтверждение удаления при выходе из паузы', () => {
+    const onDeleteZone = vi.fn()
+    const view = render(
+      <ZonesPanel
+        {...baseProps({
+          phase: 'paused',
+          onDeleteZone,
+          currentModelTimeMs: 6_000,
+        })}
+      />,
+    )
+    fireEvent.click(screen.getByTestId('zone-delete-button'))
+    expect(screen.getByTestId('zone-confirm-dialog')).toBeInTheDocument()
+    view.rerender(
+      <ZonesPanel
+        {...baseProps({
+          phase: 'completed',
+          onDeleteZone,
+          currentModelTimeMs: 6_000,
+        })}
+      />,
+    )
+    expect(screen.queryByTestId('zone-confirm-dialog')).toBeNull()
+    expect(screen.queryByTestId('zone-confirm-accept')).toBeNull()
+    expect(onDeleteZone).not.toHaveBeenCalled()
   })
 
   it('на паузе удаляет только выбранную зону после подтверждения', () => {

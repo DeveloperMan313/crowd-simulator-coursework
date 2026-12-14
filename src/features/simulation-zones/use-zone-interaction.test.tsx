@@ -9,6 +9,7 @@ import type {
 } from '@/renderer/camera-controller'
 import type { MapCanvasViewChange } from '@/renderer/map-canvas'
 import { useZoneInteraction } from './use-zone-interaction'
+import type { SimulationZonesPhase } from './types'
 
 const view: MapCanvasViewChange = {
   camera: { center: { x: 5, y: 2.5 }, zoom: 10 },
@@ -214,6 +215,184 @@ describe('крючок интерактивной правки зон', () => {
       },
       7_000,
     )
+  })
+
+  it('на паузе в режиме выбора передаёт клик вне зон базовому обработчику', () => {
+    const basePointerDown = vi.fn()
+    const onSelectZone = vi.fn()
+    const { result } = renderHook(() =>
+      useZoneInteraction({
+        phase: 'paused',
+        zones: [zoneA],
+        selectedZoneId: null,
+        mode: 'select',
+        view,
+        currentModelTimeMs: 2_000,
+        onSelectZone,
+        onCreateZone: vi.fn(),
+        onUpdateZone: vi.fn(),
+        baseToolHandlers: { onPointerDown: basePointerDown },
+      }),
+    )
+    act(() => {
+      result.current.toolHandlers.onPointerDown?.(
+        makeEvent({ x: 20, y: 20 }),
+      )
+    })
+    expect(onSelectZone).toHaveBeenLastCalledWith(null)
+    expect(basePointerDown).toHaveBeenCalledTimes(1)
+
+    act(() => {
+      result.current.toolHandlers.onPointerDown?.(
+        makeEvent({ x: 2, y: 2 }),
+      )
+    })
+    expect(onSelectZone).toHaveBeenLastCalledWith('zone-a')
+    expect(basePointerDown).toHaveBeenCalledTimes(1)
+  })
+
+  it('прекращает создание при выходе из редактируемой фазы и не коммитит после возврата', () => {
+    const onCreateZone = vi.fn()
+    const onUpdateZone = vi.fn()
+    const { result, rerender } = renderHook(
+      ({ phase }: { phase: SimulationZonesPhase }) =>
+        useZoneInteraction({
+          phase,
+          zones: [zoneA],
+          selectedZoneId: null,
+          mode: 'create',
+          view,
+          currentModelTimeMs: 5_000,
+          onSelectZone: vi.fn(),
+          onCreateZone,
+          onUpdateZone,
+        }),
+      { initialProps: { phase: 'paused' as SimulationZonesPhase } },
+    )
+    act(() => {
+      result.current.toolHandlers.onPointerDown?.(makeEvent({ x: 2, y: 2 }))
+      result.current.toolHandlers.onPointerMove?.(makeEvent({ x: 8, y: 6 }))
+    })
+    expect(result.current.draftRect).toEqual({
+      x: 2,
+      y: 2,
+      width: 6,
+      height: 4,
+    })
+
+    rerender({ phase: 'running' })
+    expect(result.current.draftRect).toBeNull()
+    act(() => {
+      result.current.toolHandlers.onPointerUp?.(makeEvent({ x: 8, y: 6 }))
+    })
+    expect(onCreateZone).not.toHaveBeenCalled()
+    expect(result.current.pendingAction).toBeNull()
+
+    rerender({ phase: 'paused' })
+    act(() => {
+      result.current.toolHandlers.onPointerUp?.(makeEvent({ x: 8, y: 6 }))
+    })
+    expect(onCreateZone).not.toHaveBeenCalled()
+    expect(result.current.pendingAction).toBeNull()
+  })
+
+  it('прекращает изменение границ при выходе из редактируемой фазы', () => {
+    const onUpdateZone = vi.fn()
+    const { result, rerender } = renderHook(
+      ({ phase }: { phase: SimulationZonesPhase }) =>
+        useZoneInteraction({
+          phase,
+          zones: [zoneA],
+          selectedZoneId: 'zone-a',
+          mode: 'select',
+          view,
+          currentModelTimeMs: 5_000,
+          onSelectZone: vi.fn(),
+          onCreateZone: vi.fn(),
+          onUpdateZone,
+        }),
+      { initialProps: { phase: 'paused' as SimulationZonesPhase } },
+    )
+    const seScreen = worldToScreen(
+      { x: 10, y: 5 },
+      view.camera,
+      view.viewport,
+    )
+    act(() => {
+      result.current.toolHandlers.onPointerDown?.(
+        makeEvent({ x: 10, y: 5 }, { screen: seScreen }),
+      )
+      result.current.toolHandlers.onPointerMove?.(
+        makeEvent({ x: 12, y: 8 }),
+      )
+    })
+    expect(result.current.resizePreview).toMatchObject({
+      zoneId: 'zone-a',
+      rect: { width: 12, height: 8 },
+    })
+
+    rerender({ phase: 'running' })
+    expect(result.current.resizePreview).toBeNull()
+    act(() => {
+      result.current.toolHandlers.onPointerUp?.(
+        makeEvent({ x: 12, y: 8 }),
+      )
+    })
+    expect(onUpdateZone).not.toHaveBeenCalled()
+    expect(result.current.pendingAction).toBeNull()
+
+    rerender({ phase: 'paused' })
+    act(() => {
+      result.current.toolHandlers.onPointerUp?.(
+        makeEvent({ x: 12, y: 8 }),
+      )
+    })
+    expect(onUpdateZone).not.toHaveBeenCalled()
+    expect(result.current.pendingAction).toBeNull()
+  })
+
+  it('не подтверждает отложенную правку после возобновления и повторной паузы', () => {
+    const onCreateZone = vi.fn()
+    const onUpdateZone = vi.fn()
+    const { result, rerender } = renderHook(
+      ({ phase }: { phase: SimulationZonesPhase }) =>
+        useZoneInteraction({
+          phase,
+          zones: [zoneA],
+          selectedZoneId: 'zone-a',
+          mode: 'select',
+          view,
+          currentModelTimeMs: 5_000,
+          onSelectZone: vi.fn(),
+          onCreateZone,
+          onUpdateZone,
+        }),
+      { initialProps: { phase: 'paused' as SimulationZonesPhase } },
+    )
+    const seScreen = worldToScreen(
+      { x: 10, y: 5 },
+      view.camera,
+      view.viewport,
+    )
+    act(() => {
+      drag(
+        result.current.toolHandlers,
+        { x: 10, y: 5 },
+        { x: 12, y: 8 },
+        seScreen,
+      )
+    })
+    expect(result.current.pendingAction?.kind).toBe('update')
+
+    rerender({ phase: 'running' })
+    expect(result.current.pendingAction).toBeNull()
+    rerender({ phase: 'paused' })
+    expect(result.current.pendingAction).toBeNull()
+    act(() => {
+      result.current.confirmPendingAction()
+    })
+    expect(onUpdateZone).not.toHaveBeenCalled()
+    expect(onCreateZone).not.toHaveBeenCalled()
   })
 
   it('во время движения не редактирует зоны и передаёт события базовым обработчикам', () => {
