@@ -72,15 +72,40 @@ export interface CameraControllerOptions {
   toolHandlers?: CanvasToolHandlers
 }
 
-function isEditableElement(element: Element | null): boolean {
+const NON_TEXT_INPUT_TYPES = new Set([
+  'button',
+  'checkbox',
+  'color',
+  'file',
+  'hidden',
+  'image',
+  'radio',
+  'range',
+  'reset',
+  'submit',
+])
+
+/**
+ * Поля ввода текста/чисел и другие элементы с текстовым редактированием.
+ * Нетекстовые контролы (checkbox, radio, range, file и т. п.) не должны
+ * блокировать управление камерой при наведении на canvas, но их обычная
+ * клавиатурная активация вне canvas сохраняется.
+ */
+function isTextEntryElement(element: Element | null): boolean {
   if (!element) return false
   if (element instanceof HTMLElement && element.isContentEditable) return true
   const tagName = element.tagName
-  return tagName === 'INPUT' || tagName === 'TEXTAREA' || tagName === 'SELECT'
+  if (tagName === 'TEXTAREA' || tagName === 'SELECT') return true
+  if (tagName !== 'INPUT') return false
+  const type =
+    element instanceof HTMLInputElement
+      ? element.type.toLowerCase()
+      : (element.getAttribute('type') ?? 'text').toLowerCase()
+  return !NON_TEXT_INPUT_TYPES.has(type)
 }
 
-function isEditableTarget(target: EventTarget | null): boolean {
-  return target instanceof Element && isEditableElement(target)
+function isTextEntryTarget(target: EventTarget | null): boolean {
+  return target instanceof Element && isTextEntryElement(target)
 }
 
 function cloneCamera(camera: CameraState): CameraState {
@@ -342,7 +367,7 @@ export class CameraController {
     if (this.disposed) return false
     if (typeof document === 'undefined') return true
     const active = document.activeElement
-    if (isEditableElement(active)) return false
+    if (isTextEntryElement(active)) return false
     if (!this.element) return true
     if (active === this.element || this.element.contains(active)) return true
     if (this.pointerInsideCanvas) return true
@@ -351,14 +376,14 @@ export class CameraController {
 
   private shouldHandleKeyboard(event: KeyboardEvent): boolean {
     if (this.disposed || event.defaultPrevented) return false
-    if (isEditableTarget(event.target)) return false
-    if (typeof document !== 'undefined' && isEditableElement(document.activeElement)) return false
+    if (isTextEntryTarget(event.target)) return false
+    if (typeof document !== 'undefined' && isTextEntryElement(document.activeElement)) return false
     return this.canUseKeyboard()
   }
 
   private focusCanvas(): void {
     if (!this.element || typeof document === 'undefined') return
-    if (isEditableElement(document.activeElement)) return
+    if (isTextEntryElement(document.activeElement)) return
     if (!this.element.contains(document.activeElement)) {
       this.element.focus({ preventScroll: true })
     }
@@ -366,8 +391,8 @@ export class CameraController {
 
   private handleKeyDown = (event: KeyboardEvent): void => {
     if (this.disposed || event.defaultPrevented) return
-    if (isEditableTarget(event.target)) return
-    if (typeof document !== 'undefined' && isEditableElement(document.activeElement)) return
+    if (isTextEntryTarget(event.target)) return
+    if (typeof document !== 'undefined' && isTextEntryElement(document.activeElement)) return
 
     if (event.code === 'Space') {
       const handled = this.shouldHandleKeyboard(event)
@@ -418,7 +443,7 @@ export class CameraController {
   }
 
   private handleFocusIn = (event: FocusEvent): void => {
-    if (isEditableTarget(event.target)) {
+    if (isTextEntryTarget(event.target)) {
       this.clearKeyboardState()
       return
     }
@@ -490,7 +515,7 @@ export class CameraController {
       this.startPan(event)
       return
     }
-    if (event.button === 0 && !isEditableTarget(event.target)) {
+    if (event.button === 0 && !isTextEntryTarget(event.target)) {
       this.focusCanvas()
     }
     this.toolHandlers.onPointerDown?.(this.buildPointerEvent(event))

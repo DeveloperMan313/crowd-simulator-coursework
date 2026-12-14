@@ -71,6 +71,7 @@ function createController(
 
 afterEach(() => {
   for (const controller of activeControllers.splice(0)) controller.dispose()
+  if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
   document.body.innerHTML = ''
 })
 
@@ -300,6 +301,141 @@ describe('управление общей камерой', () => {
     )
     expect(controller.isPanning).toBe(false)
     expect(tool.onPointerDown).toHaveBeenCalledTimes(1)
+    controller.dispose()
+  })
+
+  it('после чекбокса перехватывает Space+ЛКМ и пускает WASD/стрелки при наведении на canvas', () => {
+    const tool = {
+      onPointerDown: vi.fn(),
+      onPointerMove: vi.fn(),
+      onPointerUp: vi.fn(),
+    }
+    const { host, controller } = createController({ toolHandlers: tool, keyboardPanSpeed: 100 })
+    const checkbox = document.createElement('input')
+    checkbox.type = 'checkbox'
+    document.body.appendChild(checkbox)
+    checkbox.focus()
+
+    const initial = controller.camera
+    // Вне canvas клавиши не захватываются и не отменяют нативное поведение.
+    const outsideSpaceDown = keyEvent('keydown', 'Space', ' ')
+    checkbox.dispatchEvent(outsideSpaceDown)
+    expect(outsideSpaceDown.defaultPrevented).toBe(false)
+    const outsideSpaceUp = keyEvent('keyup', 'Space', ' ')
+    checkbox.dispatchEvent(outsideSpaceUp)
+    expect(outsideSpaceUp.defaultPrevented).toBe(false)
+    const outsideArrow = keyEvent('keydown', 'ArrowRight')
+    checkbox.dispatchEvent(outsideArrow)
+    expect(outsideArrow.defaultPrevented).toBe(false)
+    controller.update(0.5)
+    expect(controller.camera).toEqual(initial)
+
+    host.dispatchEvent(new Event('pointerenter'))
+    const arrowDown = keyEvent('keydown', 'ArrowDown')
+    checkbox.dispatchEvent(arrowDown)
+    expect(arrowDown.defaultPrevented).toBe(true)
+    controller.update(0.5)
+    expect(controller.camera.center.y).toBeCloseTo(initial.center.y + 50, 9)
+    checkbox.dispatchEvent(keyEvent('keyup', 'ArrowDown'))
+    const wasdDown = keyEvent('keydown', 'KeyD')
+    checkbox.dispatchEvent(wasdDown)
+    controller.update(0.5)
+    checkbox.dispatchEvent(keyEvent('keyup', 'KeyD'))
+    expect(controller.camera.center.x).toBeCloseTo(initial.center.x + 50, 9)
+
+    const beforePan = controller.camera
+    const spaceDown = keyEvent('keydown', 'Space', ' ')
+    checkbox.dispatchEvent(spaceDown)
+    const pointerDown = pointerEvent('pointerdown', {
+      pointerId: 51,
+      button: 0,
+      buttons: 1,
+      clientX: 300,
+      clientY: 250,
+    })
+    host.dispatchEvent(pointerDown)
+    expect(pointerDown.defaultPrevented).toBe(true)
+    expect(controller.isPanning).toBe(true)
+    expect(tool.onPointerDown).not.toHaveBeenCalled()
+
+    host.dispatchEvent(
+      pointerEvent('pointermove', { pointerId: 51, buttons: 1, clientX: 355, clientY: 280 }),
+    )
+    host.dispatchEvent(
+      pointerEvent('pointerup', { pointerId: 51, button: 0, buttons: 0, clientX: 355, clientY: 280 }),
+    )
+    const spaceUp = keyEvent('keyup', 'Space', ' ')
+    checkbox.dispatchEvent(spaceUp)
+
+    expect(spaceUp.defaultPrevented).toBe(true)
+    expect(checkbox.checked).toBe(false)
+    expect(tool.onPointerMove).not.toHaveBeenCalled()
+    expect(tool.onPointerUp).not.toHaveBeenCalled()
+    expect(controller.camera.center.x).toBeCloseTo(beforePan.center.x - 55 / beforePan.zoom, 9)
+    expect(controller.camera.center.y).toBeCloseTo(beforePan.center.y - 30 / beforePan.zoom, 9)
+    expect(document.activeElement).toBe(host)
+    controller.dispose()
+  })
+
+  it('не ломает нативную активацию чекбокса и оставляет текстовые поля защищёнными', () => {
+    const tool = { onPointerDown: vi.fn() }
+    const { host, controller } = createController({ toolHandlers: tool, keyboardPanSpeed: 100 })
+    const checkbox = document.createElement('input')
+    checkbox.type = 'checkbox'
+    document.body.appendChild(checkbox)
+    checkbox.focus()
+
+    const checkboxDown = keyEvent('keydown', 'Space', ' ')
+    const checkboxUp = keyEvent('keyup', 'Space', ' ')
+    checkbox.dispatchEvent(checkboxDown)
+    checkbox.dispatchEvent(checkboxUp)
+    expect(checkboxDown.defaultPrevented).toBe(false)
+    expect(checkboxUp.defaultPrevented).toBe(false)
+    expect(controller.isPanning).toBe(false)
+    expect(tool.onPointerDown).not.toHaveBeenCalled()
+
+    // Пробел на чекбоксе до входа курсора на canvas остаётся нативным,
+    // даже если курсор затем наведён без начала панорамы.
+    const pendingDown = keyEvent('keydown', 'Space', ' ')
+    checkbox.dispatchEvent(pendingDown)
+    host.dispatchEvent(new Event('pointerenter'))
+    const pendingUp = keyEvent('keyup', 'Space', ' ')
+    checkbox.dispatchEvent(pendingUp)
+    expect(pendingDown.defaultPrevented).toBe(false)
+    expect(pendingUp.defaultPrevented).toBe(false)
+    host.dispatchEvent(new Event('pointerleave'))
+
+    const textControls: Array<HTMLInputElement | HTMLTextAreaElement> = []
+    for (const type of ['text', 'number', 'search']) {
+      const input = document.createElement('input')
+      input.type = type
+      document.body.appendChild(input)
+      textControls.push(input)
+    }
+    const textarea = document.createElement('textarea')
+    document.body.appendChild(textarea)
+    textControls.push(textarea)
+
+    const before = controller.camera
+    for (const control of textControls) {
+      control.focus()
+      host.dispatchEvent(new Event('pointerenter'))
+      for (const [code, key] of [
+        ['KeyD', 'd'],
+        ['Space', ' '],
+        ['ArrowLeft', 'ArrowLeft'],
+      ] as const) {
+        const down = keyEvent('keydown', code, key)
+        const up = keyEvent('keyup', code, key)
+        control.dispatchEvent(down)
+        control.dispatchEvent(up)
+        expect(down.defaultPrevented, `${control.tagName}:${code}`).toBe(false)
+        expect(up.defaultPrevented, `${control.tagName}:${code}`).toBe(false)
+      }
+      controller.update(0.5)
+      host.dispatchEvent(new Event('pointerleave'))
+    }
+    expect(controller.camera).toEqual(before)
     controller.dispose()
   })
 
