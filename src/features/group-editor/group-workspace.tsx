@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
 import { Button } from '@/components/ui/button'
+import type { FormatIssue } from '@/models/documents'
 import type { Agent } from '@/models/group'
 import { useEditorStore } from '@/state/editorStore'
 import {
@@ -25,10 +26,20 @@ import {
   type MemberField,
   type MemberFormValues,
 } from './group-validation'
-import type { GroupDocumentsController } from './use-group-documents'
+import type {
+  GroupDocumentsController,
+  GroupInputBinding,
+  GroupInputCommitResult,
+} from './use-group-documents'
 
 const PAGE_SIZE = 25
 const MAX_GENERATED_BATCH = 100_000
+const DEFAULT_ADD_VALUES: MemberFormValues = {
+  fullName: '',
+  radiusM: '0.25',
+  maxSpeedMps: '1.4',
+  accelerationMps2: '1.5',
+}
 
 const inputClass =
   'h-8 w-full min-w-0 rounded-md border border-input bg-background px-2 text-xs text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 disabled:cursor-not-allowed disabled:opacity-50'
@@ -40,12 +51,18 @@ function Field({
   className,
 }: {
   label: string
-  children: React.ReactNode
+  children: ReactNode
   error?: string
   className?: string
 }) {
   return (
-    <label className={className ? `grid min-w-0 gap-1 text-[11px] text-muted-foreground ${className}` : 'grid min-w-0 gap-1 text-[11px] text-muted-foreground'}>
+    <label
+      className={
+        className
+          ? `grid min-w-0 gap-1 text-[11px] text-muted-foreground ${className}`
+          : 'grid min-w-0 gap-1 text-[11px] text-muted-foreground'
+      }
+    >
       <span>{label}</span>
       {children}
       {error && <span className="text-[10px] text-destructive">{error}</span>}
@@ -53,33 +70,56 @@ function Field({
   )
 }
 
+function memberFormValuesEqual(
+  left: MemberFormValues,
+  right: MemberFormValues,
+): boolean {
+  return (
+    left.fullName === right.fullName &&
+    left.radiusM === right.radiusM &&
+    left.maxSpeedMps === right.maxSpeedMps &&
+    left.accelerationMps2 === right.accelerationMps2
+  )
+}
+
+function memberFieldIssues(
+  memberId: string,
+  errors: Partial<Record<MemberField, string>>,
+): FormatIssue[] {
+  return (Object.keys(errors) as MemberField[]).flatMap((field) => {
+    const message = errors[field]
+    return message ? [{ path: `members.${memberId}.${field}`, message }] : []
+  })
+}
+
+function firstError(errors: Partial<Record<MemberField, string>>): string {
+  return (
+    errors.fullName ??
+    errors.radiusM ??
+    errors.maxSpeedMps ??
+    errors.accelerationMps2 ??
+    'Проверьте поля участника'
+  )
+}
+
 function MemberEditForm({
   member,
-  onApply,
+  values,
+  errors,
+  onChange,
+  onSubmit,
   onCancel,
 }: {
   member: Agent
-  onApply: (memberId: string, next: Omit<Agent, 'id'>) => void
+  values: MemberFormValues
+  errors: Partial<Record<MemberField, string>>
+  onChange: (field: MemberField, value: string) => void
+  onSubmit: () => void
   onCancel: () => void
 }) {
-  const [values, setValues] = useState<MemberFormValues>(() => memberToFormValues(member))
-  const [errors, setErrors] = useState<Partial<Record<MemberField, string>>>({})
-
-  const updateField = (field: MemberField, value: string): void => {
-    setValues((current) => ({ ...current, [field]: value }))
-    if (errors[field]) {
-      setErrors((current) => ({ ...current, [field]: undefined }))
-    }
-  }
-
   const handleSubmit = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault()
-    const result = validateMemberForm(values)
-    if (!result.ok) {
-      setErrors(result.errors)
-      return
-    }
-    onApply(member.id, result.member)
+    onSubmit()
   }
 
   return (
@@ -102,7 +142,7 @@ function MemberEditForm({
           aria-invalid={Boolean(errors.fullName)}
           className={inputClass}
           value={values.fullName}
-          onChange={(event) => updateField('fullName', event.target.value)}
+          onChange={(event) => onChange('fullName', event.target.value)}
         />
       </Field>
       <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
@@ -115,7 +155,7 @@ function MemberEditForm({
             min="0"
             step="any"
             value={values.radiusM}
-            onChange={(event) => updateField('radiusM', event.target.value)}
+            onChange={(event) => onChange('radiusM', event.target.value)}
           />
         </Field>
         <Field label="Макс. скорость, м/с" error={errors.maxSpeedMps}>
@@ -127,7 +167,7 @@ function MemberEditForm({
             min="0"
             step="any"
             value={values.maxSpeedMps}
-            onChange={(event) => updateField('maxSpeedMps', event.target.value)}
+            onChange={(event) => onChange('maxSpeedMps', event.target.value)}
           />
         </Field>
         <Field label="Ускорение, м/с²" error={errors.accelerationMps2}>
@@ -139,7 +179,7 @@ function MemberEditForm({
             min="0"
             step="any"
             value={values.accelerationMps2}
-            onChange={(event) => updateField('accelerationMps2', event.target.value)}
+            onChange={(event) => onChange('accelerationMps2', event.target.value)}
           />
         </Field>
       </div>
@@ -163,14 +203,16 @@ export function GroupWorkspace({
   const draft = documents.draft
   const groupId = draft?.id ?? ''
   const draftName = draft?.name ?? ''
+  const inputResetToken = documents.inputResetToken
+  const registerInputBinding = documents.registerInputBinding
 
   const [groupNameInput, setGroupNameInput] = useState(draftName)
   const [groupNameError, setGroupNameError] = useState<string | null>(null)
 
-  const [addFullName, setAddFullName] = useState('')
-  const [addRadius, setAddRadius] = useState('0.25')
-  const [addSpeed, setAddSpeed] = useState('1.4')
-  const [addAcceleration, setAddAcceleration] = useState('1.5')
+  const [addFullName, setAddFullName] = useState(DEFAULT_ADD_VALUES.fullName)
+  const [addRadius, setAddRadius] = useState(DEFAULT_ADD_VALUES.radiusM)
+  const [addSpeed, setAddSpeed] = useState(DEFAULT_ADD_VALUES.maxSpeedMps)
+  const [addAcceleration, setAddAcceleration] = useState(DEFAULT_ADD_VALUES.accelerationMps2)
   const [addErrors, setAddErrors] = useState<Partial<Record<MemberField, string>>>({})
 
   const [generateCount, setGenerateCount] = useState('10')
@@ -180,7 +222,34 @@ export function GroupWorkspace({
   const [memberSearch, setMemberSearch] = useState('')
   const [page, setPage] = useState(0)
   const [editingMemberId, setEditingMemberId] = useState<string | null>(null)
+  const [memberEditValues, setMemberEditValues] = useState<MemberFormValues | null>(null)
+  const [memberEditErrors, setMemberEditErrors] = useState<
+    Partial<Record<MemberField, string>>
+  >({})
   const [memberFeedback, setMemberFeedback] = useState<string | null>(null)
+
+  const editingMember =
+    draft && editingMemberId
+      ? draft.members.find((member) => member.id === editingMemberId) ?? null
+      : null
+  const editingMemberKey = editingMember
+    ? [
+        editingMember.id,
+        editingMember.fullName,
+        editingMember.radiusM,
+        editingMember.maxSpeedMps,
+        editingMember.accelerationMps2,
+      ].join('\u0000')
+    : ''
+
+  const filteredMembers = useMemo(
+    () => (draft ? filterMembers(draft, memberSearch) : []),
+    [draft, memberSearch],
+  )
+  const pageCount = Math.max(1, Math.ceil(filteredMembers.length / PAGE_SIZE))
+  const safePage = Math.min(page, pageCount - 1)
+  const startIndex = safePage * PAGE_SIZE
+  const pageEntries = filteredMembers.slice(startIndex, startIndex + PAGE_SIZE)
 
   useEffect(() => {
     setGroupNameInput(draftName)
@@ -191,49 +260,127 @@ export function GroupWorkspace({
     setMemberSearch('')
     setPage(0)
     setEditingMemberId(null)
+    setMemberEditValues(null)
+    setMemberEditErrors({})
+    setAddFullName(DEFAULT_ADD_VALUES.fullName)
+    setAddRadius(DEFAULT_ADD_VALUES.radiusM)
+    setAddSpeed(DEFAULT_ADD_VALUES.maxSpeedMps)
+    setAddAcceleration(DEFAULT_ADD_VALUES.accelerationMps2)
     setAddErrors({})
-    setAddFullName('')
     setGenerationError(null)
     setMemberFeedback(null)
   }, [groupId])
 
-  const filteredMembers = useMemo(
-    () => (draft ? filterMembers(draft, memberSearch) : []),
-    [draft, memberSearch],
-  )
-  const pageCount = Math.max(1, Math.ceil(filteredMembers.length / PAGE_SIZE))
-  const safePage = Math.min(page, pageCount - 1)
-  const startIndex = safePage * PAGE_SIZE
-  const pageEntries = filteredMembers.slice(startIndex, startIndex + PAGE_SIZE)
-  const editingMember =
-    draft && editingMemberId
-      ? draft.members.find((member) => member.id === editingMemberId) ?? null
-      : null
+  // Сброс локальных форм после явного открытия/замены документа или отбрасывания
+  // правок. Форма редактирования участника остаётся открытой, если участник с тем
+  // же ID ещё существует, и получает актуальные поля из нового черновика.
+  useEffect(() => {
+    const current = useEditorStore.getState().groups.draft
+    setGroupNameInput(current?.name ?? '')
+    setGroupNameError(null)
+    setAddFullName(DEFAULT_ADD_VALUES.fullName)
+    setAddRadius(DEFAULT_ADD_VALUES.radiusM)
+    setAddSpeed(DEFAULT_ADD_VALUES.maxSpeedMps)
+    setAddAcceleration(DEFAULT_ADD_VALUES.accelerationMps2)
+    setAddErrors({})
+    setGenerationError(null)
+    setMemberFeedback(null)
+    if (editingMemberId) {
+      const currentMember =
+        current?.members.find((member) => member.id === editingMemberId) ?? null
+      if (currentMember) {
+        setMemberEditValues(memberToFormValues(currentMember))
+        setMemberEditErrors({})
+      } else {
+        setEditingMemberId(null)
+        setMemberEditValues(null)
+        setMemberEditErrors({})
+      }
+    } else {
+      setMemberEditValues(null)
+      setMemberEditErrors({})
+    }
+  }, [inputResetToken])
 
-  if (!draft) {
-    return (
-      <div
-        data-testid="group-workspace"
-        data-group-id=""
-        data-members="0"
-        className="mx-auto flex w-full max-w-5xl flex-col gap-3"
-      >
-        <div className="rounded-lg border border-dashed bg-card p-6 text-sm text-muted-foreground">
-          Группа не открыта: создайте новую, откройте сохранённую или импортируйте JSON.
-          Карта для работы с группой не нужна.
-        </div>
-      </div>
+  // Внешняя замена документа с теми же ID обновляет открытую форму участника,
+  // чтобы «Применить» не записало поверх импортированных данных старые поля.
+  useEffect(() => {
+    if (!editingMember) {
+      setMemberEditValues(null)
+      setMemberEditErrors({})
+      return
+    }
+    setMemberEditValues(memberToFormValues(editingMember))
+    setMemberEditErrors({})
+  }, [editingMemberKey])
+
+  const hasGroupNameChanges = draft ? groupNameInput !== draft.name : false
+  const hasAddChanges =
+    addFullName !== DEFAULT_ADD_VALUES.fullName ||
+    addRadius !== DEFAULT_ADD_VALUES.radiusM ||
+    addSpeed !== DEFAULT_ADD_VALUES.maxSpeedMps ||
+    addAcceleration !== DEFAULT_ADD_VALUES.accelerationMps2
+  const hasMemberEditChanges =
+    editingMember && memberEditValues
+      ? !memberFormValuesEqual(memberEditValues, memberToFormValues(editingMember))
+      : false
+  const hasUnappliedChanges =
+    draft !== null && (hasGroupNameChanges || hasAddChanges || hasMemberEditChanges)
+
+  const handleStartEdit = (member: Agent): void => {
+    setEditingMemberId(member.id)
+    setMemberEditValues(memberToFormValues(member))
+    setMemberEditErrors({})
+  }
+
+  const handleMemberFieldChange = (field: MemberField, value: string): void => {
+    setMemberEditValues((current) =>
+      current ? { ...current, [field]: value } : current,
     )
+    if (memberEditErrors[field]) {
+      setMemberEditErrors((current) => ({ ...current, [field]: undefined }))
+    }
+  }
+
+  const commitMemberEdit = (): GroupInputCommitResult => {
+    if (!editingMember || !memberEditValues) return { ok: true }
+    const validation = validateMemberForm(memberEditValues)
+    if (!validation.ok) {
+      setMemberEditErrors(validation.errors)
+      return {
+        ok: false,
+        message: firstError(validation.errors),
+        issues: memberFieldIssues(editingMember.id, validation.errors),
+      }
+    }
+    const changed = !memberFormValuesEqual(
+      memberEditValues,
+      memberToFormValues(editingMember),
+    )
+    if (changed) {
+      useEditorStore
+        .getState()
+        .updateGroupDraft((group) =>
+          replaceMember(group, editingMember.id, validation.member),
+        )
+      setMemberFeedback(`Параметры участника ${editingMember.id} обновлены`)
+    }
+    setMemberEditErrors({})
+    setEditingMemberId(null)
+    setMemberEditValues(null)
+    return { ok: true }
   }
 
   const handleGroupNameSubmit = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault()
+    if (!draft) return
     const result = validateGroupNameInput(groupNameInput)
     if (!result.ok) {
       setGroupNameError(result.message)
       return
     }
     setGroupNameError(null)
+    setGroupNameInput(result.name)
     useEditorStore.getState().updateGroupDraft((current) => setGroupName(current, result.name))
   }
 
@@ -257,8 +404,19 @@ export function GroupWorkspace({
       appendMembers(group, [{ id, ...result.member }]),
     )
     setAddErrors({})
-    setAddFullName('')
+    setAddFullName(DEFAULT_ADD_VALUES.fullName)
+    setAddRadius(DEFAULT_ADD_VALUES.radiusM)
+    setAddSpeed(DEFAULT_ADD_VALUES.maxSpeedMps)
+    setAddAcceleration(DEFAULT_ADD_VALUES.accelerationMps2)
     setMemberFeedback(`Участник добавлен в конец состава (ID: ${id})`)
+  }
+
+  const handleClearAddForm = (): void => {
+    setAddErrors({})
+    setAddFullName(DEFAULT_ADD_VALUES.fullName)
+    setAddRadius(DEFAULT_ADD_VALUES.radiusM)
+    setAddSpeed(DEFAULT_ADD_VALUES.maxSpeedMps)
+    setAddAcceleration(DEFAULT_ADD_VALUES.accelerationMps2)
   }
 
   const handleGenerate = (event: FormEvent<HTMLFormElement>): void => {
@@ -291,17 +449,13 @@ export function GroupWorkspace({
     setPage(0)
   }
 
-  const handleApplyMember = (memberId: string, next: Omit<Agent, 'id'>): void => {
-    useEditorStore.getState().updateGroupDraft((group) =>
-      replaceMember(group, memberId, next),
-    )
-    setEditingMemberId(null)
-    setMemberFeedback(`Параметры участника ${memberId} обновлены`)
-  }
-
   const handleRemoveMember = (memberId: string): void => {
     useEditorStore.getState().updateGroupDraft((group) => removeMember(group, memberId))
-    if (editingMemberId === memberId) setEditingMemberId(null)
+    if (editingMemberId === memberId) {
+      setEditingMemberId(null)
+      setMemberEditValues(null)
+      setMemberEditErrors({})
+    }
     setMemberFeedback(`Участник ${memberId} удалён`)
   }
 
@@ -319,11 +473,142 @@ export function GroupWorkspace({
     setPage(next)
   }
 
+  const commitUnappliedInputs = (): GroupInputCommitResult => {
+    const current = useEditorStore.getState().groups.draft
+    if (!current) return { ok: true }
+    const messages: string[] = []
+    const issues: FormatIssue[] = []
+    let nextGroupName: string | null = null
+
+    if (groupNameInput !== current.name) {
+      const result = validateGroupNameInput(groupNameInput)
+      if (!result.ok) {
+        setGroupNameError(result.message)
+        messages.push(result.message)
+        issues.push({ path: 'name', message: result.message })
+      } else {
+        setGroupNameError(null)
+        nextGroupName = result.name
+      }
+    }
+
+    const currentEditingMember = editingMemberId
+      ? current.members.find((member) => member.id === editingMemberId) ?? null
+      : null
+    let memberUpdate: { id: string; next: Omit<Agent, 'id'> } | null = null
+    if (currentEditingMember && memberEditValues) {
+      const baseline = memberToFormValues(currentEditingMember)
+      if (!memberFormValuesEqual(memberEditValues, baseline)) {
+        const result = validateMemberForm(memberEditValues)
+        if (!result.ok) {
+          setMemberEditErrors(result.errors)
+          messages.push(firstError(result.errors))
+          issues.push(...memberFieldIssues(currentEditingMember.id, result.errors))
+        } else {
+          memberUpdate = { id: currentEditingMember.id, next: result.member }
+        }
+      } else {
+        setMemberEditErrors({})
+      }
+    }
+
+    if (hasAddChanges) {
+      const result = validateMemberForm({
+        fullName: addFullName,
+        radiusM: addRadius,
+        maxSpeedMps: addSpeed,
+        accelerationMps2: addAcceleration,
+      })
+      if (!result.ok) {
+        setAddErrors(result.errors)
+        messages.push(firstError(result.errors))
+      } else {
+        setAddErrors({})
+        messages.push(
+          'Форма нового участника не применена: нажмите «Добавить участника» или очистите поля',
+        )
+      }
+    }
+
+    if (messages.length > 0) {
+      return {
+        ok: false,
+        message: messages.join('. '),
+        ...(issues.length > 0 ? { issues } : {}),
+      }
+    }
+
+    if (groupNameInput !== current.name && nextGroupName !== null) {
+      const normalizedName = nextGroupName
+      useEditorStore
+        .getState()
+        .updateGroupDraft((group) => setGroupName(group, normalizedName))
+      setGroupNameInput(normalizedName)
+    }
+    if (memberUpdate) {
+      const update = memberUpdate
+      useEditorStore
+        .getState()
+        .updateGroupDraft((group) => replaceMember(group, update.id, update.next))
+      setMemberEditErrors({})
+      setEditingMemberId(null)
+      setMemberEditValues(null)
+      setMemberFeedback(`Параметры участника ${update.id} обновлены`)
+    }
+    return { ok: true }
+  }
+
+  useEffect(() => {
+    const binding: GroupInputBinding = {
+      hasUnappliedChanges,
+      getSnapshot: () =>
+        JSON.stringify({
+          groupId: useEditorStore.getState().groups.draft?.id ?? '',
+          groupNameInput,
+          addFullName,
+          addRadius,
+          addSpeed,
+          addAcceleration,
+          editingMemberId,
+          memberEditValues,
+        }),
+      commit: commitUnappliedInputs,
+    }
+    registerInputBinding(binding)
+  }, [
+    registerInputBinding,
+    hasUnappliedChanges,
+    groupNameInput,
+    addFullName,
+    addRadius,
+    addSpeed,
+    addAcceleration,
+    editingMemberId,
+    memberEditValues,
+  ])
+
+  if (!draft) {
+    return (
+      <div
+        data-testid="group-workspace"
+        data-group-id=""
+        data-members="0"
+        className="mx-auto flex w-full max-w-5xl flex-col gap-3"
+      >
+        <div className="rounded-lg border border-dashed bg-card p-6 text-sm text-muted-foreground">
+          Группа не открыта: создайте новую, откройте сохранённую или импортируйте JSON.
+          Карта для работы с группой не нужна.
+        </div>
+      </div>
+    )
+  }
+
   return (
     <div
       data-testid="group-workspace"
       data-group-id={draft.id}
       data-members={draft.members.length}
+      data-unapplied={hasUnappliedChanges ? 'true' : 'false'}
       className="mx-auto flex w-full max-w-5xl flex-col gap-3"
     >
       <section className="space-y-2 rounded-lg border bg-card p-3">
@@ -353,7 +638,10 @@ export function GroupWorkspace({
               aria-invalid={Boolean(groupNameError)}
               className={inputClass}
               value={groupNameInput}
-              onChange={(event) => setGroupNameInput(event.target.value)}
+              onChange={(event) => {
+                setGroupNameInput(event.target.value)
+                if (groupNameError) setGroupNameError(null)
+              }}
             />
           </Field>
           <Button type="submit" size="xs" variant="secondary">
@@ -434,9 +722,20 @@ export function GroupWorkspace({
                 />
               </Field>
             </div>
-            <Button type="submit" size="xs" variant="secondary">
-              Добавить участника
-            </Button>
+            <div className="flex flex-wrap gap-1.5">
+              <Button type="submit" size="xs" variant="secondary">
+                Добавить участника
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                onClick={handleClearAddForm}
+                disabled={!hasAddChanges && Object.keys(addErrors).length === 0}
+              >
+                Очистить
+              </Button>
+            </div>
           </form>
         </section>
 
@@ -520,12 +819,21 @@ export function GroupWorkspace({
           </Field>
         </div>
 
-        {editingMember && (
+        {editingMember && memberEditValues && (
           <MemberEditForm
             key={editingMember.id}
             member={editingMember}
-            onApply={handleApplyMember}
-            onCancel={() => setEditingMemberId(null)}
+            values={memberEditValues}
+            errors={memberEditErrors}
+            onChange={handleMemberFieldChange}
+            onSubmit={() => {
+              commitMemberEdit()
+            }}
+            onCancel={() => {
+              setEditingMemberId(null)
+              setMemberEditValues(null)
+              setMemberEditErrors({})
+            }}
           />
         )}
 
@@ -575,7 +883,7 @@ export function GroupWorkspace({
                           size="xs"
                           variant="outline"
                           aria-label={`Изменить участника ${member.id}`}
-                          onClick={() => setEditingMemberId(member.id)}
+                          onClick={() => handleStartEdit(member)}
                         >
                           Изменить
                         </Button>

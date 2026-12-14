@@ -40,6 +40,26 @@ export interface PendingGroupDeletion {
   unsavedChanges: boolean
 }
 
+export type GroupInputCommitResult =
+  | { ok: true }
+  | { ok: false; message: string; issues?: FormatIssue[] }
+
+/**
+ * Связь между локальными формами группы (имя, форма участника, добавление)
+ * и документом: позволяет учитывать неприменённый ввод как несохранённый,
+ * коммитить его при сохранении и проверять изменения во время импорта.
+ */
+export interface GroupInputBinding {
+  hasUnappliedChanges: boolean
+  getSnapshot: () => string
+  commit: () => GroupInputCommitResult
+}
+
+interface EditBaseline {
+  draftJson: string | null
+  inputSnapshot: string
+}
+
 function conflictMessage(reason: ImportConflictReason): string {
   switch (reason) {
     case 'exists':
@@ -68,6 +88,10 @@ export function useGroupDocuments(options: UseGroupDocumentsOptions = {}) {
   const [pendingReplacement, setPendingReplacement] =
     useState<PendingGroupReplacement | null>(null)
   const [pendingDeletion, setPendingDeletion] = useState<PendingGroupDeletion | null>(null)
+  const [hasUnappliedChanges, setHasUnappliedChanges] = useState(false)
+  const [inputResetToken, setInputResetToken] = useState(0)
+  const inputBindingRef = useRef<GroupInputBinding | null>(null)
+  const unappliedRef = useRef(false)
   const pendingImportRaw = useEditorStore((state) => state.pendingImport)
   const pendingImport =
     pendingImportRaw && pendingImportRaw.kind === 'group' ? pendingImportRaw : null
@@ -102,10 +126,10 @@ export function useGroupDocuments(options: UseGroupDocumentsOptions = {}) {
   }, [refreshGroups])
 
   const draft = groupSlot.draft
-  const hasUnsavedChanges = (() => {
-    if (!draft) return false
-    return groupSlot.dirty || !storedIds.has(draft.id)
-  })()
+  const baseUnsaved =
+    draft !== null && (groupSlot.dirty || !storedIds.has(draft.id))
+  const hasUnsavedChanges =
+    baseUnsaved || (draft !== null && hasUnappliedChanges)
 
   useEffect(() => {
     if (!hasUnsavedChanges) return
@@ -117,8 +141,38 @@ export function useGroupDocuments(options: UseGroupDocumentsOptions = {}) {
     return () => window.removeEventListener('beforeunload', handleBeforeUnload)
   }, [hasUnsavedChanges])
 
+  const registerInputBinding = useCallback((binding: GroupInputBinding): void => {
+    inputBindingRef.current = binding
+    unappliedRef.current = binding.hasUnappliedChanges
+    setHasUnappliedChanges(binding.hasUnappliedChanges)
+  }, [])
+
+  const currentDraftJson = (): string | null => {
+    const current = useEditorStore.getState().groups.draft
+    return current ? JSON.stringify(current) : null
+  }
+
+  const currentInputSnapshot = (): string =>
+    inputBindingRef.current?.getSnapshot() ?? ''
+
+  const captureBaseline = useCallback(
+    (): EditBaseline => ({
+      draftJson: currentDraftJson(),
+      inputSnapshot: currentInputSnapshot(),
+    }),
+    [],
+  )
+
+  const hasEditsChangedSince = useCallback((baseline: EditBaseline): boolean => {
+    return (
+      currentDraftJson() !== baseline.draftJson ||
+      currentInputSnapshot() !== baseline.inputSnapshot
+    )
+  }, [])
+
   const openDraft = useCallback((group: GroupEntity): void => {
     useEditorStore.getState().openGroupDraft(group)
+    setInputResetToken((token) => token + 1)
   }, [])
 
   const openImportedGroup = useCallback(
@@ -134,21 +188,51 @@ export function useGroupDocuments(options: UseGroupDocumentsOptions = {}) {
   )
 
   const handleImportResult = useCallback(
-    async (result: ImportResult): Promise<void> => {
+    async (
+      result: ImportResult,
+      baseline?: EditBaseline,
+      fileName?: string,
+    ): Promise<void> => {
       if (result.status === 'imported') {
         if (result.document.kind !== 'group') {
           setNotice({ tone: 'error', message: 'Ожидался документ группы' })
           return
         }
         await refreshGroups()
+        const group = result.entity as GroupEntity
+        if (baseline && hasEditsChangedSince(baseline)) {
+          setNotice({
+            tone: 'warning',
+            message: `Группа «${group.name}» импортирована, но в текущей группе есть несохранённые правки — подтвердите открытие`,
+          })
+          setPendingReplacement({ kind: 'open', group: structuredClone(group) })
+          return
+        }
         openImportedGroup(
-          result.entity as GroupEntity,
-          `Группа «${result.entity.name}» импортирована из JSON`,
+          group,
+          `Группа «${group.name}» импортирована из JSON`,
           result.diagnostics,
         )
         return
       }
       if (result.status === 'conflict') {
+        if (baseline && hasEditsChangedSince(baseline)) {
+          if (result.document.kind !== 'group') {
+            setNotice({ tone: 'error', message: 'Ожидался документ группы' })
+            return
+          }
+          setNotice({
+            tone: 'warning',
+            message:
+              'Во время импорта появились несохранённые правки — подтвердите импорт ещё раз',
+          })
+          setPendingReplacement({
+            kind: 'import',
+            document: result.document,
+            fileName: fileName ?? `${result.id}.json`,
+          })
+          return
+        }
         useEditorStore.getState().holdImportConflict(result)
         setNotice({ tone: 'warning', message: conflictMessage(result.reason) })
         return
@@ -163,7 +247,7 @@ export function useGroupDocuments(options: UseGroupDocumentsOptions = {}) {
       }
       setNotice({ tone: 'info', message: 'Импорт отменён' })
     },
-    [openImportedGroup, refreshGroups],
+    [hasEditsChangedSince, openImportedGroup, refreshGroups],
   )
 
   const executeAction = useCallback(
@@ -178,9 +262,11 @@ export function useGroupDocuments(options: UseGroupDocumentsOptions = {}) {
         setNotice({ tone: 'success', message: `Открыта группа «${action.group.name}»` })
         return
       }
+      const baseline = captureBaseline()
       setBusy(true)
       try {
-        await handleImportResult(await repository.importDocument(action.document))
+        const result = await repository.importDocument(action.document)
+        await handleImportResult(result, baseline, action.fileName)
       } catch (error) {
         setNotice({
           tone: 'error',
@@ -192,15 +278,18 @@ export function useGroupDocuments(options: UseGroupDocumentsOptions = {}) {
         setBusy(false)
       }
     },
-    [handleImportResult, openDraft, repository],
+    [captureBaseline, handleImportResult, openDraft, repository],
   )
 
   const requestReplacement = useCallback(
     (action: PendingGroupReplacement): void => {
-      const current = useEditorStore.getState().groups.draft
+      const slot = useEditorStore.getState().groups
+      const current = slot.draft
       const dirtyNow =
         current !== null &&
-        (useEditorStore.getState().groups.dirty || !storedIdsRef.current.has(current.id))
+        (slot.dirty ||
+          !storedIdsRef.current.has(current.id) ||
+          unappliedRef.current)
       if (dirtyNow) {
         setPendingReplacement(action)
         return
@@ -290,6 +379,7 @@ export function useGroupDocuments(options: UseGroupDocumentsOptions = {}) {
       }
       setBusy(true)
       try {
+        const baseline = captureBaseline()
         const result = await useEditorStore
           .getState()
           .resolveImportConflict(repository, 'replace')
@@ -298,7 +388,7 @@ export function useGroupDocuments(options: UseGroupDocumentsOptions = {}) {
           setNotice({ tone: 'warning', message: conflictMessage(result.reason) })
           return
         }
-        await handleImportResult(result)
+        await handleImportResult(result, baseline)
       } catch (error) {
         setNotice({
           tone: 'error',
@@ -310,17 +400,37 @@ export function useGroupDocuments(options: UseGroupDocumentsOptions = {}) {
         setBusy(false)
       }
     },
-    [handleImportResult, repository],
+    [captureBaseline, handleImportResult, repository],
   )
 
-  const saveCurrentGroup = useCallback(async (): Promise<void> => {
-    const current = useEditorStore.getState().groups.draft
+  const commitPendingInputs = useCallback((): GroupInputCommitResult => {
+    const binding = inputBindingRef.current
+    if (!binding) return { ok: true }
+    return binding.commit()
+  }, [])
+
+  const saveCurrentGroup = useCallback(async (): Promise<boolean> => {
+    let current = useEditorStore.getState().groups.draft
     if (!current) {
       setNotice({ tone: 'warning', message: 'Группа не открыта' })
-      return
+      return false
     }
     setBusy(true)
     try {
+      const committed = commitPendingInputs()
+      if (!committed.ok) {
+        setNotice({
+          tone: 'error',
+          message: committed.message,
+          ...(committed.issues ? { issues: committed.issues } : {}),
+        })
+        return false
+      }
+      current = useEditorStore.getState().groups.draft
+      if (!current) {
+        setNotice({ tone: 'warning', message: 'Группа не открыта' })
+        return false
+      }
       // Инвариант: агент принадлежит ровно одной группе. Проверяем актуальные
       // сохранённые записи, чтобы не пропустить конфликт из другого места.
       const storedRead = await repository.readGroups()
@@ -334,7 +444,7 @@ export function useGroupDocuments(options: UseGroupDocumentsOptions = {}) {
             message: `Агент ${conflict.agentId} уже принадлежит группе «${conflict.groupName}» (${conflict.groupId})`,
           })),
         })
-        return
+        return false
       }
       const result = await useEditorStore.getState().saveGroupDraft(repository)
       if (result.status === 'saved') {
@@ -343,15 +453,18 @@ export function useGroupDocuments(options: UseGroupDocumentsOptions = {}) {
           tone: 'success',
           message: `Группа «${result.entity.name}» сохранена в IndexedDB`,
         })
-      } else if (result.status === 'invalid') {
+        return true
+      }
+      if (result.status === 'invalid') {
         setNotice({
           tone: 'error',
           message: 'Черновик группы не прошёл проверку схемы',
           issues: result.issues,
         })
-      } else {
-        setNotice({ tone: 'warning', message: 'Группа не открыта' })
+        return false
       }
+      setNotice({ tone: 'warning', message: 'Группа не открыта' })
+      return false
     } catch (error) {
       setNotice({
         tone: 'error',
@@ -359,10 +472,11 @@ export function useGroupDocuments(options: UseGroupDocumentsOptions = {}) {
           error instanceof Error ? error.message : 'неизвестная ошибка'
         }`,
       })
+      return false
     } finally {
       setBusy(false)
     }
-  }, [refreshGroups, repository])
+  }, [commitPendingInputs, refreshGroups, repository])
 
   const downloadCurrentGroup = useCallback((): void => {
     const current = useEditorStore.getState().groups.draft
@@ -396,11 +510,16 @@ export function useGroupDocuments(options: UseGroupDocumentsOptions = {}) {
   }, [])
 
   const requestDeleteStoredGroup = useCallback((group: GroupEntity): void => {
+    const slot = useEditorStore.getState().groups
+    const current = slot.draft
+    const deletingCurrent = current?.id === group.id
     setPendingDeletion({
       id: group.id,
       name: group.name,
       stored: true,
-      unsavedChanges: false,
+      unsavedChanges:
+        deletingCurrent &&
+        (slot.dirty || unappliedRef.current || !storedIdsRef.current.has(group.id)),
     })
   }, [])
 
@@ -413,7 +532,7 @@ export function useGroupDocuments(options: UseGroupDocumentsOptions = {}) {
       id: current.id,
       name: current.name,
       stored,
-      unsavedChanges: slot.dirty || !stored,
+      unsavedChanges: slot.dirty || !stored || unappliedRef.current,
     })
   }, [])
 
@@ -459,6 +578,22 @@ export function useGroupDocuments(options: UseGroupDocumentsOptions = {}) {
 
   const revertCurrentGroup = useCallback((): void => {
     useEditorStore.getState().revertGroupDraft()
+    setInputResetToken((token) => token + 1)
+  }, [])
+
+  const discardPendingChanges = useCallback((): void => {
+    const slot = useEditorStore.getState().groups
+    const current = slot.draft
+    if (!current) {
+      setInputResetToken((token) => token + 1)
+      return
+    }
+    if (storedIdsRef.current.has(current.id)) {
+      useEditorStore.getState().revertGroupDraft()
+    } else {
+      useEditorStore.getState().clearGroupDraft()
+    }
+    setInputResetToken((token) => token + 1)
   }, [])
 
   return {
@@ -475,6 +610,9 @@ export function useGroupDocuments(options: UseGroupDocumentsOptions = {}) {
     pendingDeletion,
     pendingImport: pendingImport as ImportConflict | null,
     hasUnsavedChanges,
+    hasUnappliedChanges,
+    inputResetToken,
+    registerInputBinding,
     refreshGroups,
     createGroup,
     openStoredGroup,
@@ -483,6 +621,7 @@ export function useGroupDocuments(options: UseGroupDocumentsOptions = {}) {
     saveCurrentGroup,
     downloadCurrentGroup,
     revertCurrentGroup,
+    discardPendingChanges,
     deleteCurrentGroup: requestDeleteCurrentGroup,
     requestDeleteStoredGroup,
     confirmPendingDeletion,

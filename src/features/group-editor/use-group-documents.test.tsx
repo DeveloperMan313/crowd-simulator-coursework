@@ -300,4 +300,181 @@ describe('документы группы поверх Zustand и IndexedDB', ()
     })
     expect(result.current.draft).toBeNull()
   })
+
+  it('не теряет правки, сделанные во время ожидания импорта новой группы', async () => {
+    const repo = createRepo()
+    const current = makeGroup({ id: 'group-current', name: 'Текущая', memberIds: ['cur-1'] })
+    await repo.saveGroup(current)
+    const originalImport = repo.importDocument.bind(repo)
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    repo.importDocument = async (document, options) => {
+      await gate
+      return originalImport(document, options)
+    }
+
+    const incoming = makeGroup({ id: 'group-incoming', name: 'Входящая', memberIds: ['in-1'] })
+    const formatted = formatGroupDocument(incoming)
+    expect(formatted.ok).toBe(true)
+    if (!formatted.ok) return
+
+    const { result } = setup(repo)
+    await waitFor(() => expect(result.current.loadingGroups).toBe(false))
+    act(() => {
+      result.current.openStoredGroup(current)
+    })
+    await waitFor(() => expect(result.current.draft?.id).toBe(current.id))
+
+    act(() => {
+      result.current.importGroupJson(formatted.json, formatted.fileName)
+    })
+    await waitFor(() => expect(result.current.busy).toBe(true))
+    act(() => {
+      useEditorStore.getState().updateGroupDraft((group) =>
+        setGroupName(group, 'Правка во время импорта'),
+      )
+    })
+    expect(result.current.hasUnsavedChanges).toBe(true)
+
+    await act(async () => {
+      release()
+    })
+    await waitFor(() =>
+      expect(result.current.pendingReplacement).toMatchObject({
+        kind: 'open',
+        group: { id: 'group-incoming' },
+      }),
+    )
+    expect(result.current.busy).toBe(false)
+    expect(await repo.getGroup('group-incoming')).toBeDefined()
+    expect(result.current.draft?.id).toBe('group-current')
+    expect(result.current.draft?.name).toBe('Правка во время импорта')
+    expect(result.current.pendingImport).toBeNull()
+
+    act(() => {
+      result.current.cancelPendingReplacement()
+    })
+    expect(result.current.draft?.name).toBe('Правка во время импорта')
+    expect(result.current.hasUnsavedChanges).toBe(true)
+  })
+
+  it('не открывает диалог конфликта поверх правок, сделанных во время ожидания импорта', async () => {
+    const repo = createRepo()
+    const target = makeGroup({ id: 'group-target', name: 'Цель', memberIds: ['target-1'] })
+    const current = makeGroup({ id: 'group-current', name: 'Текущая', memberIds: ['cur-1'] })
+    await repo.saveGroup(target)
+    await repo.saveGroup(current)
+    const originalImport = repo.importDocument.bind(repo)
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    repo.importDocument = async (document, options) => {
+      await gate
+      return originalImport(document, options)
+    }
+
+    const incoming = makeGroup({ id: 'group-target', name: 'Замена', memberIds: ['target-1'] })
+    const formatted = formatGroupDocument(incoming)
+    expect(formatted.ok).toBe(true)
+    if (!formatted.ok) return
+
+    const { result } = setup(repo)
+    await waitFor(() => expect(result.current.loadingGroups).toBe(false))
+    act(() => {
+      result.current.openStoredGroup(current)
+    })
+    await waitFor(() => expect(result.current.draft?.id).toBe(current.id))
+
+    act(() => {
+      result.current.importGroupJson(formatted.json, formatted.fileName)
+    })
+    await waitFor(() => expect(result.current.busy).toBe(true))
+    act(() => {
+      useEditorStore.getState().updateGroupDraft((group) =>
+        setGroupName(group, 'Правка Б во время импорта'),
+      )
+    })
+
+    await act(async () => {
+      release()
+    })
+    await waitFor(() =>
+      expect(result.current.pendingReplacement).toMatchObject({
+        kind: 'import',
+        fileName: formatted.fileName,
+      }),
+    )
+    expect(result.current.busy).toBe(false)
+    expect(result.current.pendingImport).toBeNull()
+    expect(useEditorStore.getState().pendingImport).toBeNull()
+    expect(result.current.draft?.name).toBe('Правка Б во время импорта')
+    expect((await repo.getGroup('group-target'))?.name).toBe('Цель')
+
+    act(() => {
+      result.current.cancelPendingReplacement()
+    })
+    expect(result.current.draft?.name).toBe('Правка Б во время импорта')
+    expect(result.current.hasUnsavedChanges).toBe(true)
+  })
+
+  it('учитывает неприменённый ввод, появившийся во время ожидания импорта', async () => {
+    const repo = createRepo()
+    const current = makeGroup({ id: 'group-current', name: 'Текущая', memberIds: ['cur-1'] })
+    await repo.saveGroup(current)
+    const originalImport = repo.importDocument.bind(repo)
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    repo.importDocument = async (document, options) => {
+      await gate
+      return originalImport(document, options)
+    }
+    const incoming = makeGroup({ id: 'group-incoming', name: 'Входящая', memberIds: ['in-1'] })
+    const formatted = formatGroupDocument(incoming)
+    expect(formatted.ok).toBe(true)
+    if (!formatted.ok) return
+
+    const { result } = setup(repo)
+    await waitFor(() => expect(result.current.loadingGroups).toBe(false))
+    act(() => {
+      result.current.openStoredGroup(current)
+    })
+    await waitFor(() => expect(result.current.draft?.id).toBe(current.id))
+    act(() => {
+      result.current.registerInputBinding({
+        hasUnappliedChanges: false,
+        getSnapshot: () => 'before',
+        commit: () => ({ ok: true }),
+      })
+    })
+    act(() => {
+      result.current.importGroupJson(formatted.json, formatted.fileName)
+    })
+    await waitFor(() => expect(result.current.busy).toBe(true))
+    act(() => {
+      result.current.registerInputBinding({
+        hasUnappliedChanges: true,
+        getSnapshot: () => 'after',
+        commit: () => ({ ok: true }),
+      })
+    })
+    expect(result.current.hasUnsavedChanges).toBe(true)
+
+    await act(async () => {
+      release()
+    })
+    await waitFor(() =>
+      expect(result.current.pendingReplacement).toMatchObject({
+        kind: 'open',
+        group: { id: 'group-incoming' },
+      }),
+    )
+    expect(result.current.draft?.id).toBe('group-current')
+    expect(result.current.draft?.name).toBe('Текущая')
+    expect(result.current.pendingImport).toBeNull()
+  })
 })
