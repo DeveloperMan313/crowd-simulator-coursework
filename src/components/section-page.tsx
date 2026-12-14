@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Separator } from '@/components/ui/separator'
@@ -5,9 +6,11 @@ import type { SectionInfo } from '@/lib/sections'
 
 interface SectionPageProps {
   section: SectionInfo
+  children?: ReactNode
+  workspaceBadge?: ReactNode
 }
 
-export function SectionPage({ section }: SectionPageProps) {
+export function SectionPage({ section, children, workspaceBadge = 'Каркас' }: SectionPageProps) {
   return (
     <div className="mx-auto grid w-full max-w-7xl flex-1 content-start gap-4 p-4 md:grid-cols-[18rem_minmax(0,1fr)] lg:gap-6">
       <aside aria-label={`Сведения о разделе «${section.label}»`}>
@@ -37,15 +40,17 @@ export function SectionPage({ section }: SectionPageProps) {
           <CardHeader className="px-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <CardTitle>Рабочая область</CardTitle>
-              <Badge variant="secondary">Каркас</Badge>
+              <Badge variant="secondary">{workspaceBadge}</Badge>
             </div>
             <CardDescription>{section.workspaceNote}</CardDescription>
           </CardHeader>
           <Separator />
           <CardContent className="px-5">
-            <p className="text-sm text-muted-foreground">
-              Раздел подготовлен как часть каркаса приложения. Функциональность появится на следующих этапах.
-            </p>
+            {children ?? (
+              <p className="text-sm text-muted-foreground">
+                Раздел подготовлен как часть каркаса приложения. Функциональность появится на следующих этапах.
+              </p>
+            )}
           </CardContent>
         </Card>
       </main>
