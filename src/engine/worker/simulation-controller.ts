@@ -1,0 +1,643 @@
+import {
+  isSimulationSpeed,
+  validateSimulationLaunch,
+  type AppliedSimulationSettings,
+  type SelectedAgentDetails,
+  type SimulationAgentDescriptor,
+  type SimulationLaunchInput,
+  type SimulationLaunchValidation,
+  type SimulationPreparationProgress,
+  type SimulationRunStatus,
+  type SimulationSpeed,
+} from '@/engine/core'
+import type { ExperimentPeriod } from '@/models/schedule'
+import {
+  SIMULATION_PROTOCOL_VERSION,
+  isWorkerToControllerMessage,
+  type CommandResultMessage,
+  type ControllerToWorkerMessage,
+  type LaunchRejectedMessage,
+  type PreparedMessage,
+  type PreparationProgressMessage,
+  type SimulationCommandKind,
+  type SnapshotMessage,
+  type WorkerErrorMessage,
+} from './protocol'
+
+export interface SimulationWorkerLike {
+  postMessage(message: unknown, transfer?: Transferable[]): void
+  terminate(): void
+  addEventListener(
+    type: 'message',
+    listener: (event: MessageEvent) => void,
+  ): void
+  addEventListener(type: 'error', listener: (event: ErrorEvent) => void): void
+}
+
+export interface SimulationControllerOptions {
+  readonly createWorker?: () => SimulationWorkerLike
+  readonly worker?: SimulationWorkerLike
+}
+
+export function createSimulationWorker(): SimulationWorkerLike {
+  return new Worker(new URL('./simulation.worker.ts', import.meta.url), {
+    type: 'module',
+  }) as unknown as SimulationWorkerLike
+}
+
+export type ControllerLaunchResult =
+  | { readonly ok: true; readonly runId: string }
+  | { readonly ok: false; readonly validation: SimulationLaunchValidation }
+
+export type SimulationCommandResult = Omit<
+  CommandResultMessage,
+  'protocolVersion' | 'runId' | 'requestId' | 'kind'
+>
+
+export interface SimulationControllerState {
+  readonly status: SimulationRunStatus
+  readonly runId: string | null
+  readonly speed: SimulationSpeed
+  readonly progress: SimulationPreparationProgress | null
+  readonly appliedSettings: AppliedSimulationSettings | null
+  readonly agents: readonly SimulationAgentDescriptor[]
+  readonly period: ExperimentPeriod | null
+  readonly seed: number | null
+  readonly goalPointIds: readonly string[]
+  readonly unreachableGoalIds: readonly string[]
+  readonly lastSnapshot: SnapshotMessage | null
+  readonly validation: SimulationLaunchValidation | null
+  readonly error: { readonly code: string; readonly message: string } | null
+}
+
+export type SimulationControllerEvent =
+  | {
+      readonly type: 'launchRejected'
+      readonly runId: string | null
+      readonly validation: SimulationLaunchValidation
+    }
+  | {
+      readonly type: 'preparationProgress'
+      readonly message: PreparationProgressMessage
+    }
+  | { readonly type: 'prepared'; readonly message: PreparedMessage }
+  | { readonly type: 'snapshot'; readonly message: SnapshotMessage }
+  | {
+      readonly type: 'commandResult'
+      readonly result: SimulationCommandResult
+    }
+  | {
+      readonly type: 'error'
+      readonly error: {
+        readonly runId: string | null
+        readonly code: string
+        readonly message: string
+        readonly status: SimulationRunStatus
+      }
+    }
+
+export interface SimulationControllerSnapshotView {
+  readonly snapshot: SnapshotMessage | null
+  readonly selectedAgent: SelectedAgentDetails | null
+}
+
+interface PendingCommand {
+  readonly runId: string
+  readonly command: SimulationCommandKind
+  resolve(result: SimulationCommandResult): void
+}
+
+interface PendingLaunch {
+  readonly requestId: string
+  readonly runId: string
+  resolve(result: ControllerLaunchResult): void
+}
+
+function failedValidation(
+  code: string,
+  message: string,
+): SimulationLaunchValidation {
+  return Object.freeze({
+    ready: false,
+    diagnostics: Object.freeze([]),
+    issues: Object.freeze([Object.freeze({ code, message })]),
+    missingGroupIds: Object.freeze([]),
+  })
+}
+
+const INITIAL_STATE: SimulationControllerState = Object.freeze({
+  status: 'idle',
+  runId: null,
+  speed: 1,
+  progress: null,
+  appliedSettings: null,
+  agents: Object.freeze([]),
+  period: null,
+  seed: null,
+  goalPointIds: Object.freeze([]),
+  unreachableGoalIds: Object.freeze([]),
+  lastSnapshot: null,
+  validation: null,
+  error: null,
+})
+
+/**
+ * Контроллер запуска для будущего UI: проверяет задание до отправки в Worker,
+ * хранит последнее состояние, подтверждает полученные снимки и защищает UI от
+ * устаревших ответов по runId, sequence и requestId.
+ */
+export class SimulationController {
+  private readonly worker: SimulationWorkerLike
+  private readonly ownsWorker: boolean
+  private state: SimulationControllerState = INITIAL_STATE
+  private readonly listeners = new Set<
+    (event: SimulationControllerEvent) => void
+  >()
+  private readonly pendingCommands = new Map<string, PendingCommand>()
+  private pendingLaunch: PendingLaunch | null = null
+  private runCounter = 0
+  private requestCounter = 0
+  private lastSnapshotSequence = 0
+  private disposed = false
+
+  constructor(options: SimulationControllerOptions = {}) {
+    if (options.worker) {
+      this.worker = options.worker
+      this.ownsWorker = false
+    } else {
+      this.worker = (options.createWorker ?? createSimulationWorker)()
+      this.ownsWorker = true
+    }
+    this.worker.addEventListener('message', (event) => {
+      this.handleMessage(event.data)
+    })
+    this.worker.addEventListener('error', (event) => {
+      const message =
+        event.message ||
+        (event.error instanceof Error
+          ? event.error.message
+          : 'Ошибка Dedicated Web Worker')
+      this.handleWorkerError(message)
+    })
+  }
+
+  get status(): SimulationRunStatus {
+    return this.state.status
+  }
+
+  get runId(): string | null {
+    return this.state.runId
+  }
+
+  get speed(): SimulationSpeed {
+    return this.state.speed
+  }
+
+  getState(): SimulationControllerState {
+    return this.state
+  }
+
+  getLastSnapshot(): SimulationControllerSnapshotView {
+    return {
+      snapshot: this.state.lastSnapshot,
+      selectedAgent: this.state.lastSnapshot?.selectedAgent ?? null,
+    }
+  }
+
+  subscribe(listener: (event: SimulationControllerEvent) => void): () => void {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
+
+  /** Проверяет задание и при успехе отправляет его в Worker. */
+  launch(input: SimulationLaunchInput): Promise<ControllerLaunchResult> {
+    if (this.disposed) {
+      return Promise.resolve({
+        ok: false,
+        validation: failedValidation('DISPOSED', 'Контроллер остановлен'),
+      })
+    }
+    const validation = validateSimulationLaunch(input)
+    if (!validation.ready) {
+      this.state = { ...this.state, validation }
+      this.emit({
+        type: 'launchRejected',
+        runId: null,
+        validation,
+      })
+      return Promise.resolve({ ok: false, validation })
+    }
+
+    this.cancelPendingWork('SUPERSEDED', 'Запущен новый эксперимент')
+    const runId = `run-${++this.runCounter}`
+    const requestId = `cmd-${++this.requestCounter}`
+    this.lastSnapshotSequence = 0
+    this.state = {
+      ...INITIAL_STATE,
+      status: 'preparing',
+      runId,
+    }
+    return new Promise<ControllerLaunchResult>((resolve) => {
+      this.pendingLaunch = { requestId, runId, resolve }
+      try {
+        this.post({
+          protocolVersion: SIMULATION_PROTOCOL_VERSION,
+          kind: 'launch',
+          runId,
+          requestId,
+          input,
+        })
+      } catch (error) {
+        this.pendingLaunch = null
+        const failed = failedValidation(
+          'WORKER_ERROR',
+          error instanceof Error ? error.message : String(error),
+        )
+        this.state = {
+          ...this.state,
+          status: 'failed',
+          validation: failed,
+        }
+        resolve({ ok: false, validation: failed })
+      }
+    })
+  }
+
+  start(input: SimulationLaunchInput): Promise<ControllerLaunchResult> {
+    return this.launch(input)
+  }
+
+  cancelPreparation(): Promise<SimulationCommandResult> {
+    return this.sendCommand('cancelPreparation', {})
+  }
+
+  pause(): Promise<SimulationCommandResult> {
+    return this.sendCommand('pause', {})
+  }
+
+  resume(): Promise<SimulationCommandResult> {
+    return this.sendCommand('resume', {})
+  }
+
+  reset(): Promise<SimulationCommandResult> {
+    return this.sendCommand('reset', {})
+  }
+
+  setSpeed(speed: number): Promise<SimulationCommandResult> {
+    return this.sendCommand('setSpeed', { speed })
+  }
+
+  selectAgent(agentId: string | null): Promise<SimulationCommandResult> {
+    return this.sendCommand('selectAgent', { agentId })
+  }
+
+  requestSnapshot(): Promise<SimulationCommandResult> {
+    return this.sendCommand('requestSnapshot', {})
+  }
+
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    this.cancelPendingWork('DISPOSED', 'Контроллер остановлен')
+    if (this.ownsWorker) {
+      this.worker.terminate()
+    }
+    this.listeners.clear()
+  }
+
+  private sendCommand(
+    command: SimulationCommandKind,
+    payload:
+      | { readonly speed: number }
+      | { readonly agentId: string | null }
+      | Record<string, never>,
+  ): Promise<SimulationCommandResult> {
+    const runId = this.state.runId
+    if (this.disposed || !runId) {
+      return Promise.resolve({
+        ok: false,
+        command,
+        status: this.disposed ? 'failed' : this.state.status,
+        code: this.disposed ? 'DISPOSED' : 'NO_RUN',
+        message: 'Нет активного запуска',
+      })
+    }
+    const requestId = `cmd-${++this.requestCounter}`
+    return new Promise<SimulationCommandResult>((resolve) => {
+      this.pendingCommands.set(requestId, { runId, command, resolve })
+      try {
+        const message = {
+          protocolVersion: SIMULATION_PROTOCOL_VERSION,
+          kind: command,
+          runId,
+          requestId,
+          ...payload,
+        } as ControllerToWorkerMessage
+        this.post(message)
+      } catch (error) {
+        this.pendingCommands.delete(requestId)
+        resolve({
+          ok: false,
+          command,
+          status: this.state.status,
+          code: 'WORKER_ERROR',
+          message: error instanceof Error ? error.message : String(error),
+        })
+      }
+    })
+  }
+
+  private handleMessage(raw: unknown): void {
+    if (this.disposed) return
+    if (!isWorkerToControllerMessage(raw)) return
+    switch (raw.kind) {
+      case 'launchRejected':
+        this.handleLaunchRejected(raw)
+        return
+      case 'preparationProgress':
+        this.handlePreparationProgress(raw)
+        return
+      case 'prepared':
+        this.handlePrepared(raw)
+        return
+      case 'snapshot':
+        this.handleSnapshot(raw)
+        return
+      case 'commandResult':
+        this.handleCommandResult(raw)
+        return
+      case 'error':
+        this.handleWorkerMessageError(raw)
+        return
+    }
+  }
+
+  private handleLaunchRejected(message: LaunchRejectedMessage): void {
+    const launch = this.pendingLaunch
+    if (launch && launch.requestId === message.requestId) {
+      this.pendingLaunch = null
+      launch.resolve({ ok: false, validation: message.validation })
+      if (this.state.runId === message.runId) {
+        this.state = {
+          ...this.state,
+          status: 'idle',
+          runId: null,
+          validation: message.validation,
+        }
+      }
+      this.emit({
+        type: 'launchRejected',
+        runId: message.runId,
+        validation: message.validation,
+      })
+      return
+    }
+    if (this.state.runId === message.runId) {
+      this.state = {
+        ...this.state,
+        status: 'idle',
+        runId: null,
+        validation: message.validation,
+      }
+    }
+    this.emit({
+      type: 'launchRejected',
+      runId: message.runId,
+      validation: message.validation,
+    })
+  }
+
+  private handlePreparationProgress(message: PreparationProgressMessage): void {
+    if (message.runId !== this.state.runId) return
+    this.state = {
+      ...this.state,
+      status: message.status,
+      progress: message.progress,
+    }
+    this.emit({ type: 'preparationProgress', message })
+  }
+
+  private handlePrepared(message: PreparedMessage): void {
+    if (message.runId !== this.state.runId) return
+    this.state = {
+      ...this.state,
+      status: message.status,
+      progress: {
+        phase: 'complete',
+        completed: 1,
+        total: 1,
+        fraction: 1,
+      },
+      appliedSettings: message.appliedSettings,
+      agents: message.agents,
+      period: message.period,
+      seed: message.seed,
+      goalPointIds: message.goalPointIds,
+      unreachableGoalIds: message.unreachableGoalIds,
+    }
+    this.emit({ type: 'prepared', message })
+  }
+
+  private handleSnapshot(message: SnapshotMessage): void {
+    if (message.runId !== this.state.runId) return
+    if (message.sequence <= this.lastSnapshotSequence) {
+      this.ackSnapshot(message.runId, message.sequence)
+      return
+    }
+    this.lastSnapshotSequence = message.sequence
+    this.state = {
+      ...this.state,
+      status: message.status,
+      speed: message.speed,
+      lastSnapshot: message,
+    }
+    this.ackSnapshot(message.runId, message.sequence)
+    this.emit({ type: 'snapshot', message })
+  }
+
+  private handleCommandResult(message: CommandResultMessage): void {
+    if (message.kind === 'commandResult' && message.command === 'launch') {
+      const launch = this.pendingLaunch
+      if (
+        launch &&
+        (message.requestId === launch.requestId ||
+          message.runId === launch.runId)
+      ) {
+        this.pendingLaunch = null
+        if (message.ok) {
+          if (message.runId && message.runId === this.state.runId) {
+            this.state = { ...this.state, status: message.status }
+          }
+          launch.resolve({
+            ok: true,
+            runId: message.runId ?? launch.runId,
+          })
+        } else {
+          const validation =
+            this.state.validation ??
+            failedValidation(
+              message.code ?? 'LAUNCH_REJECTED',
+              message.message ?? 'Запуск не прошёл проверку',
+            )
+          launch.resolve({ ok: false, validation })
+        }
+        this.emit({
+          type: 'commandResult',
+          result: this.toPublicResult(message),
+        })
+        return
+      }
+    }
+    if (message.requestId) {
+      const pending = this.pendingCommands.get(message.requestId)
+      if (pending) {
+        this.pendingCommands.delete(message.requestId)
+        if (message.runId === this.state.runId && message.runId !== null) {
+          this.state = { ...this.state, status: message.status }
+        }
+        const result = this.toPublicResult(message)
+        pending.resolve(result)
+        this.emit({ type: 'commandResult', result })
+        return
+      }
+    }
+    if (
+      message.runId !== null &&
+      message.runId === this.state.runId &&
+      message.command !== 'launch'
+    ) {
+      this.state = { ...this.state, status: message.status }
+    }
+  }
+
+  private handleWorkerMessageError(message: WorkerErrorMessage): void {
+    if (message.runId !== null && message.runId !== this.state.runId) return
+    this.state = {
+      ...this.state,
+      status: message.runId === this.state.runId ? message.status : this.state.status,
+      error: { code: message.code, message: message.message },
+    }
+    const launch = this.pendingLaunch
+    if (
+      launch &&
+      (message.requestId === launch.requestId ||
+        message.runId === launch.runId)
+    ) {
+      this.pendingLaunch = null
+      launch.resolve({
+        ok: false,
+        validation: failedValidation(message.code, message.message),
+      })
+    }
+    if (message.requestId) {
+      const pending = this.pendingCommands.get(message.requestId)
+      if (pending) {
+        this.pendingCommands.delete(message.requestId)
+        pending.resolve({
+          ok: false,
+          command: pending.command,
+          status: message.status,
+          code: message.code,
+          message: message.message,
+        })
+      }
+    }
+    this.emit({
+      type: 'error',
+      error: {
+        runId: message.runId,
+        code: message.code,
+        message: message.message,
+        status: message.status,
+      },
+    })
+  }
+
+  private handleWorkerError(message: string): void {
+    this.cancelPendingWork('WORKER_ERROR', message)
+    if (this.state.runId) {
+      this.state = {
+        ...this.state,
+        status: 'failed',
+        error: { code: 'WORKER_ERROR', message },
+      }
+    }
+    this.emit({
+      type: 'error',
+      error: {
+        runId: this.state.runId,
+        code: 'WORKER_ERROR',
+        message,
+        status: 'failed',
+      },
+    })
+  }
+
+  private cancelPendingWork(code: string, message: string): void {
+    if (this.pendingLaunch) {
+      const launch = this.pendingLaunch
+      this.pendingLaunch = null
+      launch.resolve({
+        ok: false,
+        validation: failedValidation(code, message),
+      })
+    }
+    for (const [requestId, pending] of this.pendingCommands) {
+      this.pendingCommands.delete(requestId)
+      pending.resolve({
+        ok: false,
+        command: pending.command,
+        status: this.state.status,
+        code,
+        message,
+      })
+    }
+  }
+
+  private toPublicResult(
+    message: CommandResultMessage,
+  ): SimulationCommandResult {
+    return {
+      ok: message.ok,
+      command: message.command,
+      status: message.status,
+      ...(message.code !== undefined ? { code: message.code } : {}),
+      ...(message.message !== undefined ? { message: message.message } : {}),
+    }
+  }
+
+  private ackSnapshot(runId: string, sequence: number): void {
+    try {
+      this.post({
+        protocolVersion: SIMULATION_PROTOCOL_VERSION,
+        kind: 'ackSnapshot',
+        runId,
+        sequence,
+      })
+    } catch {
+      // Controller may be disposed concurrently; Worker already terminated.
+    }
+  }
+
+  private post(message: ControllerToWorkerMessage): void {
+    if (this.disposed) {
+      throw new Error('Контроллер остановлен')
+    }
+    this.worker.postMessage(message)
+  }
+
+  private emit(event: SimulationControllerEvent): void {
+    for (const listener of [...this.listeners]) {
+      try {
+        listener(event)
+      } catch {
+        // Ошибка подписчика не должна останавливать обработку сообщений Worker.
+      }
+    }
+  }
+}
+
+export { isSimulationSpeed }
+export type { SelectedAgentDetails }
