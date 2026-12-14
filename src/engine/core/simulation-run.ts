@@ -1,0 +1,466 @@
+import type {
+  AppliedSimulationSettings,
+  PointLoadState,
+  SelectedAgentDetails,
+  SimulationAgentDescriptor,
+  SimulationLaunchSnapshot,
+  SimulationPreparationProgress,
+  SimulationStateSnapshot,
+  SimulationStepHooks,
+  SimulationStepObservation,
+} from './types'
+import {
+  createScheduleAgents,
+  ScheduleRoomController,
+  type ScheduleAgent,
+} from '@/engine/schedules'
+import { tryParseLocalDateTime } from '@/models/time'
+import {
+  createSimulationPhysics,
+  prepareSimulationNavigation,
+  type SimulationNavigationAdapter,
+  type SimulationPhysicsAdapter,
+} from './adapters'
+
+export interface SimulationRunOptions {
+  readonly hooks?: SimulationStepHooks
+}
+
+/**
+ * Один последовательный расчёт: подготовка Flow Field, расписания и помещений,
+ * навигация через адаптер, шаг физики через адаптер и снимок состояния.
+ * Ядро не зависит от браузерного UI, Worker и рендера.
+ */
+export class SimulationRun {
+  readonly launch: SimulationLaunchSnapshot
+  readonly appliedSettings: AppliedSimulationSettings
+  readonly periodStartMs: number
+  readonly periodEndMs: number
+  readonly totalSteps: number
+  readonly agentDescriptors: readonly SimulationAgentDescriptor[]
+
+  private readonly agents: readonly ScheduleAgent[]
+  private readonly radiusM: Float64Array
+  private readonly projectionGoalPointIds: readonly string[]
+  private readonly hooks: SimulationStepHooks | undefined
+  private readonly agentIndexById = new Map<string, number>()
+  private readonly fullNameByAgentId = new Map<string, string>()
+
+  private navigation: SimulationNavigationAdapter | null = null
+  private schedule: ScheduleRoomController | null = null
+  private physics: SimulationPhysicsAdapter | null = null
+  private directionX: Float64Array | null = null
+  private directionY: Float64Array | null = null
+  private stepCount = 0
+  private activeMask: Uint8Array = new Uint8Array(0)
+  private goalPointIds: (string | null)[] = []
+  private selectedAgentId: string | null = null
+
+  constructor(
+    launch: SimulationLaunchSnapshot,
+    options: SimulationRunOptions = {},
+  ) {
+    this.launch = launch
+    this.appliedSettings = launch.appliedSettings
+    this.hooks = options.hooks
+    this.periodStartMs = this.requireTimeMs(launch.period.start)
+    this.periodEndMs = this.requireTimeMs(launch.period.end)
+    if (this.periodEndMs <= this.periodStartMs) {
+      throw new RangeError('Период запуска должен иметь конец позже начала')
+    }
+    this.totalSteps = Math.max(
+      0,
+      Math.floor(
+        (this.periodEndMs - this.periodStartMs) /
+          (this.appliedSettings.stepSeconds * 1000) +
+          1e-9,
+      ),
+    )
+
+    for (const group of launch.groups) {
+      for (const member of group.members) {
+        this.fullNameByAgentId.set(member.id, member.fullName)
+      }
+    }
+    this.agents = createScheduleAgents({
+      map: launch.map,
+      schedule: launch.schedule,
+      groups: launch.groups,
+    })
+    this.radiusM = new Float64Array(this.agents.length)
+    const descriptors: SimulationAgentDescriptor[] = []
+    this.agents.forEach((agent, index) => {
+      this.radiusM[index] = agent.radiusM
+      this.agentIndexById.set(agent.id, index)
+      descriptors.push(
+        Object.freeze({
+          agentIndex: agent.index,
+          agentId: agent.id,
+          groupId: agent.groupId,
+          fullName: this.fullNameByAgentId.get(agent.id) ?? '',
+          radiusM: agent.radiusM,
+          maxSpeedMps: agent.maxSpeedMps,
+          accelerationMps2: agent.accelerationMps2,
+          startPointId: agent.startPointId,
+        }),
+      )
+    })
+    Object.freeze(descriptors)
+    this.agentDescriptors = descriptors
+
+    const goals: string[] = []
+    const seenGoals = new Set<string>()
+    for (const record of launch.schedule.records) {
+      if (seenGoals.has(record.destinationPointId)) continue
+      seenGoals.add(record.destinationPointId)
+      goals.push(record.destinationPointId)
+    }
+    this.projectionGoalPointIds = Object.freeze(goals)
+  }
+
+  get isPrepared(): boolean {
+    return (
+      this.navigation !== null &&
+      this.schedule !== null &&
+      this.physics !== null
+    )
+  }
+
+  get isCompleted(): boolean {
+    return this.stepCount >= this.totalSteps
+  }
+
+  get preparedGoalPointIds(): readonly string[] {
+    return this.projectionGoalPointIds
+  }
+
+  get unreachableGoalIds(): readonly string[] {
+    return this.navigation?.unreachableGoalIds ?? []
+  }
+
+  get unreachableGoalCount(): number {
+    return this.navigation?.unreachableGoalCount ?? 0
+  }
+
+  get completedSteps(): number {
+    return this.stepCount
+  }
+
+  get stepSeconds(): number {
+    return this.appliedSettings.stepSeconds
+  }
+
+  get elapsedSeconds(): number {
+    return this.stepCount * this.appliedSettings.stepSeconds
+  }
+
+  get modelTimeMs(): number {
+    return (
+      this.periodStartMs + this.stepCount * this.appliedSettings.stepSeconds * 1000
+    )
+  }
+
+  get selectedAgentIdValue(): string | null {
+    return this.selectedAgentId
+  }
+
+  get selectedAgentDetails(): SelectedAgentDetails | null {
+    return this.buildSelectedAgentDetails()
+  }
+
+  /**
+   * Подготовка Flow Field и запуск среды расчёта. Генератор отдаёт прогресс
+   * порциями, что позволяет Worker обрабатывать команды между порциями.
+   */
+  *prepare(): Generator<SimulationPreparationProgress, void, void> {
+    if (this.isPrepared) {
+      throw new Error('Подготовка расчёта уже выполнена')
+    }
+    const navigationIterator = prepareSimulationNavigation({
+      map: this.launch.map,
+      activeParticipants: this.agents.map((agent) => ({
+        radiusM: agent.radiusM,
+        active: true,
+      })),
+      goalPointIds: this.projectionGoalPointIds,
+      cellSizeM: this.appliedSettings.cellSizeM,
+    })
+    let next = navigationIterator.next()
+    while (!next.done) {
+      const progress = next.value
+      if (progress.phase !== 'complete') {
+        yield {
+          phase: progress.phase,
+          completed: progress.completed,
+          total: progress.total,
+          fraction: progress.fraction,
+          ...(progress.goalPointId !== undefined
+            ? { goalPointId: progress.goalPointId }
+            : {}),
+        }
+      }
+      next = navigationIterator.next()
+    }
+    this.navigation = next.value
+    yield { phase: 'runtime', completed: 0, total: 1, fraction: 0 }
+    this.initializeRuntime()
+    yield { phase: 'complete', completed: 1, total: 1, fraction: 1 }
+  }
+
+  /** Возвращает расчёт к начальному состоянию, сохраняя подготовленные поля. */
+  reset(): void {
+    if (!this.isPrepared) {
+      throw new Error('Расчёт ещё не подготовлен')
+    }
+    this.initializeRuntime()
+  }
+
+  step(): SimulationStepObservation {
+    const navigation = this.navigation
+    const schedule = this.schedule
+    const physics = this.physics
+    const directionX = this.directionX
+    const directionY = this.directionY
+    if (!navigation || !schedule || !physics || !directionX || !directionY) {
+      throw new Error('Расчёт ещё не подготовлен')
+    }
+    if (this.isCompleted) {
+      throw new Error('Период эксперимента завершён')
+    }
+    const dt = this.appliedSettings.stepSeconds
+    const timeStartMs = this.periodStartMs + this.stepCount * dt * 1000
+    const before = physics.state
+    const scheduleResult = schedule.advanceAt(timeStartMs, {
+      x: before.x,
+      y: before.y,
+    })
+    if (scheduleResult.exitPlacements.length > 0) {
+      physics.applyExitPlacements(scheduleResult.exitPlacements)
+    }
+    const current = physics.state
+    navigation.sampleDirections(
+      {
+        count: this.agents.length,
+        x: current.x,
+        y: current.y,
+        radiusM: this.radiusM,
+        goalPointIds: scheduleResult.goalPointIds,
+        active: scheduleResult.activeMask,
+      },
+      directionX,
+      directionY,
+    )
+    physics.step({
+      dt,
+      directionX,
+      directionY,
+      active: scheduleResult.activeMask,
+    })
+    this.stepCount += 1
+    this.activeMask = new Uint8Array(scheduleResult.activeMask)
+    this.goalPointIds = [...scheduleResult.goalPointIds]
+    const timeEndMs = this.periodStartMs + this.stepCount * dt * 1000
+    const state = physics.state
+    const observation: SimulationStepObservation = {
+      completedSteps: this.stepCount,
+      stepIndex: this.stepCount - 1,
+      dtSeconds: dt,
+      timeStartMs,
+      timeEndMs,
+      modelTimeMs: timeEndMs,
+      seed: this.appliedSettings.seed,
+      state: {
+        x: state.x,
+        y: state.y,
+        vx: state.vx,
+        vy: state.vy,
+      },
+      activeMask: this.activeMask,
+      goalPointIds: this.goalPointIds,
+      roomEvents: scheduleResult.events,
+      exitPlacements: scheduleResult.exitPlacements,
+    }
+    this.hooks?.onStep?.(observation)
+    return observation
+  }
+
+  selectAgent(agentId: string | null): void {
+    if (agentId === null) {
+      this.selectedAgentId = null
+      return
+    }
+    if (!this.agentIndexById.has(agentId)) {
+      throw new RangeError(`Агент «${agentId}» не найден в эксперименте`)
+    }
+    this.selectedAgentId = agentId
+  }
+
+  getSelectedAgentDetails(): SelectedAgentDetails | null {
+    return this.buildSelectedAgentDetails()
+  }
+
+  captureStateSnapshot(): SimulationStateSnapshot {
+    const schedule = this.schedule
+    const physics = this.physics
+    const navigation = this.navigation
+    if (!schedule || !physics || !navigation) {
+      throw new Error('Расчёт ещё не подготовлен')
+    }
+    const state = physics.state
+    const count = this.agents.length
+    const x = new Float64Array(count)
+    const y = new Float64Array(count)
+    const vx = new Float64Array(count)
+    const vy = new Float64Array(count)
+    x.set(state.x)
+    y.set(state.y)
+    vx.set(state.vx)
+    vy.set(state.vy)
+    const active = this.activeMask.slice()
+    const rooms = schedule.rooms
+    const points: PointLoadState[] = this.launch.map.points.map((point) => ({
+      pointId: point.id,
+      name: point.name,
+      position: { x: point.position.x, y: point.position.y },
+      capacity: point.room.capacity,
+      throughput: point.room.throughput,
+      occupancy: rooms.getOccupancy(point.id),
+      freeCapacity: rooms.getFreeCapacity(point.id),
+      entryQueueLength: rooms.getQueuedEntryAgentIds(point.id).length,
+      exitQueueLength: rooms.getQueuedExitAgentIds(point.id).length,
+    }))
+    const selectedAgent = this.buildSelectedAgentDetails()
+    return {
+      step: this.stepCount,
+      modelTimeMs: this.modelTimeMs,
+      elapsedSeconds: this.elapsedSeconds,
+      periodStartMs: this.periodStartMs,
+      periodEndMs: this.periodEndMs,
+      count,
+      state: { x, y, vx, vy, active },
+      goalPointIds: [...this.goalPointIds],
+      points,
+      unreachableCount: schedule.unreachableAgentCount,
+      unreachableAgentIds: schedule.unreachableAgentIds,
+      unreachableGoalCount: navigation.unreachableGoalCount,
+      unreachableGoalIds: [...navigation.unreachableGoalIds],
+      selectedAgent,
+    }
+  }
+
+  private initializeRuntime(): void {
+    const navigation = this.navigation
+    if (!navigation) {
+      throw new Error('Навигация ещё не подготовлена')
+    }
+    const schedule = new ScheduleRoomController({
+      map: this.launch.map,
+      schedule: this.launch.schedule,
+      groups: this.launch.groups,
+      navigation,
+      period: this.launch.period,
+      pathTimeMargin: this.appliedSettings.pathTimeMargin,
+    })
+    const initial = schedule.getInitialPhysicsState()
+    const initialState = {
+      x: initial.x,
+      y: initial.y,
+      vx: initial.vx,
+      vy: initial.vy,
+    }
+    if (!this.physics) {
+      this.physics = createSimulationPhysics({
+        map: this.launch.map,
+        count: this.agents.length,
+        parameters: {
+          radiusM: initial.radiusM,
+          maxSpeedMps: initial.maxSpeedMps,
+          accelerationMps2: initial.accelerationMps2,
+        },
+        initialState,
+        options: {
+          neighborRadiusM: this.appliedSettings.neighborRadiusM,
+          maxDeviationDeg: this.appliedSettings.neighborAngleDeg,
+          followWeight: this.appliedSettings.followWeight,
+          separationWeight: this.appliedSettings.separationWeight,
+          overlapToleranceM: this.appliedSettings.overlapToleranceM,
+          collisionIterations: this.appliedSettings.collisionIterations,
+        },
+      })
+    } else {
+      this.physics.reset(initialState)
+    }
+    this.schedule = schedule
+    this.stepCount = 0
+    this.activeMask = new Uint8Array(initial.activeMask)
+    this.goalPointIds = [...initial.goalPointIds]
+    this.directionX = new Float64Array(this.agents.length)
+    this.directionY = new Float64Array(this.agents.length)
+  }
+
+  private buildSelectedAgentDetails(): SelectedAgentDetails | null {
+    if (this.selectedAgentId === null) return null
+    const schedule = this.schedule
+    const physics = this.physics
+    const navigation = this.navigation
+    if (!schedule || !physics || !navigation) {
+      throw new Error('Расчёт ещё не подготовлен')
+    }
+    const agentIndex = this.agentIndexById.get(this.selectedAgentId)
+    if (agentIndex === undefined) {
+      throw new RangeError(`Агент «${this.selectedAgentId}» не найден`)
+    }
+    const descriptor = this.agentDescriptors[agentIndex]
+    if (!descriptor) {
+      throw new RangeError(`Описание агента ${agentIndex} отсутствует`)
+    }
+    const agentState = schedule.getAgentState(agentIndex)
+    const state = physics.state
+    const px = state.x[agentIndex]
+    const py = state.y[agentIndex]
+    const vx = state.vx[agentIndex]
+    const vy = state.vy[agentIndex]
+    if (px === undefined || py === undefined || vx === undefined || vy === undefined) {
+      throw new RangeError(`Состояние агента ${agentIndex} отсутствует`)
+    }
+    const onMap = agentState.phase === 'on-map'
+    const speedMps = onMap ? Math.hypot(vx, vy) : 0
+    const route =
+      onMap && agentState.targetPointId !== null
+        ? navigation.getRoute(
+            agentState.targetPointId,
+            { x: px, y: py },
+            descriptor.radiusM,
+          )
+        : null
+    return {
+      agentId: descriptor.agentId,
+      agentIndex,
+      groupId: descriptor.groupId,
+      fullName: descriptor.fullName,
+      radiusM: descriptor.radiusM,
+      maxSpeedMps: descriptor.maxSpeedMps,
+      accelerationMps2: descriptor.accelerationMps2,
+      phase: agentState.phase,
+      status: agentState.status,
+      position: { x: px, y: py },
+      velocity: onMap ? { x: vx, y: vy } : { x: 0, y: 0 },
+      speedMps,
+      goalPointId: agentState.targetPointId,
+      targetRecordId: agentState.targetRecordId,
+      targetOccurrenceIndex: agentState.targetOccurrenceIndex,
+      insidePointId: agentState.insidePointId,
+      exitRequested: agentState.exitRequested,
+      anchorPointId: agentState.anchorPointId,
+      route,
+    }
+  }
+
+  private requireTimeMs(value: string): number {
+    const parsed = tryParseLocalDateTime(value)
+    if (parsed === null) {
+      throw new RangeError(`Некорректное локальное время периода: ${value}`)
+    }
+    return parsed
+  }
+}
