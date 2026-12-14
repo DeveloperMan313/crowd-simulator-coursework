@@ -617,6 +617,61 @@ describe('геометрия карты и допустимость точек',
     }
   })
 
+  it('сохраняет остаток в один ULP при частичном перекрытии в любом обходе', () => {
+    const d = 2 ** -49
+    const y = 10 + d
+    const yEnd = y + d
+    const traced = [
+      { x: 5, y: 5 },
+      { x: 10, y: 5 },
+      { x: 10, y },
+      { x: 10, y: 2 },
+      { x: 10, y: yEnd },
+      { x: 10, y: 15 },
+      { x: 5, y: 15 },
+    ]
+    const variants = [
+      ['forward', traced],
+      ['reversed', [...traced].reverse()],
+      ['rotated', [...traced.slice(2), ...traced.slice(0, 2)]],
+    ] as const
+
+    for (const [label, vertices] of variants) {
+      const inside = { x: 7, y }
+      const outside = { x: 4, y }
+      const map = makeMap({
+        bounds: { x: 0, y: 0, width: 100, height: 100 },
+        obstacles: [{ id: 'room', closed: true, vertices: [...vertices] }],
+        points: [
+          { id: 'inside', name: 'Внутри', position: inside },
+          { id: 'outside', name: 'Снаружи', position: outside },
+        ],
+      })
+
+      expect(isPointInFilledPolygon(inside, vertices), label).toBe(true)
+      expect(isPointInFilledPolygon(outside, vertices), label).toBe(false)
+      expect(
+        checkPath(map, { x: 6, y }, { x: 8, y }, 0.25).reason,
+        label,
+      ).toBe('OBSTACLE')
+      expect(isPositionAllowed(map, outside, 0.25), label).toBe(true)
+      expect(
+        validateMapGeometry(map).issues.map((issue) => issue.pointId),
+        label,
+      ).toEqual(['inside'])
+      expect(
+        getNormalizedPolygonSegments(vertices).some(
+          (segment) =>
+            segment.start.x === 10 &&
+            segment.end.x === 10 &&
+            ((segment.start.y === y && segment.end.y === yEnd) ||
+              (segment.start.y === yEnd && segment.end.y === y)),
+        ),
+        label,
+      ).toBe(true)
+    }
+  })
+
   it('сохраняет открытые стены и объединение разных заполненных контуров', () => {
     const map = makeMap({
       obstacles: [

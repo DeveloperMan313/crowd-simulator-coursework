@@ -439,11 +439,13 @@ function normalizeClosedEdges(edges: readonly GeometrySegment[]): GeometrySegmen
       const startSplit = uniqueSplits[index]!
       const endSplit = uniqueSplits[index + 1]!
       if (endSplit.distance <= startSplit.distance) continue
-      const middle = (startSplit.distance + endSplit.distance) / 2
       let coveringCount = 0
       let firstCoveringIndex = Number.POSITIVE_INFINITY
       for (const interval of state.intervals) {
-        if (middle > interval.start && middle < interval.end) {
+        if (
+          interval.start < endSplit.distance &&
+          interval.end > startSplit.distance
+        ) {
           coveringCount += 1
           if (interval.index < firstCoveringIndex) firstCoveringIndex = interval.index
         }
