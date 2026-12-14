@@ -125,6 +125,32 @@ describe('even-odd тесселяция заполнения препятств�
     ).toEqual([])
   })
 
+  it('заливает длинный узкий прямоугольник независимо от высоты контура', () => {
+    for (const height of [10, 2e9]) {
+      const half = height / 2
+      const vertices: Vec2[] = [
+        { x: -0.003, y: -half },
+        { x: 0.003, y: -half },
+        { x: 0.003, y: half },
+        { x: -0.003, y: half },
+      ]
+      const triangles = tessellateEvenOddPolygon(vertices)
+      expect(triangles.length, `height ${height}`).toBeGreaterThan(0)
+      expect(coveredByTriangles({ x: 0, y: 0 }, triangles), `center ${height}`).toBe(true)
+      expect(coveredByTriangles({ x: 0.0035, y: 0 }, triangles), `outside ${height}`).toBe(false)
+      expect(coveredByTriangles({ x: -0.0035, y: 0 }, triangles), `outside-left ${height}`).toBe(false)
+      expect(isPointInFilledPolygon({ x: 0, y: 0 }, vertices)).toBe(true)
+
+      const xs = triangles.flatMap((triangle) => [
+        triangle.a.x,
+        triangle.b.x,
+        triangle.c.x,
+      ])
+      expect(Math.min(...xs)).toBeCloseTo(-0.003, 12)
+      expect(Math.max(...xs)).toBeCloseTo(0.003, 12)
+    }
+  })
+
   it('сохраняет правильную заливку при локально смещённых координатах', () => {
     const offset = 1_000_000
     const shifted = bowTie.map((point) => ({ x: point.x + offset, y: point.y + offset }))

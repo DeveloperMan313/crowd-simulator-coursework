@@ -57,10 +57,10 @@ function buildEdges(vertices: readonly Vec2[]): PolygonEdge[] {
 
 function collectEventX(vertices: readonly Vec2[], edges: readonly PolygonEdge[]): number[] {
   const values: number[] = []
-  let maxAbsCoordinate = 0
+  let maxAbsX = 0
   for (const vertex of vertices) {
     if (!isFinitePoint(vertex)) continue
-    maxAbsCoordinate = Math.max(maxAbsCoordinate, Math.abs(vertex.x), Math.abs(vertex.y))
+    maxAbsX = Math.max(maxAbsX, Math.abs(vertex.x))
     values.push(vertex.x)
   }
 
@@ -96,13 +96,15 @@ function collectEventX(vertices: readonly Vec2[], edges: readonly PolygonEdge[])
       }
 
       const intersectionX = first.start.x + t * rx
-      maxAbsCoordinate = Math.max(maxAbsCoordinate, Math.abs(intersectionX))
+      maxAbsX = Math.max(maxAbsX, Math.abs(intersectionX))
       values.push(intersectionX)
     }
   }
 
   values.sort((left, right) => left - right)
-  const tolerance = 1e-11 * Math.max(1, maxAbsCoordinate)
+  // Допуск группировки X зависит только от X: иначе высота контура
+  // (например, 2·10⁹ м) склеивает различимые границы по ширине.
+  const tolerance = 1e-11 * Math.max(1, maxAbsX)
   const unique: number[] = []
   for (const value of values) {
     const previous = unique[unique.length - 1]
