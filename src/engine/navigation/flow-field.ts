@@ -264,7 +264,7 @@ function closestBoundaryApproach(
   radiusM: number,
 ): Vec2 | null {
   const bounds = grid.bounds
-  const margin = radiusM + GEOMETRY_EPSILON * 1024
+  const margin = radiusM + GEOMETRY_EPSILON * 2
   if (
     margin * 2 >= bounds.width ||
     margin * 2 >= bounds.height
@@ -498,7 +498,11 @@ export function buildFlowField(
       goalPosition,
       grid.radiusM,
     )
-    if (!approach) {
+    if (
+      !approach ||
+      approach.distanceM > grid.radiusM + 1e-9 ||
+      !geometry.pointAllowed(approach.approachPoint, grid.radiusM)
+    ) {
       return unreachableField(
         goalPointId,
         goalPosition,
