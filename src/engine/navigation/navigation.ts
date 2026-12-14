@@ -229,15 +229,13 @@ function insideBoundsForRadius(
   radiusM: number,
 ): boolean {
   const limit = radiusM + GEOMETRY_EPSILON
-  const left = grid.bounds.x
-  const right = left + grid.bounds.width
-  const bottom = grid.bounds.y
-  const top = bottom + grid.bounds.height
+  const fromLeft = x - grid.bounds.x
+  const fromBottom = y - grid.bounds.y
   return (
-    x > left + limit &&
-    x < right - limit &&
-    y > bottom + limit &&
-    y < top - limit
+    fromLeft > limit &&
+    grid.bounds.width - fromLeft > limit &&
+    fromBottom > limit &&
+    grid.bounds.height - fromBottom > limit
   )
 }
 
@@ -345,6 +343,268 @@ interface LocalRecoveryAnchor {
   readonly directionY: number
 }
 
+interface RecoveryExit {
+  readonly point: Vec2
+  readonly distanceM: number
+}
+
+const RECOVERY_ANGLE_SAMPLES = 48
+const RECOVERY_RAY_SAMPLES = 12
+const RECOVERY_BINARY_STEPS = 24
+const RECOVERY_AMBIGUITY_RELATIVE = 1e-4
+const RECOVERY_CLEARANCE_MARGIN = GEOMETRY_EPSILON * 256
+
+function recoveryRaySafe(
+  context: SampleContext,
+  position: Vec2,
+  directionX: number,
+  directionY: number,
+  distance: number,
+  agentRadiusM: number,
+): boolean {
+  const point = {
+    x: position.x + directionX * distance,
+    y: position.y + directionY * distance,
+  }
+  if (
+    !context.geometry.pointAllowed(
+      point,
+      context.grid.radiusM + RECOVERY_CLEARANCE_MARGIN,
+    )
+  ) {
+    return false
+  }
+  return context.geometry.isSegmentClear(position, point, agentRadiusM)
+}
+
+function recoveryExitForAngle(
+  context: SampleContext,
+  position: Vec2,
+  angle: number,
+  agentRadiusM: number,
+  minimumDistance: number,
+  maximumDistance: number,
+): RecoveryExit | null {
+  if (minimumDistance > maximumDistance + 1e-12) return null
+  const directionX = Math.cos(angle)
+  const directionY = Math.sin(angle)
+  if (
+    recoveryRaySafe(
+      context,
+      position,
+      directionX,
+      directionY,
+      minimumDistance,
+      agentRadiusM,
+    )
+  ) {
+    return {
+      point: {
+        x: position.x + directionX * minimumDistance,
+        y: position.y + directionY * minimumDistance,
+      },
+      distanceM: minimumDistance,
+    }
+  }
+  if (maximumDistance - minimumDistance <= 1e-12) return null
+  let previousDistance = minimumDistance
+  let safeDistance = Number.POSITIVE_INFINITY
+  for (let sample = 1; sample <= RECOVERY_RAY_SAMPLES; sample += 1) {
+    const distance =
+      minimumDistance +
+      ((maximumDistance - minimumDistance) * sample) / RECOVERY_RAY_SAMPLES
+    if (
+      recoveryRaySafe(
+        context,
+        position,
+        directionX,
+        directionY,
+        distance,
+        agentRadiusM,
+      )
+    ) {
+      safeDistance = distance
+      break
+    }
+    previousDistance = distance
+  }
+  if (!Number.isFinite(safeDistance)) return null
+  let low = previousDistance
+  let high = safeDistance
+  for (let iteration = 0; iteration < RECOVERY_BINARY_STEPS; iteration += 1) {
+    const middle = (low + high) / 2
+    if (
+      recoveryRaySafe(
+        context,
+        position,
+        directionX,
+        directionY,
+        middle,
+        agentRadiusM,
+      )
+    ) {
+      high = middle
+    } else {
+      low = middle
+    }
+  }
+  if (
+    !recoveryRaySafe(
+      context,
+      position,
+      directionX,
+      directionY,
+      high,
+      agentRadiusM,
+    )
+  ) {
+    return null
+  }
+  return {
+    point: {
+      x: position.x + directionX * high,
+      y: position.y + directionY * high,
+    },
+    distanceM: high,
+  }
+}
+
+function findNearestCommonSafeExit(
+  context: SampleContext,
+  position: Vec2,
+  agentRadiusM: number,
+): RecoveryExit | null {
+  const { grid, geometry } = context
+  const commonRadius = grid.radiusM
+  if (agentRadiusM >= commonRadius) return null
+  if (!geometry.pointAllowed(position, agentRadiusM)) return null
+  const measurement = geometry.measurePoint(position, 0)
+  if (!measurement.allowed) return null
+  const clearanceAtPosition = measurement.clearance
+  if (clearanceAtPosition > commonRadius + GEOMETRY_EPSILON) return null
+  const maximumDistance =
+    commonRadius -
+    agentRadiusM +
+    grid.cellSizeM * Math.SQRT2 +
+    GEOMETRY_EPSILON +
+    RECOVERY_CLEARANCE_MARGIN
+  const minimumDistance = Math.max(
+    0,
+    commonRadius - clearanceAtPosition - GEOMETRY_EPSILON,
+  )
+  if (maximumDistance < minimumDistance) return null
+  const baseStep = (Math.PI * 2) / RECOVERY_ANGLE_SAMPLES
+  const initial: {
+    angle: number
+    exit: RecoveryExit
+  }[] = []
+  let bestAngle = 0
+  let bestExit: RecoveryExit | null = null
+  const evaluate: (angle: number) => RecoveryExit | null = (angle) =>
+    recoveryExitForAngle(
+      context,
+      position,
+      angle,
+      agentRadiusM,
+      minimumDistance,
+      maximumDistance,
+    )
+  for (let index = 0; index < RECOVERY_ANGLE_SAMPLES; index += 1) {
+    const angle = index * baseStep
+    const exit = evaluate(angle)
+    if (!exit) continue
+    initial.push({ angle, exit })
+    if (!bestExit || exit.distanceM < bestExit.distanceM) {
+      bestExit = exit
+      bestAngle = angle
+    }
+  }
+  if (!bestExit) return null
+  let searchStep = baseStep
+  let refinedExit: RecoveryExit = bestExit
+  for (let round = 0; round < 2; round += 1) {
+    const step = searchStep / 2
+    let roundBestExit: RecoveryExit = refinedExit
+    let roundBestAngle = bestAngle
+    for (let offset = -3; offset <= 3; offset += 1) {
+      if (offset === 0) continue
+      const angle = bestAngle + (offset * step) / 3
+      const exit = evaluate(angle)
+      if (exit && exit.distanceM < roundBestExit.distanceM) {
+        roundBestExit = exit
+        roundBestAngle = angle
+      }
+    }
+    refinedExit = roundBestExit
+    bestAngle = roundBestAngle
+    searchStep /= 3
+  }
+  bestExit = refinedExit
+  // Симметричный выход из узкой горловины в две стороны означает, что
+  // сторона барьера не определена; такой возврат запрещаем.
+  const ambiguityTolerance =
+    bestExit.distanceM * RECOVERY_AMBIGUITY_RELATIVE + 1e-12
+  for (const entry of initial) {
+    if (entry.exit.distanceM > bestExit.distanceM + ambiguityTolerance) {
+      continue
+    }
+    const delta = Math.abs(entry.angle - bestAngle)
+    const normalized = Math.min(delta, Math.PI * 2 - delta)
+    if (normalized > Math.PI / 3) return null
+  }
+  const opposite = evaluate(bestAngle + Math.PI)
+  if (
+    opposite &&
+    opposite.distanceM <= bestExit.distanceM + ambiguityTolerance
+  ) {
+    return null
+  }
+  return bestExit
+}
+
+function findRecoveryAnchorCell(
+  context: SampleContext,
+  field: FlowField,
+  position: Vec2,
+  exitPoint: Vec2,
+  agentRadiusM: number,
+): number {
+  const { grid, geometry } = context
+  const commonRadius = grid.radiusM
+  const containing = scalarCellIndex(grid, exitPoint.x, exitPoint.y)
+  if (containing < 0) return -1
+  const baseRow = Math.floor(containing / grid.columns)
+  const baseColumn = containing - baseRow * grid.columns
+  const maxRing = 8
+  const minRow = Math.max(0, baseRow - maxRing)
+  const maxRow = Math.min(grid.rows - 1, baseRow + maxRing)
+  const minColumn = Math.max(0, baseColumn - maxRing)
+  const maxColumn = Math.min(grid.columns - 1, baseColumn + maxRing)
+  const candidateIndices: { index: number; distance: number }[] = []
+  for (let row = minRow; row <= maxRow; row += 1) {
+    const centerY = cellCenterY(grid, row)
+    for (let column = minColumn; column <= maxColumn; column += 1) {
+      const index = row * grid.columns + column
+      if (grid.weights[index]! <= 0) continue
+      const centerX = cellCenterX(grid, column)
+      const dx = centerX - exitPoint.x
+      const dy = centerY - exitPoint.y
+      candidateIndices.push({ index, distance: dx * dx + dy * dy })
+    }
+  }
+  candidateIndices.sort((left, right) => left.distance - right.distance)
+  const directions = field.directions
+  if (!directions) return -1
+  for (const candidate of candidateIndices) {
+    const center = cellCenter(grid, candidate.index)
+    if (!geometry.isSegmentClear(exitPoint, center, commonRadius)) continue
+    if (!geometry.isSegmentClear(position, center, agentRadiusM)) continue
+    if (directions[candidate.index] === FLOW_DIRECTION_NONE) return -1
+    return candidate.index
+  }
+  return -1
+}
+
 function findLocalRecoveryAnchor(
   context: SampleContext,
   field: FlowField,
@@ -358,90 +618,23 @@ function findLocalRecoveryAnchor(
   if (agentRadiusM >= commonRadius) return null
   const position = { x, y }
   if (!geometry.pointAllowed(position, agentRadiusM)) return null
-  const measurement = geometry.measurePoint(position, 0)
-  if (!measurement.allowed) return null
-  const startClearance = measurement.clearance
-  const containing = scalarCellIndex(grid, x, y)
-  if (containing < 0) return null
-  const baseRow = Math.floor(containing / grid.columns)
-  const baseColumn = containing - baseRow * grid.columns
-  const localMaxDistance =
-    commonRadius -
-    agentRadiusM +
-    grid.cellSizeM * Math.SQRT2 +
-    GEOMETRY_EPSILON
-  const maxRing = Math.min(
-    8,
-    Math.max(2, Math.ceil(localMaxDistance / grid.cellSizeM) + 1),
-  )
-  const minRow = Math.max(0, baseRow - maxRing)
-  const maxRow = Math.min(grid.rows - 1, baseRow + maxRing)
-  const minColumn = Math.max(0, baseColumn - maxRing)
-  const maxColumn = Math.min(grid.columns - 1, baseColumn + maxRing)
-  const directions = field.directions
-  const candidates: {
-    anchorCell: number
-    centerX: number
-    centerY: number
-    distance: number
-  }[] = []
-  for (let row = minRow; row <= maxRow; row += 1) {
-    const centerY = cellCenterY(grid, row)
-    for (let column = minColumn; column <= maxColumn; column += 1) {
-      const index = row * grid.columns + column
-      if (grid.weights[index]! <= 0) continue
-      const centerX = cellCenterX(grid, column)
-      const distance = Math.hypot(centerX - x, centerY - y)
-      if (distance > localMaxDistance + 1e-9) continue
-      candidates.push({
-        anchorCell: index,
-        centerX,
-        centerY,
-        distance,
-      })
-    }
-  }
-  candidates.sort((left, right) => left.distance - right.distance)
-  // Требуем физическую видимость фактическим диском и неослабление зазора:
-  // путь не должен проходить через более узкое место, чем текущая полоса.
-  const continuityRadius = Math.max(
+  const exit = findNearestCommonSafeExit(context, position, agentRadiusM)
+  if (!exit || exit.distanceM <= 1e-12) return null
+  const anchorCell = findRecoveryAnchorCell(
+    context,
+    field,
+    position,
+    exit.point,
     agentRadiusM,
-    startClearance - 1e-8,
   )
-  let nearestVisibleDistance = Number.POSITIVE_INFINITY
-  let chosen: {
-    anchorCell: number
-    directionX: number
-    directionY: number
-  } | null = null
-  for (const candidate of candidates) {
-    if (
-      Number.isFinite(nearestVisibleDistance) &&
-      candidate.distance > nearestVisibleDistance + 1e-9
-    ) {
-      break
-    }
-    const center = { x: candidate.centerX, y: candidate.centerY }
-    if (!geometry.isSegmentClear(position, center, continuityRadius)) continue
-    if (!Number.isFinite(nearestVisibleDistance)) {
-      nearestVisibleDistance = candidate.distance
-    } else if (candidate.distance > nearestVisibleDistance + 1e-9) {
-      break
-    }
-    // Ближайшая видимая ячейка общего поля недостижима — это не повод
-    // перепрыгивать к более дальней достижимой ячейке через горловину/стену.
-    if (directions[candidate.anchorCell] === FLOW_DIRECTION_NONE) return null
-    if (!chosen) {
-      const direction = directionToPoint(x, y, center)
-      if (direction.length === 0) continue
-      chosen = {
-        anchorCell: candidate.anchorCell,
-        directionX: direction.x,
-        directionY: direction.y,
-      }
-    }
+  if (anchorCell < 0) return null
+  const direction = directionToPoint(x, y, exit.point)
+  if (direction.length === 0) return null
+  return {
+    anchorCell,
+    directionX: direction.x,
+    directionY: direction.y,
   }
-  return chosen
 }
 
 interface WeightedNode {
