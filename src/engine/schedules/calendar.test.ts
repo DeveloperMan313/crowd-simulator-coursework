@@ -158,6 +158,23 @@ describe('локальный календарь расписаний', () => {
     expect(grouped.get('group-1')).toHaveLength(occurrences.length)
   })
 
+  it('разворачивает ночную запись на первой поддерживаемой дате 0000-01-01', () => {
+    const schedule = makeSchedule({
+      start: '0000-01-01T00:00',
+      end: '0000-01-02T00:30',
+      records: [
+        record('night', '23:30', '01:00', {
+          kind: 'date',
+          date: '0000-01-01',
+        }),
+      ],
+    })
+    const occurrences = expandScheduleOccurrences(schedule)
+    expect(occurrences.map((item) => item.ruleDate)).toEqual(['0000-01-01'])
+    expect(occurrences[0]!.startMs).toBe(parseLocalDateTime('0000-01-01T23:30'))
+    expect(occurrences[0]!.endMs).toBe(parseLocalDateTime('0000-01-02T01:00'))
+  })
+
   it('трогает фильтр только для пересекающих период дат и учитывает границы', () => {
     const schedule = makeSchedule({
       start: '2026-05-02T00:00',

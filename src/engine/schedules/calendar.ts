@@ -23,9 +23,10 @@ function filterContextForEpochDay(epochDay: number): FilterContext {
   }
 }
 
-/** Проверяет правило повторения для календарной даты начала записи. */
-export function ruleMatchesDate(rule: RecurrenceRule, date: string): boolean {
-  const epochDay = epochDayFromDate(date)
+function ruleMatchesEpochDay(
+  rule: RecurrenceRule,
+  epochDay: number,
+): boolean {
   switch (rule.kind) {
     case 'date':
       return epochDayFromDate(rule.date) === epochDay
@@ -44,6 +45,11 @@ export function ruleMatchesDate(rule: RecurrenceRule, date: string): boolean {
         filterContextForEpochDay(epochDay),
       )
   }
+}
+
+/** Проверяет правило повторения для календарной даты начала записи. */
+export function ruleMatchesDate(rule: RecurrenceRule, date: string): boolean {
+  return ruleMatchesEpochDay(rule, epochDayFromDate(date))
 }
 
 /**
@@ -87,13 +93,12 @@ export function expandScheduleOccurrences(
         endMinutes * 60 * 1000 +
         (crossesMidnight ? MS_PER_DAY : 0)
       if (!(startMs < periodEndMs && endMs > periodStartMs)) continue
-      const ruleDate = dateFromEpochDay(epochDay)
-      if (!ruleMatchesDate(record.rule, ruleDate)) continue
+      if (!ruleMatchesEpochDay(record.rule, epochDay)) continue
       occurrences.push({
         recordId: record.id,
         groupId: record.groupId,
         destinationPointId: record.destinationPointId,
-        ruleDate,
+        ruleDate: dateFromEpochDay(epochDay),
         startMs,
         endMs,
       })
