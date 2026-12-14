@@ -60,8 +60,18 @@ export function ScheduleRouteGuard({
     setLeavingWithSave(true)
     try {
       const saved = await documents.saveCurrentSchedule()
-      if (saved) blocker.proceed()
-      else blocker.reset()
+      if (!saved) {
+        blocker.reset()
+        return
+      }
+      // Другой потребитель стора мог успеть внести новую правку, пока шло
+      // сохранение; тогда уходить нельзя, пока черновик снова не сохранён.
+      if (documents.hasUnsavedChangesNow()) {
+        documents.notifyPendingChangesAfterSave()
+        blocker.reset()
+        return
+      }
+      blocker.proceed()
     } finally {
       setLeavingWithSave(false)
     }

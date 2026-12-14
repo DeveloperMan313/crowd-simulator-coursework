@@ -625,6 +625,78 @@ describe('документы расписания поверх Zustand и Indexe
     )
   }, 20000)
 
+  it('не актуализирует базу импортом в новом поколении слота того же ID', async () => {
+    const repo = createRepo()
+    await repo.saveMap(makeMap())
+    await repo.saveGroup(makeGroup())
+    const stored = makeSchedule({
+      id: 'schedule-reopen-same-id',
+      name: 'Оригинал',
+    })
+    await repo.saveSchedule(stored)
+    const { result } = setup(repo)
+    await waitFor(() => expect(result.current.loading).toBe(false))
+    act(() => {
+      result.current.openStoredSchedule(stored)
+    })
+    await waitFor(() => expect(result.current.draft?.id).toBe(stored.id))
+
+    const incoming = makeSchedule({
+      id: stored.id,
+      name: 'Импортированная версия',
+    })
+    const formatted = formatScheduleDocument(incoming)
+    expect(formatted.ok).toBe(true)
+    if (!formatted.ok) return
+    act(() => {
+      result.current.importScheduleJson(formatted.json, formatted.fileName)
+    })
+    await waitFor(() => expect(result.current.pendingImport?.reason).toBe('exists'))
+
+    const originalImport = repo.importDocument.bind(repo)
+    let releaseImport!: () => void
+    const gate = new Promise<void>((resolve) => {
+      releaseImport = resolve
+    })
+    vi.spyOn(repo, 'importDocument').mockImplementationOnce(
+      async (document, options) => {
+        const value = await originalImport(document, options)
+        await gate
+        return value
+      },
+    )
+    let resolvePromise!: Promise<void>
+    act(() => {
+      resolvePromise = result.current.resolveImportConflict('replace')
+    })
+    await waitFor(async () => {
+      expect((await repo.getSchedule(stored.id))?.name).toBe(
+        'Импортированная версия',
+      )
+    })
+
+    // Пока импорт в полёте, слот закрывают и заново открывают тот же ID.
+    act(() => {
+      useEditorStore.getState().clearScheduleDraft()
+      useEditorStore.getState().openScheduleDraft(stored)
+    })
+    releaseImport()
+    await act(async () => {
+      await resolvePromise
+    })
+    await waitFor(() =>
+      expect(result.current.notice?.message).toContain(
+        'более новый черновик не заменён',
+      ),
+    )
+    expect(result.current.draft?.name).toBe('Оригинал')
+    expect(useEditorStore.getState().schedules.original?.name).toBe('Оригинал')
+    expect(useEditorStore.getState().schedules.dirty).toBe(false)
+    expect((await repo.getSchedule(stored.id))?.name).toBe(
+      'Импортированная версия',
+    )
+  }, 20000)
+
   it('не трогает другой открытый слот при позднем импорте', async () => {
     const repo = createRepo()
     await repo.saveMap(makeMap())

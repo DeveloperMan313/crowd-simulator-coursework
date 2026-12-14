@@ -1,7 +1,7 @@
 import 'fake-indexeddb/auto'
-import { cleanup, configure, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, configure, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { createMemoryHistory, createRouter, RouterProvider } from '@tanstack/react-router'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { routeTree } from '@/routeTree.gen'
 import {
   GROUP_ID,
@@ -37,6 +37,7 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  vi.restoreAllMocks()
   cleanup()
   await getDatabase().maps.clear()
   await getDatabase().groups.clear()
@@ -191,5 +192,90 @@ describe('защита SPA-ухода с /schedules', () => {
       expect(router.state.location.pathname).toBe('/simulation'),
     )
     expect(useEditorStore.getState().schedules.draft).toBeNull()
+  }, TEST_TIMEOUT_MS)
+
+  it('остаётся на странице, если во время «Сохранить и перейти» появилась новая правка', async () => {
+    const repo = new LocalRepository(getDatabase())
+    await repo.saveMap(makeMap())
+    await repo.saveGroup(makeGroup())
+    await repo.saveSchedule(
+      makeSchedule({
+        id: 'schedule-nav-late-edit',
+        name: 'Оригинал',
+        records: [
+          {
+            id: 'record-1',
+            groupId: GROUP_ID,
+            destinationPointId: ROOM_POINT_ID,
+            interval: { start: '09:00', end: '10:00' },
+            rule: { kind: 'date', date: '2026-05-01' },
+          },
+        ],
+        startPointId: START_POINT_ID,
+      }),
+    )
+
+    const router = renderRoute('/schedules')
+    await waitFor(() =>
+      expect(
+        Array.from(
+          (screen.getByLabelText('Сохранённые расписания') as HTMLSelectElement)
+            .options,
+        ).some((option) => option.value === 'schedule-nav-late-edit'),
+      ).toBe(true),
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Открыть' }))
+    await waitFor(() =>
+      expect(screen.getByTestId('schedule-workspace')).toHaveAttribute(
+        'data-schedule-id',
+        'schedule-nav-late-edit',
+      ),
+    )
+    fireEvent.change(screen.getByLabelText('Имя расписания'), {
+      target: { value: 'Снимок A' },
+    })
+
+    let releaseReads!: () => void
+    const gate = new Promise<void>((resolve) => {
+      releaseReads = resolve
+    })
+    const originalReadMaps = LocalRepository.prototype.readMaps
+    const readMapsSpy = vi
+      .spyOn(LocalRepository.prototype, 'readMaps')
+      .mockImplementationOnce(async function (this: LocalRepository) {
+        const value = await originalReadMaps.call(this)
+        await gate
+        return value
+      })
+
+    fireEvent.click(screen.getByRole('link', { name: 'Симуляция' }))
+    const dialog = await screen.findByTestId('navigation-unsaved-dialog')
+    fireEvent.click(
+      within(dialog).getByRole('button', { name: 'Сохранить и перейти' }),
+    )
+    await waitFor(() => expect(readMapsSpy).toHaveBeenCalled())
+
+    // Другой потребитель стора добавляет правку, пока сохранение ещё идёт.
+    act(() => {
+      useEditorStore.getState().updateScheduleDraft((draft) => ({
+        ...draft,
+        name: 'Поздняя правка B',
+      }))
+    })
+    releaseReads()
+    await waitFor(() =>
+      expect(screen.getByTestId('schedule-notice')).toHaveTextContent(
+        'переход отменён',
+      ),
+    )
+    await waitFor(() =>
+      expect(screen.queryByTestId('navigation-unsaved-dialog')).toBeNull(),
+    )
+    expect(router.state.location.pathname).toBe('/schedules')
+    expect(screen.getByLabelText('Имя расписания')).toHaveValue('Поздняя правка B')
+    expect((await repo.getSchedule('schedule-nav-late-edit'))?.name).toBe(
+      'Снимок A',
+    )
+    expect(useEditorStore.getState().schedules.dirty).toBe(true)
   }, TEST_TIMEOUT_MS)
 })

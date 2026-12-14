@@ -13,7 +13,7 @@ import {
   type ImportConflict,
   type ImportResult,
 } from '@/storage/repository'
-import { useEditorStore } from './editorStore'
+import { useEditorStore, type ScheduleSavePreparation } from './editorStore'
 import {
   GROUP_ID,
   MAP_ID,
@@ -950,5 +950,178 @@ describe('Zustand-состояние редакторов', () => {
     expect(useEditorStore.getState().pendingImport?.id).toBe('later-map')
     expect((await repo.getMap(MAP_ID))?.name).toBe('B elsewhere')
     expect((await repo.getMap('later-map'))?.name).toBe('Q shown')
+  })
+
+  it('ставит снимок расписания в общую очередь до асинхронной проверки и сохраняет порядок A→B', async () => {
+    const schedule = makeSchedule()
+    const prepareA = deferred<ScheduleSavePreparation>()
+    const prepareB = deferred<ScheduleSavePreparation>()
+    const saveA = deferred<ScheduleEntity>()
+    const saveB = deferred<ScheduleEntity>()
+    let signalAStarted!: () => void
+    let signalBStarted!: () => void
+    const aStarted = new Promise<void>((resolve) => {
+      signalAStarted = resolve
+    })
+    const bStarted = new Promise<void>((resolve) => {
+      signalBStarted = resolve
+    })
+    const invoked: string[] = []
+
+    useEditorStore.getState().openScheduleDraft(schedule)
+    useEditorStore.getState().updateScheduleDraft((draft) => ({
+      ...draft,
+      name: 'Расписание A',
+    }))
+    const snapshotA = structuredClone(useEditorStore.getState().schedules.draft!)
+    const savingA = useEditorStore.getState().saveScheduleDraftSnapshot(
+      {
+        saveSchedule: (entity) => {
+          invoked.push(`save:${entity.name}`)
+          signalAStarted()
+          return saveA.promise
+        },
+      },
+      snapshotA,
+      () => {
+        invoked.push('prepare:A')
+        return prepareA.promise
+      },
+    )
+    useEditorStore.getState().updateScheduleDraft((draft) => ({
+      ...draft,
+      name: 'Расписание B',
+    }))
+    const snapshotB = structuredClone(useEditorStore.getState().schedules.draft!)
+    const savingB = useEditorStore.getState().saveScheduleDraftSnapshot(
+      {
+        saveSchedule: (entity) => {
+          invoked.push(`save:${entity.name}`)
+          signalBStarted()
+          return saveB.promise
+        },
+      },
+      snapshotB,
+      () => {
+        invoked.push('prepare:B')
+        return prepareB.promise
+      },
+    )
+    expect(invoked).toEqual(['prepare:A'])
+
+    prepareA.resolve({ ok: true })
+    await aStarted
+    expect(invoked).toEqual(['prepare:A', 'save:Расписание A'])
+    saveA.resolve({ ...schedule, name: 'Расписание A' })
+    await savingA
+    for (let attempt = 0; attempt < 10 && !invoked.includes('prepare:B'); attempt += 1) {
+      await Promise.resolve()
+    }
+    expect(invoked).toEqual([
+      'prepare:A',
+      'save:Расписание A',
+      'prepare:B',
+    ])
+    prepareB.resolve({ ok: true })
+    await bStarted
+    expect(invoked).toEqual([
+      'prepare:A',
+      'save:Расписание A',
+      'prepare:B',
+      'save:Расписание B',
+    ])
+    saveB.resolve({ ...schedule, name: 'Расписание B' })
+    await savingB
+    expect(useEditorStore.getState().schedules).toMatchObject({
+      original: { name: 'Расписание B' },
+      draft: { name: 'Расписание B' },
+      dirty: false,
+    })
+  })
+
+  it('не применяет поздний результат сохранения к новому поколению того же ID', async () => {
+    const { repo } = createTestRepository()
+    const initial = makeSchedule({ name: 'Оригинал' })
+    await repo.saveSchedule(initial)
+    const controlled = controlledRepository<ScheduleEntity>((entity) =>
+      repo.saveSchedule(entity),
+    )
+    const snapshot = structuredClone(initial)
+    useEditorStore.getState().openScheduleDraft(initial)
+    useEditorStore.getState().updateScheduleDraft((draft) => ({
+      ...draft,
+      name: 'Снимок A',
+    }))
+    const submitted = structuredClone(useEditorStore.getState().schedules.draft!)
+    const saving = useEditorStore.getState().saveScheduleDraftSnapshot(
+      { saveSchedule: controlled.save },
+      submitted,
+      async () => ({ ok: true }),
+    )
+    await controlled.waitForCalls(1)
+    expect(snapshot.name).toBe('Оригинал')
+
+    // Пока запись A в полёте, слот закрывают и заново открывают тот же ID.
+    useEditorStore.getState().clearScheduleDraft()
+    useEditorStore.getState().openScheduleDraft(initial)
+    const newGeneration = useEditorStore.getState().schedulesGeneration
+    expect(newGeneration).toBeGreaterThan(0)
+    await controlled.calls[0]!.complete()
+    await saving
+
+    expect((await repo.getSchedule(initial.id))?.name).toBe('Снимок A')
+    expect(useEditorStore.getState().schedules).toMatchObject({
+      original: { name: 'Оригинал' },
+      draft: { name: 'Оригинал' },
+      dirty: false,
+    })
+  })
+
+  it('синхронизирует базу импорта только для того же поколения слота расписания', () => {
+    const initial = makeSchedule({ name: 'Оригинал' })
+    const imported = makeSchedule({ name: 'Импорт' })
+    useEditorStore.getState().openScheduleDraft(initial)
+    const firstGeneration = useEditorStore.getState().schedulesGeneration
+    useEditorStore.getState().openScheduleDraft(initial)
+    const reopenedGeneration = useEditorStore.getState().schedulesGeneration
+    expect(reopenedGeneration).toBeGreaterThan(firstGeneration)
+    useEditorStore.getState().updateScheduleDraft((draft) => ({
+      ...draft,
+      name: 'Живая правка',
+    }))
+
+    expect(
+      useEditorStore
+        .getState()
+        .syncScheduleBaseFromImported(imported, firstGeneration),
+    ).toBe(false)
+    expect(useEditorStore.getState().schedules).toMatchObject({
+      original: { name: 'Оригинал' },
+      draft: { name: 'Живая правка' },
+      dirty: true,
+    })
+
+    expect(
+      useEditorStore
+        .getState()
+        .syncScheduleBaseFromImported(imported, reopenedGeneration),
+    ).toBe(true)
+    expect(useEditorStore.getState().schedules).toMatchObject({
+      original: { name: 'Импорт' },
+      draft: { name: 'Живая правка' },
+      dirty: true,
+    })
+
+    useEditorStore.getState().updateScheduleDraft(() => imported)
+    expect(
+      useEditorStore
+        .getState()
+        .syncScheduleBaseFromImported(imported, reopenedGeneration),
+    ).toBe(true)
+    expect(useEditorStore.getState().schedules).toMatchObject({
+      original: { name: 'Импорт' },
+      draft: { name: 'Импорт' },
+      dirty: false,
+    })
   })
 })

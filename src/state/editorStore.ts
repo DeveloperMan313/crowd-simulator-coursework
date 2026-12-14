@@ -20,12 +20,18 @@ export type SaveDraftResult<T> =
   | { status: 'invalid'; issues: FormatIssue[] }
   | { status: 'empty' }
 
+export type ScheduleSavePreparation =
+  | { ok: true }
+  | { ok: false; result: SaveDraftResult<ScheduleEntity> }
+
 export interface EditorState {
   maps: DraftSlot<MapEntity>
   /** Поколение слота карты: меняется при явном открытии, сбросе и закрытии. */
   mapsGeneration: number
   groups: DraftSlot<GroupEntity>
   schedules: DraftSlot<ScheduleEntity>
+  /** Поколение слота расписания: меняется при открытии, сбросе и закрытии. */
+  schedulesGeneration: number
   pendingImport: ImportConflict | null
 
   openMapDraft: (map: MapEntity) => void
@@ -51,6 +57,23 @@ export interface EditorState {
   saveScheduleDraft: (
     repository: Pick<LocalRepository, 'saveSchedule'>,
   ) => Promise<SaveDraftResult<ScheduleEntity>>
+  /**
+   * Ставит в общую очередь снимок на момент клика и выполняет подготовку
+   * (чтение ссылок и проверки) внутри очереди перед записью.
+   */
+  saveScheduleDraftSnapshot: (
+    repository: Pick<LocalRepository, 'saveSchedule'>,
+    snapshot: ScheduleEntity,
+    prepare: () => Promise<ScheduleSavePreparation>,
+  ) => Promise<SaveDraftResult<ScheduleEntity>>
+  /**
+   * Актуализирует базу отката после импорта того же ID только для того же
+   * поколения открытого слота и сохраняет живую правку.
+   */
+  syncScheduleBaseFromImported: (
+    imported: ScheduleEntity,
+    expectedGeneration: number,
+  ) => boolean
 
   holdImportConflict: (conflict: ImportConflict) => void
   clearImportConflict: () => void
@@ -204,6 +227,7 @@ export const useEditorStore = create<EditorState>()((set, get) => ({
   mapsGeneration: 0,
   groups: emptySlot<GroupEntity>(),
   schedules: emptySlot<ScheduleEntity>(),
+  schedulesGeneration: 0,
   pendingImport: null,
 
   openMapDraft: (map) => {
@@ -308,23 +332,24 @@ export const useEditorStore = create<EditorState>()((set, get) => ({
   },
 
   openScheduleDraft: (schedule) => {
-    startDraftGeneration('schedules')
-    set({ schedules: openSlot(schedule) })
+    const generation = startDraftGeneration('schedules')
+    set({ schedules: openSlot(schedule), schedulesGeneration: generation })
   },
   updateScheduleDraft: (updater) =>
     set((state) => ({ schedules: updateSlot(state.schedules, updater) })),
   revertScheduleDraft: () => {
-    startDraftGeneration('schedules')
+    const generation = startDraftGeneration('schedules')
     set((state) => ({
       schedules:
         state.schedules.original === null
           ? emptySlot<ScheduleEntity>()
           : openSlot(state.schedules.original),
+      schedulesGeneration: generation,
     }))
   },
   clearScheduleDraft: () => {
-    startDraftGeneration('schedules')
-    set({ schedules: emptySlot<ScheduleEntity>() })
+    const generation = startDraftGeneration('schedules')
+    set({ schedules: emptySlot<ScheduleEntity>(), schedulesGeneration: generation })
   },
   saveScheduleDraft: async (repository) => {
     const { draft } = get().schedules
@@ -355,6 +380,52 @@ export const useEditorStore = create<EditorState>()((set, get) => ({
       return schedules === null ? state : { schedules }
     })
     return { status: 'saved', entity: saved }
+  },
+  saveScheduleDraftSnapshot: async (repository, snapshot, prepare) => {
+    const parsed = ScheduleSchema.safeParse(snapshot)
+    if (!parsed.success) {
+      return { status: 'invalid', issues: formatZodIssues(parsed.error) }
+    }
+    const submittedDraftJson = semanticJson(snapshot)
+    const submitted = cloneValue(parsed.data)
+    const tracker = draftTrackers.schedules
+    const { generation, seq } = beginDraftSave('schedules')
+    return enqueueDocumentSave('schedule', submitted.id, async () => {
+      const prepared = await prepare()
+      if (!prepared.ok) return prepared.result
+      const saved = await repository.saveSchedule(cloneValue(submitted))
+      if (tracker.generation !== generation || seq <= tracker.lastAppliedSeq) {
+        return { status: 'saved', entity: saved }
+      }
+      set((state) => {
+        const schedules = applySaveResult(
+          tracker,
+          generation,
+          seq,
+          saved,
+          submittedDraftJson,
+          state.schedules,
+        )
+        return schedules === null ? state : { schedules }
+      })
+      return { status: 'saved', entity: saved }
+    })
+  },
+  syncScheduleBaseFromImported: (imported, expectedGeneration) => {
+    const state = get()
+    if (state.schedulesGeneration !== expectedGeneration) return false
+    const slot = state.schedules
+    if (slot.draft === null || slot.draft.id !== imported.id) return false
+    const savedCopy = cloneValue(imported)
+    const same = semanticJson(slot.draft) === semanticJson(savedCopy)
+    set({
+      schedules: {
+        original: savedCopy,
+        draft: same ? cloneValue(savedCopy) : slot.draft,
+        dirty: !same,
+      },
+    })
+    return true
   },
 
   holdImportConflict: (conflict) => {
