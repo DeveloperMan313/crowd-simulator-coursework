@@ -1,0 +1,341 @@
+import { cleanup, render, screen } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { Agent } from '@/models/group'
+import type { SelectedAgentDetails } from '@/engine/core'
+import type { SnapshotMessage, SimulationControllerSnapshotView } from '@/engine/worker'
+import type { CanvasPointerEvent } from '@/renderer/camera-controller'
+import { screenToWorld, worldToScreen } from '@/renderer/camera'
+import { makeMap, makeRecord, makeSchedule } from '@/test/fixtures'
+import { SimulationCanvas } from './simulation-canvas'
+
+const canvasMock = vi.hoisted(() => ({
+  props: null as null | {
+    toolHandlers?: {
+      onPointerDown?: (event: CanvasPointerEvent) => void
+    }
+  },
+}))
+
+vi.mock('@/renderer/map-canvas', () => ({
+  MapCanvas: (props: typeof canvasMock.props) => {
+    canvasMock.props = props
+    return null
+  },
+}))
+
+afterEach(() => {
+  cleanup()
+  canvasMock.props = null
+})
+
+const agents: readonly Agent[] = [
+  {
+    id: 'agent-1',
+    fullName: 'Иванов Иван Иванович',
+    radiusM: 0.25,
+    maxSpeedMps: 1.4,
+    accelerationMps2: 1.5,
+  },
+  {
+    id: 'agent-2',
+    fullName: 'Петров Пётр Петрович',
+    radiusM: 0.3,
+    maxSpeedMps: 1.6,
+    accelerationMps2: 1.7,
+  },
+]
+
+function makeSnapshot(
+  selectedAgent: SelectedAgentDetails | null,
+  overrides: Partial<SnapshotMessage> = {},
+): SnapshotMessage {
+  return {
+    protocolVersion: 1,
+    kind: 'snapshot',
+    runId: 'run-1',
+    sequence: 1,
+    status: 'paused',
+    step: 3,
+    modelTimeMs: 100,
+    elapsedSeconds: 0.1,
+    periodStartMs: 0,
+    periodEndMs: 10000,
+    seed: 1,
+    speed: 1,
+    count: 2,
+    x: new Float64Array([10, 20]),
+    y: new Float64Array([10, 20]),
+    vx: new Float64Array([1, 0]),
+    vy: new Float64Array([0, 0]),
+    active: new Uint8Array([1, 1]),
+    goalPointIds: ['point-room', null],
+    points: [
+      {
+        pointId: 'point-room',
+        name: 'Зал',
+        position: { x: 20, y: 20 },
+        capacity: 120,
+        throughput: 1.5,
+        occupancy: 1,
+        freeCapacity: 119,
+        entryQueueLength: 0,
+        exitQueueLength: 0,
+      },
+    ],
+    unreachableCount: 0,
+    unreachableAgentIds: [],
+    unreachableGoalCount: 0,
+    selectedAgent,
+    renderEnabled: true,
+    ...overrides,
+  }
+}
+
+function makeSelected(
+  overrides: Partial<SelectedAgentDetails> = {},
+): SelectedAgentDetails {
+  return {
+    agentId: 'agent-1',
+    agentIndex: 0,
+    groupId: 'group-1',
+    fullName: 'Иванов Иван Иванович',
+    radiusM: 0.25,
+    maxSpeedMps: 1.4,
+    accelerationMps2: 1.5,
+    phase: 'on-map',
+    status: 'moving',
+    position: { x: 10, y: 10 },
+    velocity: { x: 1, y: 0 },
+    speedMps: 1,
+    goalPointId: 'point-room',
+    targetRecordId: 'record-1',
+    targetOccurrenceIndex: 0,
+    insidePointId: null,
+    exitRequested: false,
+    anchorPointId: 'point-start',
+    route: {
+      goalPointId: 'point-room',
+      status: 'ok',
+      points: [
+        { x: 10, y: 10 },
+        { x: 20, y: 20 },
+      ],
+      lengthM: 14.14,
+      direct: true,
+      reason: null,
+    },
+    ...overrides,
+  }
+}
+
+function makeScheduled() {
+  return makeSchedule({
+    records: [
+      makeRecord({
+        id: 'record-1',
+        destinationPointId: 'point-room',
+        interval: { start: '09:00', end: '10:00' },
+        rule: { kind: 'date', date: '2026-05-01' },
+      }),
+      makeRecord({
+        id: 'record-2',
+        destinationPointId: 'point-start',
+        interval: { start: '10:00', end: '11:00' },
+        rule: { kind: 'daily' },
+      }),
+    ],
+  })
+}
+
+describe('SimulationCanvas: панель выбранного агента', () => {
+  it('показывает параметры и текущую запись расписания и обновляет их при смене записи', () => {
+    const map = makeMap()
+    const schedule = makeScheduled()
+    const firstSnapshot = makeSnapshot(makeSelected())
+    const view: SimulationControllerSnapshotView = {
+      snapshot: firstSnapshot,
+      selectedAgent: firstSnapshot.selectedAgent,
+    }
+    const { rerender } = render(
+      <SimulationCanvas
+        map={map}
+        snapshot={view}
+        agents={agents}
+        schedule={schedule}
+        onSelectAgent={vi.fn()}
+      />,
+    )
+
+    const info = screen.getByTestId('simulation-agent-info')
+    expect(info).toHaveAttribute('data-agent-id', 'agent-1')
+    expect(info).toHaveAttribute('data-record-id', 'record-1')
+    expect(screen.getByTestId('selected-agent-name')).toHaveTextContent(
+      'Иванов Иван Иванович',
+    )
+    expect(info).toHaveTextContent('group-1')
+    expect(info).toHaveTextContent('0.250 м')
+    expect(info).toHaveTextContent('1.40 м/с')
+    expect(info).toHaveTextContent('record-1')
+    expect(info).toHaveTextContent('Зал (point-room)')
+    expect(info).toHaveTextContent('09:00–10:00')
+    expect(info).toHaveTextContent('дата 2026-05-01')
+    expect(info).toHaveTextContent('2 точек')
+    expect(info).toHaveTextContent('1.00 м/с')
+
+    const nextSelected = makeSelected({
+      targetRecordId: 'record-2',
+      targetOccurrenceIndex: 1,
+      goalPointId: 'point-start',
+      velocity: { x: 0, y: 2 },
+      speedMps: 2,
+      position: { x: 11, y: 12 },
+      route: {
+        goalPointId: 'point-start',
+        status: 'ok',
+        points: [
+          { x: 11, y: 12 },
+          { x: 5, y: 5 },
+        ],
+        lengthM: 9.22,
+        direct: true,
+        reason: null,
+      },
+    })
+    const nextSnapshot = makeSnapshot(nextSelected, { sequence: 2 })
+    rerender(
+      <SimulationCanvas
+        map={map}
+        snapshot={nextSnapshot}
+        agents={agents}
+        schedule={schedule}
+        onSelectAgent={vi.fn()}
+      />,
+    )
+
+    const updated = screen.getByTestId('simulation-agent-info')
+    expect(updated).toHaveAttribute('data-record-id', 'record-2')
+    expect(updated).toHaveAttribute('data-speed', '2.0000')
+    expect(updated).toHaveTextContent('record-2')
+    expect(updated).toHaveTextContent('Вход (point-start)')
+    expect(updated).toHaveTextContent('10:00–11:00')
+    expect(updated).toHaveTextContent('ежедневно')
+    expect(updated).toHaveTextContent('Интервал №2')
+  })
+
+  it('показывает вход в помещение и отсутствие записи без расписания', () => {
+    const map = makeMap()
+    const inside = makeSelected({
+      phase: 'inside',
+      status: 'inside',
+      targetRecordId: null,
+      targetOccurrenceIndex: null,
+      goalPointId: null,
+      insidePointId: 'point-room',
+      velocity: { x: 0, y: 0 },
+      speedMps: 0,
+      route: null,
+    })
+    const { rerender } = render(
+      <SimulationCanvas
+        map={map}
+        snapshot={makeSnapshot(inside)}
+        agents={agents}
+        onSelectAgent={vi.fn()}
+      />,
+    )
+    expect(screen.getByTestId('simulation-agent-info')).toHaveTextContent(
+      'Агент в помещении: Зал (point-room)',
+    )
+    expect(screen.getByTestId('simulation-agent-info')).not.toHaveTextContent(
+      'Текущая запись расписанияrecord-1',
+    )
+
+    rerender(
+      <SimulationCanvas
+        map={map}
+        snapshot={makeSnapshot(makeSelected())}
+        agents={agents}
+        onSelectAgent={vi.fn()}
+      />,
+    )
+    const info = screen.getByTestId('simulation-agent-info')
+    expect(info).toHaveTextContent('record-1')
+    expect(info).toHaveTextContent(
+      'Детали записи недоступны без переданного расписания.',
+    )
+  })
+})
+
+describe('SimulationCanvas: выбор ЛКМ', () => {
+  it('вызывает onSelectAgent с ID по мировым координатам и сбрасывает выбор по пустому месту', () => {
+    const onSelectAgent = vi.fn()
+    render(
+      <SimulationCanvas
+        map={makeMap()}
+        snapshot={makeSnapshot(null)}
+        agents={agents}
+        onSelectAgent={onSelectAgent}
+      />,
+    )
+    const handler = canvasMock.props?.toolHandlers?.onPointerDown
+    expect(handler).toBeTypeOf('function')
+
+    const baseEvent = {
+      pointerId: 1,
+      button: 0,
+      buttons: 1,
+      clientX: 0,
+      clientY: 0,
+      screen: { x: 0, y: 0 },
+      world: { x: 10.1, y: 10.1 },
+      ctrlKey: false,
+      shiftKey: false,
+      altKey: false,
+      metaKey: false,
+      originalEvent: {} as PointerEvent,
+    } satisfies CanvasPointerEvent
+
+    handler!(baseEvent)
+    expect(onSelectAgent).toHaveBeenLastCalledWith('agent-1')
+
+    handler!({ ...baseEvent, world: { x: 50, y: 50 } })
+    expect(onSelectAgent).toHaveBeenLastCalledWith(null)
+
+    // Правая кнопка не выбирает.
+    const callbackCount = onSelectAgent.mock.calls.length
+    handler!({ ...baseEvent, button: 2 })
+    expect(onSelectAgent).toHaveBeenCalledTimes(callbackCount)
+  })
+
+  it('выбирает того же агента после панорамы и зума через общие преобразования', () => {
+    const onSelectAgent = vi.fn()
+    render(
+      <SimulationCanvas
+        map={makeMap()}
+        snapshot={makeSnapshot(null)}
+        agents={agents}
+        onSelectAgent={onSelectAgent}
+      />,
+    )
+    const handler = canvasMock.props!.toolHandlers!.onPointerDown!
+    const viewport = { cssWidth: 800, cssHeight: 600, dpr: 1 }
+    const camera = { center: { x: 18, y: 14 }, zoom: 8 }
+    const screen = worldToScreen({ x: 20, y: 20 }, camera, viewport)
+    const world = screenToWorld(screen, camera, viewport)
+    handler({
+      pointerId: 1,
+      button: 0,
+      buttons: 1,
+      clientX: 0,
+      clientY: 0,
+      screen,
+      world,
+      ctrlKey: false,
+      shiftKey: false,
+      altKey: false,
+      metaKey: false,
+      originalEvent: {} as PointerEvent,
+    })
+    expect(onSelectAgent).toHaveBeenCalledWith('agent-2')
+  })
+})

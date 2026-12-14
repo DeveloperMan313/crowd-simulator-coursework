@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Application, UPDATE_PRIORITY, type Ticker } from 'pixi.js'
+import { Application, UPDATE_PRIORITY, type Container, type Ticker } from 'pixi.js'
 import { cn } from '@/lib/utils'
 import type { Vec2 } from '@/models/common'
 import type { MapEntity } from '@/models/map'
@@ -25,6 +25,30 @@ export interface MapCanvasGridOptions {
   origin: Vec2
 }
 
+export interface MapCanvasLayerContext {
+  readonly app: Application
+  readonly controller: CameraController
+}
+
+export interface MapCanvasLayerRenderContext {
+  readonly camera: CameraState
+  readonly viewport: CanvasViewport
+  readonly palette: CanvasPalette
+  readonly map: MapEntity | null
+  readonly deltaSeconds: number
+}
+
+/**
+ * Дополнительный слой PixiJS поверх карты. MapCanvas владеет порядком
+ * отрисовки и временем жизни контейнера; слой переиспользует общую камеру
+ * и локальное начало координат сцены (центр камеры).
+ */
+export interface MapCanvasLayer {
+  readonly view: Container
+  render(context: MapCanvasLayerRenderContext): void
+  destroy?(): void
+}
+
 export interface MapCanvasProps {
   map?: MapEntity | null
   grid?: MapCanvasGridOptions | null
@@ -35,6 +59,8 @@ export interface MapCanvasProps {
   toolHandlers?: CanvasToolHandlers
   onControllerChange?: (controller: CameraController | null) => void
   onViewChange?: (view: MapCanvasViewChange) => void
+  /** Фабрика слоя вызывается один раз после инициализации PixiJS. */
+  createLayer?: (context: MapCanvasLayerContext) => MapCanvasLayer | null
 }
 
 type CanvasStatus = 'loading' | 'ready' | 'unavailable' | 'error'
@@ -67,6 +93,7 @@ export function MapCanvas({
   toolHandlers,
   onControllerChange,
   onViewChange,
+  createLayer,
 }: MapCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const controllerRef = useRef<CameraController | null>(null)
@@ -75,6 +102,7 @@ export function MapCanvas({
   const toolRef = useRef<CanvasToolHandlers>(toolHandlers ?? {})
   const onControllerChangeRef = useRef(onControllerChange)
   const onViewChangeRef = useRef(onViewChange)
+  const createLayerRef = useRef(createLayer)
   const [status, setStatus] = useState<CanvasStatus>('loading')
 
   mapRef.current = map
@@ -82,6 +110,7 @@ export function MapCanvas({
   toolRef.current = toolHandlers ?? {}
   onControllerChangeRef.current = onControllerChange
   onViewChangeRef.current = onViewChange
+  createLayerRef.current = createLayer
 
   useEffect(() => {
     const container = containerRef.current
@@ -90,6 +119,7 @@ export function MapCanvas({
     let disposed = false
     let app: Application | null = null
     let scene: MapScene | null = null
+    let layer: MapCanvasLayer | null = null
     let palette: CanvasPalette | null = null
     let resizeObserver: ResizeObserver | null = null
     let stopThemeObserver: (() => void) | null = null
@@ -196,6 +226,20 @@ export function MapCanvas({
             sceneGridOptions(gridRef.current),
           )
 
+          const createdLayer =
+            createLayerRef.current?.({ app: nextApp, controller }) ?? null
+          if (createdLayer) {
+            layer = createdLayer
+            nextApp.stage.addChild(createdLayer.view)
+            createdLayer.render({
+              camera: controller.camera,
+              viewport: controller.viewport,
+              palette,
+              map: mapRef.current,
+              deltaSeconds: 0,
+            })
+          }
+
           stopThemeObserver = observeThemeChanges(() => {
             if (disposed || !app || !scene) return
             const nextPalette = readDocumentCanvasPalette()
@@ -210,13 +254,22 @@ export function MapCanvas({
               if (disposed || !scene || !palette) return
               const deltaSeconds = Math.min(Math.max(ticker.deltaMS / 1000, 0), 0.1)
               controller.update(deltaSeconds)
+              const camera = controller.camera
+              const viewport = controller.viewport
               scene.render(
                 mapRef.current,
-                controller.camera,
-                controller.viewport,
+                camera,
+                viewport,
                 palette,
                 sceneGridOptions(gridRef.current),
               )
+              layer?.render({
+                camera,
+                viewport,
+                palette,
+                map: mapRef.current,
+                deltaSeconds,
+              })
             },
             null,
             UPDATE_PRIORITY.HIGH,
@@ -250,6 +303,15 @@ export function MapCanvas({
       stopThemeObserver?.()
       stopThemeObserver = null
       if (app) {
+        if (layer) {
+          layer.view.parent?.removeChild(layer.view)
+          if (layer.destroy) {
+            layer.destroy()
+          } else {
+            layer.view.destroy({ children: true })
+          }
+          layer = null
+        }
         scene?.destroy()
         scene = null
         app.destroy(true, { children: true })
