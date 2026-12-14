@@ -1,11 +1,14 @@
-import { SectionPage } from '@/components/section-page'
-import { getSection } from '@/lib/sections'
 import { createFileRoute } from '@tanstack/react-router'
+import { RecordingPlayerWorkspace } from '@/features/recording-player'
 
 export const Route = createFileRoute('/recordings')({
-  component: RecordingsPage,
+  component: RecordingsRoutePage,
 })
 
-function RecordingsPage() {
-  return <SectionPage section={getSection('recordings')} />
+function RecordingsRoutePage() {
+  return <RecordingPlayerWorkspace />
+}
+
+export function RecordingsPage() {
+  return <RecordingPlayerWorkspace />
 }
