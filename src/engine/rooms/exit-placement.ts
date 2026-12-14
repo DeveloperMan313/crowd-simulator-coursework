@@ -2,8 +2,8 @@ import type { Vec2 } from '@/models/common'
 import type { MapEntity } from '@/models/map'
 import {
   GEOMETRY_EPSILON,
+  checkPath,
   checkPosition,
-  distanceBetweenSegments,
   getNormalizedPolygonSegments,
   isSupportedNumber,
   isSupportedPoint,
@@ -38,6 +38,10 @@ interface NormalizedExitPlacementOptions {
 export const DEFAULT_EXIT_SEARCH_STEP_M = 0.25
 export const DEFAULT_EXIT_SEARCH_MAX_RADIUS_M = 5
 export const DEFAULT_EXIT_SEARCH_DIRECTIONS = 16
+
+const FULL_TURN = Math.PI * 2
+const ANGLE_EPSILON = 1e-12
+const START_RING_FRACTIONS = [1, 0.875, 0.75, 0.625, 0.5, 0.375, 0.25, 0.125] as const
 
 function normalizeOptions(
   options: ExitPlacementOptions = {},
@@ -104,6 +108,169 @@ function collectObstacleSegments(map: MapEntity): GeometrySegment[] {
     }
   }
   return segments
+}
+
+function pushNormalizedAngle(angles: number[], angle: number): void {
+  if (!Number.isFinite(angle)) return
+  let normalized = angle % FULL_TURN
+  if (normalized < 0) normalized += FULL_TURN
+  if (normalized >= FULL_TURN) normalized -= FULL_TURN
+  angles.push(normalized)
+}
+
+function addCircleBoundaryAngles(
+  centerX: number,
+  centerY: number,
+  ringRadius: number,
+  obstacleX: number,
+  obstacleY: number,
+  obstacleRadius: number,
+  angles: number[],
+): void {
+  if (!(ringRadius > 0) || !(obstacleRadius > 0)) return
+  const dx = obstacleX - centerX
+  const dy = obstacleY - centerY
+  const distance = Math.hypot(dx, dy)
+  if (!Number.isFinite(distance) || distance <= 0) return
+  const cosine =
+    (distance * distance + ringRadius * ringRadius - obstacleRadius * obstacleRadius) /
+    (2 * ringRadius * distance)
+  if (!Number.isFinite(cosine)) return
+  if (cosine < -1 - ANGLE_EPSILON || cosine > 1 + ANGLE_EPSILON) return
+  const clamped = Math.max(-1, Math.min(1, cosine))
+  const base = Math.atan2(dy, dx)
+  const delta = Math.acos(clamped)
+  pushNormalizedAngle(angles, base + delta)
+  pushNormalizedAngle(angles, base - delta)
+}
+
+function addLineBoundaryAngles(
+  ringRadius: number,
+  normalX: number,
+  normalY: number,
+  value: number,
+  angles: number[],
+): void {
+  if (!(ringRadius > 0) || !Number.isFinite(value)) return
+  if (value < -1 - ANGLE_EPSILON || value > 1 + ANGLE_EPSILON) return
+  const clamped = Math.max(-1, Math.min(1, value))
+  const base = Math.atan2(normalY, normalX)
+  const delta = Math.acos(clamped)
+  pushNormalizedAngle(angles, base + delta)
+  pushNormalizedAngle(angles, base - delta)
+}
+
+function addBoundsBoundaryAngles(
+  centerX: number,
+  centerY: number,
+  ringRadius: number,
+  blockRadius: number,
+  map: MapEntity,
+  angles: number[],
+): void {
+  if (!(ringRadius > 0)) return
+  const { bounds } = map
+  const left = bounds.x + blockRadius
+  const right = bounds.x + bounds.width - blockRadius
+  const bottom = bounds.y + blockRadius
+  const top = bounds.y + bounds.height - blockRadius
+  if (
+    !Number.isFinite(left) ||
+    !Number.isFinite(right) ||
+    !Number.isFinite(bottom) ||
+    !Number.isFinite(top)
+  ) {
+    return
+  }
+  addLineBoundaryAngles(
+    ringRadius,
+    1,
+    0,
+    (left - centerX) / ringRadius,
+    angles,
+  )
+  addLineBoundaryAngles(
+    ringRadius,
+    1,
+    0,
+    (right - centerX) / ringRadius,
+    angles,
+  )
+  addLineBoundaryAngles(
+    ringRadius,
+    0,
+    1,
+    (bottom - centerY) / ringRadius,
+    angles,
+  )
+  addLineBoundaryAngles(
+    ringRadius,
+    0,
+    1,
+    (top - centerY) / ringRadius,
+    angles,
+  )
+}
+
+function addSegmentBoundaryAngles(
+  centerX: number,
+  centerY: number,
+  ringRadius: number,
+  blockRadius: number,
+  segment: GeometrySegment,
+  angles: number[],
+): void {
+  const { start, end } = segment
+  addCircleBoundaryAngles(
+    centerX,
+    centerY,
+    ringRadius,
+    start.x,
+    start.y,
+    blockRadius,
+    angles,
+  )
+  addCircleBoundaryAngles(
+    centerX,
+    centerY,
+    ringRadius,
+    end.x,
+    end.y,
+    blockRadius,
+    angles,
+  )
+  const dx = end.x - start.x
+  const dy = end.y - start.y
+  const length = Math.hypot(dx, dy)
+  if (!(length > 0) || !Number.isFinite(length)) return
+  const normalX = -dy / length
+  const normalY = dx / length
+  const offset = normalX * (centerX - start.x) + normalY * (centerY - start.y)
+  for (const sign of [-1, 1]) {
+    addLineBoundaryAngles(
+      ringRadius,
+      normalX,
+      normalY,
+      (sign * blockRadius - offset) / ringRadius,
+      angles,
+    )
+  }
+}
+
+function sortAndDedupeAngles(angles: number[]): number {
+  angles.sort((left, right) => left - right)
+  let uniqueCount = 0
+  for (let index = 0; index < angles.length; index += 1) {
+    const angle = angles[index]!
+    if (
+      uniqueCount === 0 ||
+      angle - angles[uniqueCount - 1]! > ANGLE_EPSILON
+    ) {
+      angles[uniqueCount] = angle
+      uniqueCount += 1
+    }
+  }
+  return uniqueCount
 }
 
 /**
@@ -180,7 +347,10 @@ export class ExitPlacementWorkspace {
   /**
    * Ищет ближайшую допустимую позицию для выхода агента у точки двери.
    * Кандидат обязан пропускать диск агента по геометрии карты и не
-   * пересекаться с активными соседями и уже выведенными агентами.
+   * пересекаться с активными соседями и уже выведенными агентами. Кроме
+   * локальной допустимости конечной точки проверяется непрерывная
+   * проходимость диска от допустимого положения у двери, внутри круга
+   * которого находится точка двери.
    */
   findSafePosition(
     agentIndex: number,
@@ -194,6 +364,8 @@ export class ExitPlacementWorkspace {
     this.ensureGrid()
     this.doorPoint.x = doorPosition.x
     this.doorPoint.y = doorPosition.y
+    const startPoints = this.collectDoorStarts(doorPosition, agentRadiusM)
+    if (startPoints.length === 0) return null
 
     if (
       this.isCandidateAllowed(
@@ -201,6 +373,7 @@ export class ExitPlacementWorkspace {
         doorPosition.x,
         doorPosition.y,
         agentRadiusM,
+        startPoints,
       )
     ) {
       return { x: doorPosition.x, y: doorPosition.y }
@@ -211,12 +384,55 @@ export class ExitPlacementWorkspace {
     if (maxRadius <= 0) return null
     const ringCount = Math.ceil(maxRadius / step)
     const directions = this.options.directionsPerRing
+    const criticalAngles: number[] = []
     for (let ring = 1; ring <= ringCount; ring += 1) {
       const distance = Math.min(ring * step, maxRadius)
       for (let direction = 0; direction < directions; direction += 1) {
         const x = doorPosition.x + this.directionsX[direction]! * distance
         const y = doorPosition.y + this.directionsY[direction]! * distance
-        if (this.isCandidateAllowed(agentIndex, x, y, agentRadiusM)) {
+        if (
+          this.isCandidateAllowed(
+            agentIndex,
+            x,
+            y,
+            agentRadiusM,
+            startPoints,
+          )
+        ) {
+          return { x, y }
+        }
+      }
+
+      criticalAngles.length = 0
+      this.collectCriticalAngles(
+        doorPosition.x,
+        doorPosition.y,
+        distance,
+        agentRadiusM,
+        agentIndex,
+        true,
+        criticalAngles,
+      )
+      const uniqueCount = sortAndDedupeAngles(criticalAngles)
+      for (let index = 0; index < uniqueCount; index += 1) {
+        const startAngle = criticalAngles[index]!
+        const endAngle =
+          index + 1 < uniqueCount
+            ? criticalAngles[index + 1]!
+            : criticalAngles[0]! + FULL_TURN
+        if (endAngle - startAngle <= ANGLE_EPSILON) continue
+        const angle = ((startAngle + endAngle) / 2) % FULL_TURN
+        const x = doorPosition.x + Math.cos(angle) * distance
+        const y = doorPosition.y + Math.sin(angle) * distance
+        if (
+          this.isCandidateAllowed(
+            agentIndex,
+            x,
+            y,
+            agentRadiusM,
+            startPoints,
+          )
+        ) {
           return { x, y }
         }
       }
@@ -245,34 +461,158 @@ export class ExitPlacementWorkspace {
     this.grid = grid
   }
 
+  private collectCriticalAngles(
+    centerX: number,
+    centerY: number,
+    ringRadius: number,
+    agentRadiusM: number,
+    agentIndex: number,
+    includeOccupants: boolean,
+    angles: number[],
+  ): void {
+    const blockRadius = agentRadiusM + GEOMETRY_EPSILON
+    addBoundsBoundaryAngles(
+      centerX,
+      centerY,
+      ringRadius,
+      blockRadius,
+      this.map,
+      angles,
+    )
+    for (const segment of this.obstacleSegments) {
+      addSegmentBoundaryAngles(
+        centerX,
+        centerY,
+        ringRadius,
+        blockRadius,
+        segment,
+        angles,
+      )
+    }
+
+    if (!includeOccupants) return
+    const grid = this.grid!
+    const queryRadius =
+      ringRadius + agentRadiusM + this.maxNeighborRadiusM + GEOMETRY_EPSILON
+    grid.forEachInCircle(centerX, centerY, queryRadius, (neighborIndex, deltaX, deltaY, distanceSquared) => {
+      if (neighborIndex === agentIndex) return true
+      if (this.removed.has(neighborIndex)) return true
+      const neighborRadius = this.snapshot.radiusM[neighborIndex]!
+      const required = agentRadiusM + neighborRadius
+      if (required <= 0) return true
+      const centerDistance = Math.sqrt(distanceSquared)
+      if (
+        centerDistance > ringRadius + required + ANGLE_EPSILON ||
+        centerDistance < Math.abs(ringRadius - required) - ANGLE_EPSILON
+      ) {
+        return true
+      }
+      addCircleBoundaryAngles(
+        centerX,
+        centerY,
+        ringRadius,
+        centerX + deltaX,
+        centerY + deltaY,
+        required,
+        angles,
+      )
+      return true
+    })
+
+    for (const [placedIndex, placed] of this.placed) {
+      if (placedIndex === agentIndex) continue
+      if (this.removed.has(placedIndex)) continue
+      const required = agentRadiusM + placed.radiusM
+      if (required <= 0) continue
+      const distance = Math.hypot(placed.x - centerX, placed.y - centerY)
+      if (
+        distance > ringRadius + required + ANGLE_EPSILON ||
+        distance < Math.abs(ringRadius - required) - ANGLE_EPSILON
+      ) {
+        continue
+      }
+      addCircleBoundaryAngles(
+        centerX,
+        centerY,
+        ringRadius,
+        placed.x,
+        placed.y,
+        required,
+        angles,
+      )
+    }
+  }
+
+  private collectDoorStarts(doorPosition: Vec2, agentRadiusM: number): Vec2[] {
+    const starts: Vec2[] = []
+    if (checkPosition(this.map, doorPosition, agentRadiusM).allowed) {
+      starts.push({ x: doorPosition.x, y: doorPosition.y })
+    }
+    if (agentRadiusM <= 0) return starts
+
+    const criticalAngles: number[] = []
+    let sampledUniformFallback = false
+    for (const fraction of START_RING_FRACTIONS) {
+      const ringRadius = agentRadiusM * fraction
+      if (!(ringRadius > 0)) continue
+      criticalAngles.length = 0
+      this.collectCriticalAngles(
+        doorPosition.x,
+        doorPosition.y,
+        ringRadius,
+        agentRadiusM,
+        -1,
+        false,
+        criticalAngles,
+      )
+      const addStartAt = (x: number, y: number): void => {
+        const point = { x, y }
+        if (checkPosition(this.map, point, agentRadiusM).allowed) {
+          starts.push(point)
+        }
+      }
+      if (criticalAngles.length === 0) {
+        if (!sampledUniformFallback) {
+          sampledUniformFallback = true
+          const directionCount = this.options.directionsPerRing
+          for (let direction = 0; direction < directionCount; direction += 1) {
+            addStartAt(
+              doorPosition.x + this.directionsX[direction]! * ringRadius,
+              doorPosition.y + this.directionsY[direction]! * ringRadius,
+            )
+          }
+        }
+        continue
+      }
+      const uniqueCount = sortAndDedupeAngles(criticalAngles)
+      for (let index = 0; index < uniqueCount; index += 1) {
+        const startAngle = criticalAngles[index]!
+        const endAngle =
+          index + 1 < uniqueCount
+            ? criticalAngles[index + 1]!
+            : criticalAngles[0]! + FULL_TURN
+        if (endAngle - startAngle <= ANGLE_EPSILON) continue
+        const angle = ((startAngle + endAngle) / 2) % FULL_TURN
+        addStartAt(
+          doorPosition.x + Math.cos(angle) * ringRadius,
+          doorPosition.y + Math.sin(angle) * ringRadius,
+        )
+      }
+    }
+    return starts
+  }
+
   private isCandidateAllowed(
     agentIndex: number,
     x: number,
     y: number,
     radiusM: number,
+    startPoints: readonly Vec2[],
   ): boolean {
     const point = this.candidatePoint
     point.x = x
     point.y = y
     if (!checkPosition(this.map, point, radiusM).allowed) return false
-    // Кандидат должен находиться в той же связной области, что и дверь:
-    // отрезок от двери не должен пересекать стены или границу препятствия.
-    if (
-      (x !== this.doorPoint.x || y !== this.doorPoint.y) &&
-      this.obstacleSegments.length > 0
-    ) {
-      for (const segment of this.obstacleSegments) {
-        const distance = distanceBetweenSegments(
-          this.doorPoint,
-          point,
-          segment.start,
-          segment.end,
-        )
-        if (!Number.isFinite(distance) || distance <= GEOMETRY_EPSILON) {
-          return false
-        }
-      }
-    }
 
     const grid = this.grid!
     const maxNeighborRadius = this.maxNeighborRadiusM
@@ -305,7 +645,11 @@ export class ExitPlacementWorkspace {
       const required = radiusM + placed.radiusM
       if (dx * dx + dy * dy < required * required) return false
     }
-    return true
+
+    for (const start of startPoints) {
+      if (checkPath(this.map, start, point, radiusM).allowed) return true
+    }
+    return false
   }
 
   /** Фиксирует успешное размещение выведенного агента для последующих проверок. */
