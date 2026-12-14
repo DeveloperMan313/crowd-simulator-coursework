@@ -4,6 +4,7 @@ import {
   DEFAULT_ROOM_CAPACITY,
   DEFAULT_ROOM_THROUGHPUT,
   MapPointSchema,
+  MapSchema,
   ObstacleSchema,
   type MapEntity,
   type MapPoint,
@@ -1049,6 +1050,29 @@ export class MapEditorController {
       obstacles: map.obstacles.map((item) => (item.id === obstacleId ? parsed.data : item)),
     }
     this.commitMapChange(next)
+    return true
+  }
+
+  updateMapProperties = (patch: {
+    name?: string
+    bounds?: MapEntity['bounds']
+  }): boolean => {
+    this.synchronize()
+    const map = this.map
+    if (!map) return false
+    const parsed = MapSchema.safeParse({
+      ...map,
+      ...(patch.name !== undefined ? { name: patch.name } : {}),
+      ...(patch.bounds !== undefined ? { bounds: { ...patch.bounds } } : {}),
+    })
+    if (!parsed.success) {
+      this.setIssue(
+        'INVALID_MAP',
+        parsed.error.issues[0]?.message ?? 'Некорректные свойства карты',
+      )
+      return false
+    }
+    this.commitMapChange(parsed.data)
     return true
   }
 

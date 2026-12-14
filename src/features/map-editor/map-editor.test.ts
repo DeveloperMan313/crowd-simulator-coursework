@@ -489,6 +489,35 @@ describe('выбор, перемещение и правка объектов', 
     expect(editor.validation?.valid).toBe(true)
   })
 
+  it('редактирует имя и границы карты с историей и проверкой размеров', () => {
+    const harness = createHarness(makeMap())
+    const editor = createMapEditor(harness.binding)
+
+    expect(
+      editor.updateMapProperties({
+        name: '  Новый этаж  ',
+        bounds: { x: 0, y: 0, width: 120, height: 80 },
+      }),
+    ).toBe(true)
+    expect(editor.map).toMatchObject({
+      name: 'Новый этаж',
+      bounds: { x: 0, y: 0, width: 120, height: 80 },
+    })
+    expect(editor.canUndo).toBe(true)
+
+    expect(
+      editor.updateMapProperties({ bounds: { x: 0, y: 0, width: 0, height: 80 } }),
+    ).toBe(false)
+    expect(editor.issue?.code).toBe('INVALID_MAP')
+    expect(editor.map?.bounds.width).toBe(120)
+    expect(editor.updateMapProperties({ name: '   ' })).toBe(false)
+    expect(editor.map?.name).toBe('Новый этаж')
+
+    expect(editor.undo()).toBe(true)
+    expect(editor.map?.name).toBe('Этаж 1')
+    expect(editor.map?.bounds).toEqual({ x: 0, y: 0, width: 100, height: 100 })
+  })
+
   it('поддерживает Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y и отмену перетаскивания по Esc', () => {
     const harness = createHarness(makeMap())
     const editor = createMapEditor(harness.binding)
