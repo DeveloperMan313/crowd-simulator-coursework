@@ -106,6 +106,8 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
   const [storageDiagnostics, setStorageDiagnostics] = useState<StorageDiagnostic[]>([])
   const [storedIds, setStoredIds] = useState<Set<string>>(() => new Set())
   const storedIdsRef = useRef<Set<string>>(new Set())
+  const listRequestSeqRef = useRef(0)
+  const openRequestSeqRef = useRef(0)
   const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState(false)
   const [autoPeriodSuggestion, setAutoPeriodSuggestion] = useState(false)
@@ -125,16 +127,24 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
     setStoredIds(ids)
   }, [])
 
+  const invalidatePendingListRequests = useCallback((): void => {
+    listRequestSeqRef.current += 1
+    setLoading(false)
+  }, [])
+
   const refreshData = useCallback(async (): Promise<void> => {
+    const requestId = ++listRequestSeqRef.current
     setLoading(true)
     try {
       const snapshot = await loadStoredScheduleData(repository)
+      if (listRequestSeqRef.current !== requestId) return
       setStoredSchedules(snapshot.schedules)
       setStoredMaps(snapshot.maps)
       setStoredGroups(snapshot.groups)
       setStorageDiagnostics(snapshot.diagnostics)
       updateStoredIds(new Set(snapshot.schedules.map((schedule) => schedule.id)))
     } catch (error) {
+      if (listRequestSeqRef.current !== requestId) return
       setStorageDiagnostics([])
       setNotice({
         tone: 'error',
@@ -143,7 +153,7 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
         }`,
       })
     } finally {
-      setLoading(false)
+      if (listRequestSeqRef.current === requestId) setLoading(false)
     }
   }, [repository, updateStoredIds])
 
@@ -186,6 +196,77 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
       })
     },
     [openDraft],
+  )
+
+  const openStoredScheduleFromRepository = useCallback(
+    async (scheduleId: string, cachedName: string): Promise<void> => {
+      const requestId = ++openRequestSeqRef.current
+      const draftSnapshot = captureScheduleDraftSnapshot()
+      const staleMessage = `Открытие расписания «${cachedName}» отменено: черновик или открытый слот изменился во время чтения`
+      try {
+        const read = await repository.readSchedule(scheduleId)
+        if (openRequestSeqRef.current !== requestId) return
+        if (!scheduleDraftMatchesSnapshot(draftSnapshot)) {
+          setNotice({ tone: 'warning', message: staleMessage })
+          return
+        }
+        if (!read.ok) {
+          setNotice({
+            tone: 'error',
+            message: `Не удалось открыть расписание «${cachedName}» (${scheduleId}): запись повреждена`,
+            issues: read.diagnostics.flatMap((diagnostic) => diagnostic.issues),
+          })
+          return
+        }
+        if (!read.entity) {
+          invalidatePendingListRequests()
+          setStoredSchedules((previous) =>
+            previous.filter((schedule) => schedule.id !== scheduleId),
+          )
+          const nextIds = new Set(storedIdsRef.current)
+          nextIds.delete(scheduleId)
+          updateStoredIds(nextIds)
+          setNotice({
+            tone: 'error',
+            message: `Расписание «${cachedName}» (${scheduleId}) удалено или не найдено в локальном хранилище`,
+          })
+          return
+        }
+        const fresh = read.entity
+        invalidatePendingListRequests()
+        setStoredSchedules((previous) => {
+          const exists = previous.some((schedule) => schedule.id === fresh.id)
+          if (!exists) return [...previous, fresh]
+          return previous.map((schedule) =>
+            schedule.id === fresh.id ? fresh : schedule,
+          )
+        })
+        if (!storedIdsRef.current.has(fresh.id)) {
+          const nextIds = new Set(storedIdsRef.current)
+          nextIds.add(fresh.id)
+          updateStoredIds(nextIds)
+        }
+        setAutoPeriodSuggestion(false)
+        openDraft(fresh)
+        setNotice({
+          tone: 'success',
+          message: `Открыто расписание «${fresh.name}»`,
+        })
+      } catch (error) {
+        if (openRequestSeqRef.current !== requestId) return
+        if (!scheduleDraftMatchesSnapshot(draftSnapshot)) {
+          setNotice({ tone: 'warning', message: staleMessage })
+          return
+        }
+        setNotice({
+          tone: 'error',
+          message: `Не удалось открыть расписание «${cachedName}»: ${
+            error instanceof Error ? error.message : 'неизвестная ошибка'
+          }`,
+        })
+      }
+    },
+    [invalidatePendingListRequests, openDraft, repository, updateStoredIds],
   )
 
   const handleImportResult = useCallback(
@@ -271,12 +352,10 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
         return
       }
       if (action.kind === 'open') {
-        setAutoPeriodSuggestion(false)
-        openDraft(action.schedule)
-        setNotice({
-          tone: 'success',
-          message: `Открыто расписание «${action.schedule.name}»`,
-        })
+        await openStoredScheduleFromRepository(
+          action.schedule.id,
+          action.schedule.name,
+        )
         return
       }
       setBusy(true)
@@ -295,7 +374,7 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
         setBusy(false)
       }
     },
-    [handleImportResult, openDraft, repository],
+    [handleImportResult, openDraft, openStoredScheduleFromRepository, repository],
   )
 
   const requestReplacement = useCallback(

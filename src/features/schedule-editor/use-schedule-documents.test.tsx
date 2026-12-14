@@ -758,6 +758,262 @@ describe('документы расписания поверх Zustand и Indexe
     expect((await repo.getSchedule(first.id))?.name).toBe('Из файла')
   }, 20000)
 
+  it('отбрасывает запоздалое обновление списка после Save и открывает актуальную запись из репозитория', async () => {
+    const repo = createRepo()
+    await repo.saveMap(makeMap())
+    await repo.saveGroup(makeGroup())
+    const original = makeSchedule({
+      id: 'schedule-stale-refresh',
+      name: 'Оригинал',
+    })
+    await repo.saveSchedule(original)
+    const { result } = setup(repo)
+    await waitFor(() =>
+      expect(
+        result.current.storedSchedules.some(
+          (schedule) => schedule.id === original.id,
+        ),
+      ).toBe(true),
+    )
+    act(() => {
+      result.current.openStoredSchedule(original)
+    })
+    await waitFor(() => expect(result.current.draft?.id).toBe(original.id))
+    act(() => {
+      useEditorStore.getState().updateScheduleDraft((draft) => ({
+        ...draft,
+        name: 'Сохранённая версия B',
+      }))
+    })
+
+    const originalReadSchedules = repo.readSchedules.bind(repo)
+    let releaseRefresh!: () => void
+    let signalRefreshStarted!: () => void
+    const refreshStarted = new Promise<void>((resolve) => {
+      signalRefreshStarted = resolve
+    })
+    const refreshGate = new Promise<void>((resolve) => {
+      releaseRefresh = resolve
+    })
+    vi.spyOn(repo, 'readSchedules').mockImplementationOnce(async () => {
+      const value = await originalReadSchedules()
+      signalRefreshStarted()
+      await refreshGate
+      return value
+    })
+
+    let refreshPromise!: Promise<void>
+    act(() => {
+      refreshPromise = result.current.refreshData()
+    })
+    await refreshStarted
+    let savePromise!: Promise<boolean>
+    act(() => {
+      savePromise = result.current.saveCurrentSchedule()
+    })
+    await act(async () => {
+      expect(await savePromise).toBe(true)
+    })
+    expect(
+      result.current.storedSchedules.find(
+        (schedule) => schedule.id === original.id,
+      )?.name,
+    ).toBe('Сохранённая версия B')
+
+    releaseRefresh()
+    await act(async () => {
+      await refreshPromise
+    })
+    expect(
+      result.current.storedSchedules.find(
+        (schedule) => schedule.id === original.id,
+      )?.name,
+    ).toBe('Сохранённая версия B')
+
+    // Даже если UI передал старый снимок строки списка, открывается запись из БД.
+    act(() => {
+      result.current.openStoredSchedule(original)
+    })
+    await waitFor(() =>
+      expect(result.current.draft?.name).toBe('Сохранённая версия B'),
+    )
+    expect(result.current.draftDirty).toBe(false)
+    expect(result.current.notice?.message).toContain('Сохранённая версия B')
+  }, 20000)
+
+  it('не перезаписывает несохранённый ввод и новый слот при запоздалом чтении записи', async () => {
+    const repo = createRepo()
+    await repo.saveMap(makeMap())
+    await repo.saveGroup(makeGroup())
+    const first = makeSchedule({ id: 'schedule-open-a', name: 'Первый' })
+    const second = makeSchedule({ id: 'schedule-open-b', name: 'Второй' })
+    await repo.saveSchedule(first)
+    await repo.saveSchedule(second)
+    const { result } = setup(repo)
+    await waitFor(() =>
+      expect(
+        result.current.storedSchedules.some((item) => item.id === first.id),
+      ).toBe(true),
+    )
+    act(() => {
+      result.current.openStoredSchedule(first)
+    })
+    await waitFor(() => expect(result.current.draft?.id).toBe(first.id))
+
+    const originalReadSchedule = repo.readSchedule.bind(repo)
+    let releaseRead!: () => void
+    let signalReadStarted!: () => void
+    const readStarted = new Promise<void>((resolve) => {
+      signalReadStarted = resolve
+    })
+    const readGate = new Promise<void>((resolve) => {
+      releaseRead = resolve
+    })
+    vi.spyOn(repo, 'readSchedule').mockImplementationOnce(async (id) => {
+      const value = await originalReadSchedule(id)
+      signalReadStarted()
+      await readGate
+      return value
+    })
+
+    act(() => {
+      result.current.openStoredSchedule(second)
+    })
+    await readStarted
+    act(() => {
+      useEditorStore.getState().updateScheduleDraft((draft) => ({
+        ...draft,
+        name: 'Правка во время чтения',
+      }))
+    })
+    releaseRead()
+    await waitFor(() =>
+      expect(result.current.notice?.message).toContain(
+        'изменился во время чтения',
+      ),
+    )
+    expect(result.current.draft?.id).toBe(first.id)
+    expect(result.current.draft?.name).toBe('Правка во время чтения')
+    expect(result.current.draftDirty).toBe(true)
+
+    act(() => {
+      result.current.revertCurrentSchedule()
+    })
+    await waitFor(() => expect(result.current.draft?.name).toBe('Первый'))
+
+    // Смена слота во время чтения также сохраняет более новый слот.
+    let releaseSlotRead!: () => void
+    let signalSlotReadStarted!: () => void
+    const slotReadStarted = new Promise<void>((resolve) => {
+      signalSlotReadStarted = resolve
+    })
+    const slotGate = new Promise<void>((resolve) => {
+      releaseSlotRead = resolve
+    })
+    vi.spyOn(repo, 'readSchedule').mockImplementationOnce(async (id) => {
+      const value = await originalReadSchedule(id)
+      signalSlotReadStarted()
+      await slotGate
+      return value
+    })
+    act(() => {
+      result.current.openStoredSchedule(second)
+    })
+    await slotReadStarted
+    act(() => {
+      result.current.createSchedule({ name: 'Новый слот', mapId: MAP_ID })
+    })
+    await waitFor(() => expect(result.current.draft?.name).toBe('Новый слот'))
+    const newerId = result.current.draft!.id
+    releaseSlotRead()
+    await waitFor(() =>
+      expect(result.current.notice?.message).toContain(
+        'изменился во время чтения',
+      ),
+    )
+    expect(result.current.draft?.id).toBe(newerId)
+    expect(result.current.draft?.name).toBe('Новый слот')
+  }, 20000)
+
+  it('сообщает об удалённой записи при открытии и убирает её из списка', async () => {
+    const repo = createRepo()
+    await repo.saveMap(makeMap())
+    await repo.saveGroup(makeGroup())
+    const removed = makeSchedule({
+      id: 'schedule-deleted-open',
+      name: 'Удаляемое',
+    })
+    await repo.saveSchedule(removed)
+    const { result } = setup(repo)
+    await waitFor(() =>
+      expect(
+        result.current.storedSchedules.some(
+          (schedule) => schedule.id === removed.id,
+        ),
+      ).toBe(true),
+    )
+    await repo.deleteSchedule(removed.id)
+    act(() => {
+      result.current.openStoredSchedule(removed)
+    })
+    await waitFor(() =>
+      expect(result.current.notice?.message).toContain('удалено или не найдено'),
+    )
+    expect(result.current.notice?.tone).toBe('error')
+    expect(result.current.draft).toBeNull()
+    expect(
+      result.current.storedSchedules.some(
+        (schedule) => schedule.id === removed.id,
+      ),
+    ).toBe(false)
+  }, 20000)
+
+  it('не открывает запись от устаревшего запроса, если уже открыт более новый слот', async () => {
+    const repo = createRepo()
+    await repo.saveMap(makeMap())
+    await repo.saveGroup(makeGroup())
+    const first = makeSchedule({ id: 'schedule-order-b', name: 'Запоздалый' })
+    const second = makeSchedule({ id: 'schedule-order-c', name: 'Новый' })
+    await repo.saveSchedule(first)
+    await repo.saveSchedule(second)
+    const { result } = setup(repo)
+    await waitFor(() =>
+      expect(
+        result.current.storedSchedules.some((item) => item.id === first.id),
+      ).toBe(true),
+    )
+
+    const originalReadSchedule = repo.readSchedule.bind(repo)
+    let releaseFirst!: () => void
+    let signalFirstStarted!: () => void
+    const firstStarted = new Promise<void>((resolve) => {
+      signalFirstStarted = resolve
+    })
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    vi.spyOn(repo, 'readSchedule').mockImplementationOnce(async (id) => {
+      const value = await originalReadSchedule(id)
+      signalFirstStarted()
+      await firstGate
+      return value
+    })
+    act(() => {
+      result.current.openStoredSchedule(first)
+    })
+    await firstStarted
+    act(() => {
+      result.current.openStoredSchedule(second)
+    })
+    await waitFor(() => expect(result.current.draft?.id).toBe(second.id))
+    releaseFirst()
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    expect(result.current.draft?.id).toBe(second.id)
+    expect(result.current.draft?.name).toBe('Новый')
+  }, 20000)
+
   it('блокирует сохранение, если точка карты исчезла после открытия', async () => {
     const repo = createRepo()
     const map = makeMap()
