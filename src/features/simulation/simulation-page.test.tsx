@@ -31,6 +31,7 @@ import {
 } from '@/models/documents'
 import type { MapEntity } from '@/models/map'
 import type { ScheduleEntity } from '@/models/schedule'
+import { worldToScreen } from '@/renderer/camera'
 import { routeTree } from '@/routeTree.gen'
 import { SimulationPage } from '@/routes/simulation'
 import {
@@ -72,6 +73,30 @@ class ManualTimer implements SimulationWorkerTimer {
 
   now(): number {
     return this.nowMs
+  }
+
+  runNextDueTask(): boolean {
+    let selectedId: number | null = null
+    let selected:
+      | { readonly dueMs: number; readonly callback: () => void }
+      | null = null
+    for (const [id, task] of this.tasks) {
+      if (task.dueMs > this.nowMs + 1e-9) continue
+      if (
+        !selected ||
+        task.dueMs < selected.dueMs - 1e-12 ||
+        (Math.abs(task.dueMs - selected.dueMs) <= 1e-12 &&
+          id < (selectedId ?? Number.POSITIVE_INFINITY))
+      ) {
+        selected = task
+        selectedId = id
+      }
+    }
+    if (!selected || selectedId === null) return false
+    this.tasks.delete(selectedId)
+    this.nowMs = Math.max(this.nowMs, selected.dueMs)
+    selected.callback()
+    return true
   }
 
   advance(ms: number): void {
@@ -134,6 +159,7 @@ class InProcessWorker implements SimulationWorkerLike {
         maxInFlightSnapshots: 100,
         snapshotIntervalMs: 0,
         maxPreparationStepsPerSlice: 64,
+        maxStepsPerSlice: 1,
       },
     })
   }
@@ -173,6 +199,129 @@ class InProcessWorker implements SimulationWorkerLike {
       listener({ message } as ErrorEvent)
     }
   }
+}
+
+const originalUrlDescriptors = {
+  createObjectURL: Object.getOwnPropertyDescriptor(URL, 'createObjectURL'),
+  revokeObjectURL: Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL'),
+}
+
+function restoreUrlDescriptors(): void {
+  for (const key of ['createObjectURL', 'revokeObjectURL'] as const) {
+    const descriptor = originalUrlDescriptors[key]
+    if (descriptor) Object.defineProperty(URL, key, descriptor)
+    else delete (URL as unknown as Record<string, unknown>)[key]
+  }
+}
+
+function installDownloadStub(): {
+  readonly blobs: Blob[]
+  readonly anchors: HTMLAnchorElement[]
+} {
+  const blobs: Blob[] = []
+  const anchors: HTMLAnchorElement[] = []
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(
+    function (this: HTMLAnchorElement) {
+      anchors.push(this)
+    },
+  )
+  Object.defineProperty(URL, 'createObjectURL', {
+    configurable: true,
+    value: vi.fn((blob: Blob) => {
+      blobs.push(blob)
+      return `blob:test-${blobs.length}`
+    }),
+  })
+  Object.defineProperty(URL, 'revokeObjectURL', {
+    configurable: true,
+    value: vi.fn(),
+  })
+  return { blobs, anchors }
+}
+
+function installCanvasLayout(
+  width = 800,
+  height = 600,
+): () => void {
+  const originalRect = HTMLElement.prototype.getBoundingClientRect
+  const originalWidth = Object.getOwnPropertyDescriptor(
+    HTMLElement.prototype,
+    'clientWidth',
+  )
+  const originalHeight = Object.getOwnPropertyDescriptor(
+    HTMLElement.prototype,
+    'clientHeight',
+  )
+  Object.defineProperty(HTMLElement.prototype, 'clientWidth', {
+    configurable: true,
+    get(this: HTMLElement) {
+      return this.getAttribute('role') === 'application' ? width : 0
+    },
+  })
+  Object.defineProperty(HTMLElement.prototype, 'clientHeight', {
+    configurable: true,
+    get(this: HTMLElement) {
+      return this.getAttribute('role') === 'application' ? height : 0
+    },
+  })
+  HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+    if (this.getAttribute('role') === 'application') {
+      return {
+        left: 0,
+        top: 0,
+        x: 0,
+        y: 0,
+        width,
+        height,
+        right: width,
+        bottom: height,
+        toJSON: () => ({}),
+      } as DOMRect
+    }
+    return originalRect.call(this)
+  }
+  return () => {
+    HTMLElement.prototype.getBoundingClientRect = originalRect
+    if (originalWidth) {
+      Object.defineProperty(HTMLElement.prototype, 'clientWidth', originalWidth)
+    } else {
+      delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientWidth
+    }
+    if (originalHeight) {
+      Object.defineProperty(HTMLElement.prototype, 'clientHeight', originalHeight)
+    } else {
+      delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientHeight
+    }
+  }
+}
+
+function dragOnCanvas(
+  from: { x: number; y: number },
+  to: { x: number; y: number },
+): void {
+  const host = screen.getByRole('application')
+  const viewport = { cssWidth: 800, cssHeight: 600, dpr: 1 }
+  const camera = { center: { x: 50, y: 50 }, zoom: 5.36 }
+  const start = worldToScreen(from, camera, viewport)
+  const end = worldToScreen(to, camera, viewport)
+  const pointer = (
+    type: string,
+    point: { x: number; y: number },
+    buttons: number,
+  ): PointerEvent =>
+    new PointerEvent(type, {
+      bubbles: true,
+      cancelable: true,
+      pointerId: 1,
+      pointerType: 'mouse',
+      button: 0,
+      buttons,
+      clientX: point.x,
+      clientY: point.y,
+    })
+  host.dispatchEvent(pointer('pointerdown', start, 1))
+  host.dispatchEvent(pointer('pointermove', end, 1))
+  host.dispatchEvent(pointer('pointerup', end, 0))
 }
 
 let trackedWorkers: InProcessWorker[] = []
@@ -290,6 +439,7 @@ afterEach(async () => {
   // Даём Radix/ModalDialog завершить восстановление фокуса до закрытия jsdom.
   await new Promise((resolve) => setTimeout(resolve, 30))
   cleanup()
+  restoreUrlDescriptors()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
   for (const worker of trackedWorkers) worker.terminate()
@@ -758,33 +908,42 @@ describe('страница /simulation', () => {
     expect(screen.getByTestId('simulation-mode')).toHaveTextContent(
       'максимально быстро без отрисовки',
     )
-    await waitFor(() =>
-      expect(
-        worker.posted.some(
-          (message) =>
-            typeof message === 'object' &&
-            message !== null &&
-            'kind' in message &&
-            message.kind === 'setSpeed' &&
-            'speed' in message &&
-            message.speed === 60,
-        ),
-      ).toBe(true),
-    )
-    expect(screen.getByRole('button', { name: '60×' })).toHaveAttribute(
-      'aria-pressed',
-      'true',
+    expect(
+      worker.posted.some(
+        (message) =>
+          typeof message === 'object' &&
+          message !== null &&
+          'kind' in message &&
+          message.kind === 'setSpeed',
+      ),
+    ).toBe(false)
+    expect(screen.getByTestId('simulation-max-fast-note')).toHaveTextContent(
+      'без ограничения скорости',
     )
     expect(screen.getByRole('button', { name: '60×' })).toBeDisabled()
 
-    await advanceTimer(worker, 0)
-    await waitFor(() =>
-      expect(screen.getByTestId('simulation-status')).toHaveAttribute(
-        'data-status',
-        'running',
-      ),
+    let guard = 0
+    while (
+      screen.getByTestId('simulation-status').getAttribute('data-status') !==
+        'running' &&
+      guard < 200
+    ) {
+      const ran = await act(async () => {
+        const result = worker.timer.runNextDueTask()
+        await flushMicrotasks()
+        return result
+      })
+      if (!ran) break
+      guard += 1
+    }
+    expect(screen.getByTestId('simulation-status')).toHaveAttribute(
+      'data-status',
+      'running',
     )
-    await advanceTimer(worker, 400)
+    await act(async () => {
+      worker.timer.runNextDueTask()
+      await flushMicrotasks()
+    })
     fireEvent.click(screen.getByTestId('simulation-pause-button'))
     await waitFor(() =>
       expect(screen.getByTestId('simulation-status')).toHaveAttribute(
@@ -829,7 +988,7 @@ describe('страница /simulation', () => {
         'running',
       ),
     )
-    await advanceTimer(worker, 2000)
+    await advanceTimer(worker, 0)
     await waitFor(() =>
       expect(screen.getByTestId('simulation-status')).toHaveAttribute(
         'data-status',
@@ -848,6 +1007,215 @@ describe('страница /simulation', () => {
       'data-unreachable-goals',
       '0',
     )
+  }, 40000)
+
+  it('создаёт зоны, экспортирует аналитику, правит зону на паузе с подтверждением и сохраняет остальные метрики', async () => {
+    const restoreLayout = installCanvasLayout(800, 600)
+    try {
+      await seedData()
+      render(<SimulationPage createController={createTestControllerFactory()} />)
+      await chooseMapAndSchedule()
+      await waitFor(() =>
+        expect(screen.getByTestId('zone-rect-layer')).toBeInTheDocument(),
+      )
+
+      fireEvent.click(screen.getByTestId('zones-mode-create'))
+      dragOnCanvas({ x: 0, y: 0 }, { x: 10, y: 10 })
+      await waitFor(() =>
+        expect(screen.getByTestId('zone-list-item-zone-1')).toHaveAttribute(
+          'aria-pressed',
+          'true',
+        ),
+      )
+      expect(screen.getByTestId('zone-width-input')).toHaveValue('10')
+
+      fireEvent.click(screen.getByTestId('zones-mode-create'))
+      dragOnCanvas({ x: 2, y: 2 }, { x: 8, y: 8 })
+      await waitFor(() =>
+        expect(screen.getByTestId('zone-list-item-zone-2')).toHaveAttribute(
+          'aria-pressed',
+          'true',
+        ),
+      )
+
+      fireEvent.change(screen.getByLabelText('Частота шагов, Гц'), {
+        target: { value: '1' },
+      })
+      fireEvent.click(screen.getByRole('button', { name: 'Запустить' }))
+      await waitFor(() =>
+        expect(screen.getByTestId('simulation-status')).toHaveAttribute(
+          'data-status',
+          'preparing',
+        ),
+      )
+      const worker = trackedWorkers[0]!
+      const launchMessage = worker.posted.find(
+        (
+          message,
+        ): message is {
+          kind: 'launch'
+          input: { zones: unknown[] }
+        } =>
+          typeof message === 'object' &&
+          message !== null &&
+          'kind' in message &&
+          message.kind === 'launch',
+      )!
+      expect(launchMessage.input.zones).toHaveLength(2)
+
+      await advanceTimer(worker, 0)
+      await waitFor(() =>
+        expect(screen.getByTestId('simulation-status')).toHaveAttribute(
+          'data-status',
+          'running',
+        ),
+      )
+      await advanceTimer(worker, 1000)
+      await waitFor(() =>
+        expect(screen.getByTestId('simulation-time')).toHaveAttribute(
+          'data-step',
+          '1',
+        ),
+      )
+      fireEvent.click(screen.getByTestId('simulation-pause-button'))
+      await waitFor(() =>
+        expect(screen.getByTestId('simulation-status')).toHaveAttribute(
+          'data-status',
+          'paused',
+        ),
+      )
+      await waitFor(() =>
+        expect(screen.getByTestId('zones-panel')).toHaveAttribute(
+          'data-phase',
+          'paused',
+        ),
+      )
+
+      const download = installDownloadStub()
+      fireEvent.click(screen.getByTestId('zones-export-button'))
+      await waitFor(() => expect(download.blobs.length).toBeGreaterThan(0))
+      const firstReport = JSON.parse(
+        await download.blobs.at(-1)!.text(),
+      ) as {
+        kind: string
+        data: {
+          zones: Array<{ id: string; metrics: Record<string, unknown> }>
+        }
+      }
+      expect(firstReport.kind).toBe('analytics')
+      expect(firstReport.data.zones.map((zone) => zone.id).sort()).toEqual([
+        'zone-1',
+        'zone-2',
+      ])
+      expect(download.anchors.at(-1)?.download).toBe(
+        'analytics-schedule-1.json',
+      )
+      const firstZone1 = firstReport.data.zones.find(
+        (zone) => zone.id === 'zone-1',
+      )!
+      const firstZone2 = firstReport.data.zones.find(
+        (zone) => zone.id === 'zone-2',
+      )!
+      expect(
+        Number(firstZone1.metrics.averageDensity),
+      ).toBeGreaterThan(0)
+      expect(
+        Number(firstZone2.metrics.averageDensity),
+      ).toBeGreaterThan(0)
+
+      fireEvent.click(screen.getByRole('button', { name: '2×' }))
+      await waitFor(() =>
+        expect(
+          worker.posted.some(
+            (message) =>
+              typeof message === 'object' &&
+              message !== null &&
+              'kind' in message &&
+              message.kind === 'setSpeed' &&
+              'speed' in message &&
+              message.speed === 2,
+          ),
+        ).toBe(true),
+      )
+      await advanceTimer(worker, 0)
+      fireEvent.click(screen.getByTestId('zones-export-button'))
+      await waitFor(() =>
+        expect(download.blobs.length).toBeGreaterThanOrEqual(2),
+      )
+      const afterSpeedReport = JSON.parse(
+        await download.blobs.at(-1)!.text(),
+      ) as typeof firstReport
+      expect(afterSpeedReport.data.zones).toEqual(firstReport.data.zones)
+
+      fireEvent.click(screen.getByTestId('zone-list-item-zone-1'))
+      await waitFor(() =>
+        expect(screen.getByTestId('zone-name-input')).toHaveValue('Зона 1'),
+      )
+      fireEvent.change(screen.getByTestId('zone-width-input'), {
+        target: { value: '8' },
+      })
+      fireEvent.click(screen.getByTestId('zone-save-button'))
+      expect(screen.getByTestId('zone-confirm-dialog')).toHaveTextContent(
+        'Сбросить метрики',
+      )
+      fireEvent.click(screen.getByTestId('zone-confirm-cancel'))
+      expect(screen.queryByTestId('zone-confirm-dialog')).toBeNull()
+      expect(screen.getByTestId('zone-rect-zone-1')).toHaveAttribute(
+        'data-width',
+        '10.0000',
+      )
+      fireEvent.click(screen.getByTestId('zone-save-button'))
+      fireEvent.click(screen.getByTestId('zone-confirm-accept'))
+      await waitFor(() =>
+        expect(screen.queryByTestId('zone-confirm-dialog')).toBeNull(),
+      )
+      await waitFor(() =>
+        expect(screen.getByTestId('zone-rect-zone-1')).toHaveAttribute(
+          'data-width',
+          '8.0000',
+        ),
+      )
+      fireEvent.click(screen.getByTestId('zones-export-button'))
+      await waitFor(() =>
+        expect(download.blobs.length).toBeGreaterThanOrEqual(3),
+      )
+      const afterEditReport = JSON.parse(
+        await download.blobs.at(-1)!.text(),
+      ) as typeof firstReport
+      const editedZone1 = afterEditReport.data.zones.find(
+        (zone) => zone.id === 'zone-1',
+      )!
+      const unchangedZone2 = afterEditReport.data.zones.find(
+        (zone) => zone.id === 'zone-2',
+      )!
+      expect(Number(editedZone1.metrics.averageDensity)).toBe(0)
+      expect(unchangedZone2.metrics).toEqual(firstZone2.metrics)
+
+      fireEvent.click(screen.getByTestId('simulation-reset-button'))
+      await waitFor(() =>
+        expect(screen.getByTestId('reset-confirm-dialog')).toBeInTheDocument(),
+      )
+      fireEvent.click(
+        within(screen.getByTestId('reset-confirm-dialog')).getByRole(
+          'button',
+          { name: 'Сбросить' },
+        ),
+      )
+      await waitFor(() =>
+        expect(screen.getByTestId('simulation-status')).toHaveAttribute(
+          'data-status',
+          'idle',
+        ),
+      )
+      expect(screen.getByTestId('zones-panel')).toHaveAttribute(
+        'data-phase',
+        'setup',
+      )
+      expect(screen.getByTestId('zone-list-item-zone-1')).toBeInTheDocument()
+      expect(screen.getByTestId('zone-list-item-zone-2')).toBeInTheDocument()
+    } finally {
+      restoreLayout()
+    }
   }, 40000)
 
   it('требует подтверждения актуального снимка при конфликте импорта', async () => {

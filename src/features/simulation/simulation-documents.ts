@@ -159,3 +159,16 @@ export function saveSimulationSetup(
   triggerJsonDownload(fileName, json)
   return fileName
 }
+
+function sanitizeFileNamePart(value: string): string {
+  const safe = value.replace(/[^A-Za-z0-9_-]/g, '_')
+  return safe.length > 0 ? safe : 'simulation'
+}
+
+export function simulationAnalyticsFileName(scheduleId: string): string {
+  return `analytics-${sanitizeFileNamePart(scheduleId)}.json`
+}
+
+export function downloadAnalyticsJson(fileName: string, json: string): void {
+  triggerJsonDownload(fileName, json)
+}

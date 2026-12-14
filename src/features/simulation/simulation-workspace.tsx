@@ -1,4 +1,9 @@
 import { useEffect, useState } from 'react'
+import {
+  ZoneConfirmDialog,
+  ZoneRectLayer,
+  ZonesPanel,
+} from '@/features/simulation-zones'
 import { SimulationCanvasHost } from './simulation-canvas-host'
 import {
   SimulationImportConflictDialog,
@@ -31,7 +36,10 @@ export function SimulationWorkspace({
   const [routeBlocked, setRouteBlocked] = useState(false)
   const [showPausedSnapshot, setShowPausedSnapshot] = useState(false)
   const hasDialog = Boolean(
-    routeBlocked || workspace.resetDialogOpen || workspace.pendingConflict,
+    routeBlocked ||
+      workspace.resetDialogOpen ||
+      workspace.pendingConflict ||
+      workspace.pendingZoneAction,
   )
   const statusLabel = RUN_STATUS_LABELS[workspace.status]
   const pausedSnapshotVisible =
@@ -39,6 +47,8 @@ export function SimulationWorkspace({
     workspace.status === 'paused' &&
     workspace.activeSession !== null &&
     !workspace.activeSession.renderEnabled
+  const zonesEditable =
+    workspace.zonesPhase === 'setup' || workspace.zonesPhase === 'paused'
 
   useEffect(() => {
     if (workspace.status !== 'paused') setShowPausedSnapshot(false)
@@ -63,6 +73,21 @@ export function SimulationWorkspace({
             setShowPausedSnapshot((visible) => !visible)
           }
         />
+        <ZonesPanel
+          phase={workspace.zonesPhase}
+          zones={workspace.zones}
+          summaries={workspace.zoneSummaries}
+          selectedZoneId={workspace.selectedZoneId}
+          mode={workspace.zoneMode}
+          currentModelTimeMs={workspace.analyticsModelTimeMs}
+          busy={workspace.zoneBusy}
+          onSelectZone={workspace.selectZone}
+          onModeChange={workspace.changeZoneMode}
+          onCreateZone={workspace.upsertZone}
+          onUpdateZone={workspace.upsertZone}
+          onDeleteZone={workspace.deleteZone}
+          onExport={workspace.exportAnalytics}
+        />
 
         <main className="relative min-h-0 min-w-0 flex-1 overflow-hidden bg-[var(--canvas-background)]">
           {workspace.visualizationDisabled && !pausedSnapshotVisible ? (
@@ -71,20 +96,33 @@ export function SimulationWorkspace({
               className="absolute inset-0 flex items-center justify-center p-6 text-center text-sm text-muted-foreground"
             >
               {workspace.status === 'paused'
-                ? 'Режим максимально быстрого расчёта без отрисовки: толпа не отрисовывается. Снимок на паузе доступен кнопкой в панели управления.'
-                : 'Режим максимально быстрого расчёта без отрисовки (60×): толпа не отрисовывается, периодические кадры не запрашиваются. Пауза и доступ к снимку на паузе сохранены.'}
+                ? 'Режим максимально быстрого headless-расчёта без ограничения скорости: толпа не отрисовывается. Снимок на паузе доступен кнопкой в панели управления.'
+                : 'Режим максимально быстрого headless-расчёта без ограничения скорости: толпа не отрисовывается, периодические кадры не запрашиваются. Пауза и доступ к снимку на паузе сохранены.'}
             </div>
           ) : (
-            <SimulationCanvasHost
-              map={workspace.canvasMap}
-              snapshot={workspace.snapshotView}
-              agents={workspace.canvasAgents}
-              schedule={
-                workspace.activeSession?.schedule ??
-                workspace.selectedSchedule
-              }
-              onSelectAgent={workspace.selectAgent}
-            />
+            <>
+              <SimulationCanvasHost
+                map={workspace.canvasMap}
+                snapshot={workspace.snapshotView}
+                agents={workspace.canvasAgents}
+                schedule={
+                  workspace.activeSession?.schedule ??
+                  workspace.selectedSchedule
+                }
+                onSelectAgent={workspace.selectAgent}
+                onViewChange={workspace.updateCanvasView}
+                wrapToolHandlers={workspace.wrapCanvasToolHandlers}
+              />
+              <ZoneRectLayer
+                view={workspace.canvasView}
+                zones={workspace.zones}
+                selectedZoneId={workspace.selectedZoneId}
+                draftRect={workspace.zoneDraftRect}
+                resizePreview={workspace.zoneResizePreview}
+                editable={zonesEditable}
+                className="absolute inset-0 z-[1] h-full w-full"
+              />
+            </>
           )}
 
           <div
@@ -110,8 +148,8 @@ export function SimulationWorkspace({
                   data-testid="simulation-mode"
                   className="font-mono text-[10px]"
                 >
-                  Режим: максимально быстро без отрисовки (60×, кадры не
-                  запрашиваются)
+                  Режим: максимально быстро без отрисовки и без ограничения
+                  скорости (кадры не запрашиваются)
                 </p>
               )}
             <p
@@ -174,6 +212,12 @@ export function SimulationWorkspace({
         onSave={workspace.saveBeforeReset}
         onConfirm={() => void workspace.confirmReset()}
         onCancel={workspace.cancelReset}
+      />
+      <ZoneConfirmDialog
+        pending={workspace.pendingZoneAction}
+        busy={workspace.zoneBusy}
+        onConfirm={workspace.confirmZoneAction}
+        onCancel={workspace.cancelZoneAction}
       />
       {withRouteGuard && (
         <SimulationRouteGuard

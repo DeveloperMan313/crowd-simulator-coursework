@@ -112,6 +112,13 @@ export function SimulationPanel({
     const issue = issues.find((item) => item.field === field)
     return issue ? issue.message : null
   }
+  const analyticsExportAvailable =
+    activeSession !== null && (status === 'paused' || status === 'completed')
+  const analyticsExportDisabled =
+    !analyticsExportAvailable ||
+    actionPending !== null ||
+    busy ||
+    !controller
   const generalIssues = issues.filter(
     (issue) =>
       !issue.field ||
@@ -390,9 +397,9 @@ export function SimulationPanel({
             <span>
               Максимально быстрый расчёт без отрисовки
               <span className="block text-[10px] text-muted-foreground">
-                Явный режим: 60×, периодические кадры не запрашиваются, толпа
-                не отрисовывается во время расчёта. Пауза, результаты и снимок
-                на паузе остаются доступны.
+                Явный headless-режим без ограничения скорости: периодические
+                кадры не запрашиваются, толпа не отрисовывается во время
+                расчёта. Пауза, результаты и снимок на паузе остаются доступны.
               </span>
             </span>
           </label>
@@ -644,8 +651,9 @@ export function SimulationPanel({
                   data-testid="simulation-max-fast-note"
                   className="text-[10px] text-muted-foreground"
                 >
-                  Режим максимально быстрого расчёта: 60×, без кадров
-                  отрисовки и отрисовки толпы.
+                  Режим максимально быстрого headless-расчёта без ограничения
+                  скорости: множитель не применяется, кадры отрисовки и толпа
+                  не рисуются.
                 </p>
               )}
             </div>
@@ -689,6 +697,39 @@ export function SimulationPanel({
                 </div>
               )}
 
+            {activeSession && (
+              <div
+                data-testid="simulation-export-controls"
+                className="space-y-1.5 rounded-md border bg-muted/30 p-2 text-[10px] text-muted-foreground"
+              >
+                <div className="font-medium text-foreground">
+                  Результаты аналитики
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    data-testid="simulation-analytics-export"
+                    onClick={() => void workspace.exportAnalytics()}
+                    disabled={analyticsExportDisabled}
+                    title={
+                      analyticsExportAvailable
+                        ? 'Экспортировать аналитику JSON'
+                        : 'Экспорт аналитики доступен на паузе или после завершения'
+                    }
+                  >
+                    {actionPending === 'analytics'
+                      ? 'Экспорт аналитики…'
+                      : 'Экспортировать аналитику JSON'}
+                  </Button>
+                </div>
+                <div data-testid="simulation-zone-count">
+                  Зон аналитики в запуске: {workspace.zones.length}
+                </div>
+              </div>
+            )}
+
             {activeSession && appliedSettings && (
               <div
                 data-testid="simulation-applied"
@@ -712,7 +753,7 @@ export function SimulationPanel({
                   Режим:{' '}
                   {activeSession.renderEnabled
                     ? 'с отрисовкой'
-                    : 'максимально быстро без отрисовки (60×, без кадров рендера и отрисовки толпы)'}
+                    : 'максимально быстрый headless-расчёт без ограничения скорости и без отрисовки толпы'}
                 </div>
               </div>
             )}

@@ -9,6 +9,7 @@ import {
   MapCanvas,
   type MapCanvasLayer,
   type MapCanvasLayerContext,
+  type MapCanvasViewChange,
 } from '@/renderer/map-canvas'
 import {
   getGroupOccurrencesForPeriod,
@@ -46,6 +47,15 @@ export interface SimulationCanvasProps {
   readonly agents?: readonly Agent[]
   /** Расписание нужно для показа деталей текущей записи выбранного агента. */
   readonly schedule?: ScheduleEntity | null
+  /** Состояние общей камеры для внешних слоёв (например, зон аналитики). */
+  readonly onViewChange?: (view: MapCanvasViewChange) => void
+  /**
+   * Адаптер обработчиков указателя: получает базовый выбор агента и может
+   * добавить интерактивный слой, делегируя не перехваченные события агенту.
+   */
+  readonly wrapToolHandlers?: (
+    base: CanvasToolHandlers,
+  ) => CanvasToolHandlers
   readonly className?: string
   readonly ariaLabel?: string
 }
@@ -199,6 +209,8 @@ export function SimulationCanvas({
   onSelectAgent,
   agents = EMPTY_AGENTS,
   schedule = null,
+  onViewChange,
+  wrapToolHandlers,
   className,
   ariaLabel = 'Визуализация эксперимента',
 }: SimulationCanvasProps) {
@@ -255,7 +267,7 @@ export function SimulationCanvas({
     history: recordHistoryRef.current,
   })
 
-  const toolHandlers = useMemo<CanvasToolHandlers>(
+  const agentToolHandlers = useMemo<CanvasToolHandlers>(
     () => ({
       onPointerDown: (event) => {
         if (event.button !== 0) return
@@ -271,6 +283,14 @@ export function SimulationCanvas({
       },
     }),
     [],
+  )
+
+  const toolHandlers = useMemo<CanvasToolHandlers>(
+    () =>
+      wrapToolHandlers
+        ? wrapToolHandlers(agentToolHandlers)
+        : agentToolHandlers,
+    [agentToolHandlers, wrapToolHandlers],
   )
 
   const handleControllerChange = useCallback(
@@ -297,6 +317,7 @@ export function SimulationCanvas({
         ariaLabel={ariaLabel}
         toolHandlers={toolHandlers}
         onControllerChange={handleControllerChange}
+        onViewChange={onViewChange}
         createLayer={createLayer}
       />
       {selectedAgent && (

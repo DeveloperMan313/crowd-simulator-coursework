@@ -11,6 +11,10 @@ import {
   type SimulationSpeed,
 } from '@/engine/core'
 import type {
+  ZoneAnalyticsConfig,
+  ZoneAnalyticsSummary,
+} from '@/engine/analytics'
+import type {
   SimulationController,
   SimulationControllerSnapshotView,
 } from '@/engine/worker'
@@ -33,13 +37,24 @@ import type {
   LocalRepository,
   StorageDiagnostic,
 } from '@/storage/repository'
+import type { CanvasToolHandlers } from '@/renderer/camera-controller'
+import type { MapCanvasViewChange } from '@/renderer/map-canvas'
+import {
+  DEFAULT_NEW_ZONE_OBSERVATION_WINDOW,
+  useZoneInteraction,
+  zonesPhaseFromRunStatus,
+  type SimulationZonesPhase,
+  type ZoneToolMode,
+} from '@/features/simulation-zones'
 import { flattenScheduleAgentMembers } from './simulation-agents'
 import {
   conflictReasonMessage,
   createDefaultSimulationRepository,
+  downloadAnalyticsJson,
   loadSimulationData,
   parseSimulationImportJson,
   saveSimulationSetup,
+  simulationAnalyticsFileName,
 } from './simulation-documents'
 import {
   createDefaultSettingsDraft,
@@ -63,6 +78,19 @@ export interface UseSimulationWorkspaceOptions {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : 'неизвестная ошибка'
+}
+
+function sameZoneConfig(a: ZoneAnalyticsConfig, b: ZoneAnalyticsConfig): boolean {
+  return (
+    a.id === b.id &&
+    a.name === b.name &&
+    a.rect.x === b.rect.x &&
+    a.rect.y === b.rect.y &&
+    a.rect.width === b.rect.width &&
+    a.rect.height === b.rect.height &&
+    a.observationWindow.from === b.observationWindow.from &&
+    a.observationWindow.to === b.observationWindow.to
+  )
 }
 
 export function useSimulationWorkspace(
@@ -95,6 +123,13 @@ export function useSimulationWorkspace(
     createDefaultSettingsDraft(DEFAULT_PATH_TIME_MARGIN),
   )
   const [renderEnabled, setRenderEnabled] = useState(true)
+  const [setupZones, setSetupZones] = useState<readonly ZoneAnalyticsConfig[]>(
+    [],
+  )
+  const [selectedZoneId, setSelectedZoneId] = useState<string | null>(null)
+  const [zoneMode, setZoneMode] = useState<ZoneToolMode>('select')
+  const [canvasView, setCanvasView] = useState<MapCanvasViewChange | null>(null)
+  const [zoneBusy, setZoneBusy] = useState(false)
   const [activeSession, setActiveSession] =
     useState<SimulationLaunchSnapshot | null>(null)
   const [speed, setSpeedState] = useState<SimulationSpeed>(1)
@@ -208,6 +243,7 @@ export function useSimulationWorkspace(
       period: { start: periodStart, end: periodEnd },
       settings: parsedSettings,
       renderEnabled,
+      zones: setupZones,
     }
   }, [
     selectedMap,
@@ -217,6 +253,7 @@ export function useSimulationWorkspace(
     periodEnd,
     parsedSettings,
     renderEnabled,
+    setupZones,
   ])
 
   const validation = useMemo<SimulationLaunchValidation | null>(
@@ -296,6 +333,23 @@ export function useSimulationWorkspace(
     activeSession && !activeSession.renderEnabled,
   )
   const appliedSettings = activeSession?.appliedSettings ?? null
+  const analyticsView =
+    activeSession &&
+    controllerState?.analytics &&
+    controllerState.analytics.runId === controllerState.runId
+      ? controllerState.analytics
+      : null
+  const zones = activeSession
+    ? (analyticsView?.zones ?? activeSession.zones ?? setupZones)
+    : setupZones
+  const zoneSummaries: readonly ZoneAnalyticsSummary[] =
+    analyticsView?.summaries ?? []
+  const zonesPhase: SimulationZonesPhase = activeSession
+    ? zonesPhaseFromRunStatus(status)
+    : 'setup'
+  const analyticsModelTimeMs = activeSession
+    ? (analyticsView?.modelTimeMs ?? modelTimeMs)
+    : modelTimeMs
   const canLaunch = Boolean(
     controller &&
       launchInput &&
@@ -372,6 +426,179 @@ export function useSimulationWorkspace(
     if (activeSessionRef.current) return
     setRenderEnabled(enabled)
   }, [])
+
+  const upsertSetupZone = useCallback((config: ZoneAnalyticsConfig) => {
+    setSetupZones((previous) => {
+      const index = previous.findIndex((zone) => zone.id === config.id)
+      if (index === -1) return [...previous, config]
+      if (sameZoneConfig(previous[index]!, config)) return previous
+      const next = [...previous]
+      next[index] = config
+      return next
+    })
+    setSelectedZoneId(config.id)
+  }, [])
+
+  const removeSetupZone = useCallback((zoneId: string) => {
+    setSetupZones((previous) => previous.filter((zone) => zone.id !== zoneId))
+    setSelectedZoneId((current) => (current === zoneId ? null : current))
+  }, [])
+
+  const upsertZone = useCallback(
+    async (
+      config: ZoneAnalyticsConfig,
+      _currentModelTimeMs: number | null,
+    ): Promise<void> => {
+      if (!activeSessionRef.current) {
+        upsertSetupZone(config)
+        setZoneMode('select')
+        return
+      }
+      const activeController = controller
+      if (!activeController || status !== 'paused') {
+        setNotice({
+          tone: 'warning',
+          message: 'Редактирование зон доступно только на паузе',
+        })
+        return
+      }
+      setZoneBusy(true)
+      try {
+        const result = await activeController.upsertZone(config)
+        if (!mountedRef.current || controllerRef.current !== activeController) {
+          return
+        }
+        if (!result.ok) {
+          setNotice({
+            tone: 'error',
+            message: result.message ?? 'Не удалось изменить зону',
+          })
+          return
+        }
+        setSelectedZoneId(config.id)
+        setZoneMode('select')
+        refreshState()
+      } catch (error) {
+        if (
+          mountedRef.current &&
+          controllerRef.current === activeController
+        ) {
+          setNotice({
+            tone: 'error',
+            message: `Не удалось изменить зону: ${errorMessage(error)}`,
+          })
+        }
+      } finally {
+        if (mountedRef.current && controllerRef.current === activeController) {
+          setZoneBusy(false)
+        }
+      }
+    },
+    [controller, controllerRef, status, refreshState, upsertSetupZone],
+  )
+
+  const deleteZone = useCallback(
+    async (
+      zoneId: string,
+      _currentModelTimeMs: number | null,
+    ): Promise<void> => {
+      if (!activeSessionRef.current) {
+        removeSetupZone(zoneId)
+        return
+      }
+      const activeController = controller
+      if (!activeController || status !== 'paused') {
+        setNotice({
+          tone: 'warning',
+          message: 'Удаление зон доступно только на паузе',
+        })
+        return
+      }
+      setZoneBusy(true)
+      try {
+        const result = await activeController.deleteZone(zoneId)
+        if (!mountedRef.current || controllerRef.current !== activeController) {
+          return
+        }
+        if (!result.ok) {
+          setNotice({
+            tone: 'error',
+            message: result.message ?? 'Не удалось удалить зону',
+          })
+          return
+        }
+        setSelectedZoneId((current) => (current === zoneId ? null : current))
+        refreshState()
+      } catch (error) {
+        if (
+          mountedRef.current &&
+          controllerRef.current === activeController
+        ) {
+          setNotice({
+            tone: 'error',
+            message: `Не удалось удалить зону: ${errorMessage(error)}`,
+          })
+        }
+      } finally {
+        if (mountedRef.current && controllerRef.current === activeController) {
+          setZoneBusy(false)
+        }
+      }
+    },
+    [controller, controllerRef, status, refreshState, removeSetupZone],
+  )
+
+  const exportAnalytics = useCallback(async (): Promise<void> => {
+    const activeController = controllerRef.current
+    const session = activeSessionRef.current
+    if (!activeController || !session) {
+      setNotice({ tone: 'warning', message: 'Нет активного эксперимента' })
+      return
+    }
+    setActionPending('analytics')
+    try {
+      const result = await activeController.requestAnalyticsReport()
+      if (!mountedRef.current || controllerRef.current !== activeController) {
+        return
+      }
+      if (!result.ok) {
+        setNotice({
+          tone: 'error',
+          message:
+            result.message ?? 'Не удалось экспортировать аналитику',
+        })
+        return
+      }
+      const fileName = simulationAnalyticsFileName(session.schedule.id)
+      try {
+        downloadAnalyticsJson(fileName, result.json)
+      } catch (error) {
+        setNotice({
+          tone: 'error',
+          message: `Не удалось скачать аналитику: ${errorMessage(error)}`,
+        })
+        return
+      }
+      setNotice({
+        tone: 'success',
+        message: `Аналитика сохранена: ${fileName}`,
+      })
+    } catch (error) {
+      if (
+        mountedRef.current &&
+        controllerRef.current === activeController
+      ) {
+        setNotice({
+          tone: 'error',
+          message: `Не удалось экспортировать аналитику: ${errorMessage(error)}`,
+        })
+      }
+    } finally {
+      if (mountedRef.current && controllerRef.current === activeController) {
+        setActionPending(null)
+      }
+    }
+  }, [controllerRef])
 
   const handleImportResult = useCallback(
     async (result: ImportResult): Promise<void> => {
@@ -580,6 +807,7 @@ export function useSimulationWorkspace(
       period: session.period,
       settings: launchInput.settings,
       renderEnabled: session.renderEnabled,
+      ...(session.zones !== undefined ? { zones: session.zones } : {}),
     }
 
     setActionPending('launch')
@@ -603,24 +831,8 @@ export function useSimulationWorkspace(
         return
       }
       if (!session.renderEnabled) {
-        // Явный режим максимально быстрого расчёта без отрисовки: Worker не
-        // ждёт периодических кадров, а скорость выставляется на максимум
-        // поддерживаемой шкалы. Принудительный снимок на паузе остаётся
-        // доступным для результатов и просмотра.
-        setSpeedState(60)
-        const speedResult = await controller.setSpeed(60)
-        if (!mountedRef.current || controllerRef.current !== controller) {
-          return
-        }
-        if (!speedResult.ok) {
-          setSpeedState(1)
-          setNotice({
-            tone: 'warning',
-            message:
-              speedResult.message ??
-              'Не удалось включить максимальную скорость расчёта без отрисовки',
-          })
-        }
+        // Worker сам ведёт headless-расчёт порциями без ограничения скорости
+        // и без периодических кадров: искусственно менять множитель не нужно.
         refreshState()
       }
     } catch (error) {
@@ -806,6 +1018,9 @@ export function useSimulationWorkspace(
       if (!mountedRef.current || controllerRef.current !== activeController) {
         return
       }
+      const preservedZones =
+        analyticsView?.zones ?? session.zones ?? setupZones
+      setSetupZones(preservedZones)
       setActiveSession(null)
       setSpeedState(1)
       setResetDialogOpen(false)
@@ -832,7 +1047,15 @@ export function useSimulationWorkspace(
         setActionPending(null)
       }
     }
-  }, [controller, controllerRef, controllerState, status, refreshState])
+  }, [
+    controller,
+    controllerRef,
+    controllerState,
+    status,
+    refreshState,
+    analyticsView,
+    setupZones,
+  ])
 
   const selectAgent = useCallback(
     (agentId: string | null): void => {
@@ -866,6 +1089,75 @@ export function useSimulationWorkspace(
     [controller, controllerRef],
   )
 
+  const zoneDelegateRef = useRef<CanvasToolHandlers>({})
+  const zoneBaseDelegate = useMemo<CanvasToolHandlers>(
+    () => ({
+      onPointerDown: (event) =>
+        zoneDelegateRef.current.onPointerDown?.(event),
+      onPointerMove: (event) =>
+        zoneDelegateRef.current.onPointerMove?.(event),
+      onPointerUp: (event) => zoneDelegateRef.current.onPointerUp?.(event),
+      onPointerCancel: (event) =>
+        zoneDelegateRef.current.onPointerCancel?.(event),
+    }),
+    [],
+  )
+  const zoneDefaultWindow = useMemo(() => {
+    const period = activeSession?.period ?? {
+      start: periodStart,
+      end: periodEnd,
+    }
+    const from = tryParseLocalDateTime(period.start)
+    const to = tryParseLocalDateTime(period.end)
+    if (from !== null && to !== null && from < to) {
+      return { from: period.start, to: period.end }
+    }
+    return {
+      from: DEFAULT_NEW_ZONE_OBSERVATION_WINDOW.from,
+      to: DEFAULT_NEW_ZONE_OBSERVATION_WINDOW.to,
+    }
+  }, [activeSession, periodStart, periodEnd])
+
+  const zoneInteraction = useZoneInteraction({
+    phase: zonesPhase,
+    zones,
+    selectedZoneId,
+    mode: zoneMode,
+    view: canvasView,
+    currentModelTimeMs: analyticsModelTimeMs,
+    defaultObservationWindow: zoneDefaultWindow,
+    onSelectZone: setSelectedZoneId,
+    onCreateZone: upsertZone,
+    onUpdateZone: upsertZone,
+    baseToolHandlers: zoneBaseDelegate,
+  })
+
+  const wrapCanvasToolHandlers = useCallback(
+    (base: CanvasToolHandlers): CanvasToolHandlers => {
+      zoneDelegateRef.current = base
+      return zoneInteraction.toolHandlers
+    },
+    [zoneInteraction.toolHandlers],
+  )
+
+  const selectZone = useCallback((zoneId: string | null) => {
+    setSelectedZoneId(zoneId)
+  }, [])
+
+  const changeZoneMode = useCallback((mode: ZoneToolMode) => {
+    setZoneMode(mode)
+  }, [])
+
+  const updateCanvasView = useCallback((view: MapCanvasViewChange | null) => {
+    setCanvasView(view)
+  }, [])
+
+  useEffect(() => {
+    if (selectedZoneId && !zones.some((zone) => zone.id === selectedZoneId)) {
+      setSelectedZoneId(null)
+    }
+  }, [zones, selectedZoneId])
+
   return {
     repository,
     controller,
@@ -890,6 +1182,27 @@ export function useSimulationWorkspace(
     periodEnd,
     settingsDraft,
     renderEnabled,
+    zones,
+    zoneSummaries,
+    zonesPhase,
+    selectedZoneId,
+    selectZone,
+    zoneMode,
+    changeZoneMode,
+    canvasView,
+    updateCanvasView,
+    zoneBusy,
+    upsertZone,
+    deleteZone,
+    pendingZoneAction: zoneInteraction.pendingAction,
+    confirmZoneAction: zoneInteraction.confirmPendingAction,
+    cancelZoneAction: zoneInteraction.cancelPendingAction,
+    zoneDraftRect: zoneInteraction.draftRect,
+    zoneResizePreview: zoneInteraction.resizePreview,
+    zoneToolHandlers: zoneInteraction.toolHandlers,
+    wrapCanvasToolHandlers,
+    analyticsModelTimeMs,
+    exportAnalytics,
     validation,
     missingGroupIds,
     launchInput,

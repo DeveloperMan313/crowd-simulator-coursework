@@ -2,11 +2,19 @@ import {
   SimulationCanvas,
   type SimulationCanvasProps,
 } from '@/features/simulation-canvas'
+import type { CanvasToolHandlers } from '@/renderer/camera-controller'
+import type { MapCanvasViewChange } from '@/renderer/map-canvas'
 import { MapCanvas } from '@/renderer/map-canvas'
 
 export interface SimulationCanvasHostProps extends SimulationCanvasProps {
   /** Пока переиспользуемый компонент не готов, показывается обычный MapCanvas. */
   readonly canvasReady?: boolean
+  /** Состояние общей камеры для слоя зон. */
+  readonly onViewChange?: (view: MapCanvasViewChange | null) => void
+  /** Обёртка обработчиков: зоны получают приоритет и делегируют выбор агента. */
+  readonly wrapToolHandlers?: (
+    base: CanvasToolHandlers,
+  ) => CanvasToolHandlers
 }
 
 export function SimulationCanvasHost({
@@ -15,6 +23,8 @@ export function SimulationCanvasHost({
   agents,
   schedule,
   onSelectAgent,
+  onViewChange,
+  wrapToolHandlers,
   canvasReady = true,
   className,
   ariaLabel,
@@ -36,6 +46,8 @@ export function SimulationCanvasHost({
       agents={agents}
       schedule={schedule ?? null}
       onSelectAgent={onSelectAgent}
+      onViewChange={onViewChange}
+      wrapToolHandlers={wrapToolHandlers}
       className={className ?? 'h-full w-full'}
       ariaLabel={ariaLabel ?? 'Рабочая область симуляции'}
     />
