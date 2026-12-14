@@ -1,0 +1,948 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  createSimulationLaunchSnapshot,
+  SIMULATION_SPEEDS,
+  validateSimulationLaunch,
+  type SimulationLaunchInput,
+  type SimulationLaunchIssue,
+  type SimulationLaunchSnapshot,
+  type SimulationLaunchValidation,
+  type SimulationRunStatus,
+  type SimulationSpeed,
+} from '@/engine/core'
+import type {
+  SimulationController,
+  SimulationControllerSnapshotView,
+} from '@/engine/worker'
+import type { Diagnostic } from '@/models/diagnostics'
+import type { FormatIssue } from '@/models/documents'
+import type { GroupEntity } from '@/models/group'
+import type { MapEntity } from '@/models/map'
+import {
+  DEFAULT_PATH_TIME_MARGIN,
+  type ExperimentPeriod,
+  type ScheduleEntity,
+} from '@/models/schedule'
+import {
+  formatLocalDateTime,
+  tryParseLocalDateTime,
+} from '@/models/time'
+import type {
+  ImportConflict,
+  ImportResult,
+  LocalRepository,
+  StorageDiagnostic,
+} from '@/storage/repository'
+import { flattenScheduleAgentMembers } from './simulation-agents'
+import {
+  conflictReasonMessage,
+  createDefaultSimulationRepository,
+  loadSimulationData,
+  parseSimulationImportJson,
+  saveSimulationSetup,
+} from './simulation-documents'
+import {
+  createDefaultSettingsDraft,
+  parseModelSettingsDraft,
+  type ModelSettingKey,
+  type ModelSettingsDraft,
+} from './simulation-settings'
+import { useSimulationController } from './use-simulation-controller'
+
+export interface SimulationNotice {
+  readonly tone: 'info' | 'success' | 'warning' | 'error'
+  readonly message: string
+  readonly issues?: readonly (FormatIssue | SimulationLaunchIssue)[]
+  readonly diagnostics?: readonly Diagnostic[]
+}
+
+export interface UseSimulationWorkspaceOptions {
+  readonly repository?: LocalRepository
+  readonly createController?: () => SimulationController
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : 'неизвестная ошибка'
+}
+
+export function useSimulationWorkspace(
+  options: UseSimulationWorkspaceOptions = {},
+) {
+  const [repository] = useState(
+    () => options.repository ?? createDefaultSimulationRepository(),
+  )
+  const {
+    controller,
+    controllerRef,
+    state: controllerState,
+    creationError,
+    refreshState,
+  } = useSimulationController({ createController: options.createController })
+
+  const [storedMaps, setStoredMaps] = useState<MapEntity[]>([])
+  const [storedSchedules, setStoredSchedules] = useState<ScheduleEntity[]>([])
+  const [storedGroups, setStoredGroups] = useState<GroupEntity[]>([])
+  const [storageDiagnostics, setStorageDiagnostics] = useState<
+    StorageDiagnostic[]
+  >([])
+  const [loading, setLoading] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [selectedMapId, setSelectedMapId] = useState('')
+  const [selectedScheduleId, setSelectedScheduleId] = useState('')
+  const [periodStart, setPeriodStart] = useState('')
+  const [periodEnd, setPeriodEnd] = useState('')
+  const [settingsDraft, setSettingsDraft] = useState<ModelSettingsDraft>(() =>
+    createDefaultSettingsDraft(DEFAULT_PATH_TIME_MARGIN),
+  )
+  const [renderEnabled, setRenderEnabled] = useState(true)
+  const [activeSession, setActiveSession] =
+    useState<SimulationLaunchSnapshot | null>(null)
+  const [speed, setSpeedState] = useState<SimulationSpeed>(1)
+  const [notice, setNotice] = useState<SimulationNotice | null>(null)
+  const [pendingConflict, setPendingConflict] =
+    useState<ImportConflict | null>(null)
+  const [resetDialogOpen, setResetDialogOpen] = useState(false)
+  const [resetSaveError, setResetSaveError] = useState<string | null>(null)
+  const [resetSavedMessage, setResetSavedMessage] = useState<string | null>(
+    null,
+  )
+  const [actionPending, setActionPending] = useState<string | null>(null)
+
+  const activeSessionRef = useRef<SimulationLaunchSnapshot | null>(null)
+  activeSessionRef.current = activeSession
+  const mountedRef = useRef(true)
+  const refreshCounterRef = useRef(0)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  const refreshData = useCallback(async () => {
+    const requestId = ++refreshCounterRef.current
+    setLoading(true)
+    try {
+      const snapshot = await loadSimulationData(repository)
+      if (mountedRef.current && requestId === refreshCounterRef.current) {
+        setStoredMaps(snapshot.maps)
+        setStoredSchedules(snapshot.schedules)
+        setStoredGroups(snapshot.groups)
+        setStorageDiagnostics(snapshot.diagnostics)
+      }
+      return snapshot
+    } catch (error) {
+      if (mountedRef.current && requestId === refreshCounterRef.current) {
+        setStorageDiagnostics([])
+        setNotice({
+          tone: 'error',
+          message: `Не удалось прочитать локальное хранилище: ${errorMessage(error)}`,
+        })
+      }
+      return null
+    } finally {
+      if (mountedRef.current && requestId === refreshCounterRef.current) {
+        setLoading(false)
+      }
+    }
+  }, [repository])
+
+  useEffect(() => {
+    void refreshData()
+  }, [refreshData])
+
+  useEffect(() => {
+    if (!selectedMapId) return
+    if (!storedMaps.some((map) => map.id === selectedMapId)) {
+      setSelectedMapId('')
+      setSelectedScheduleId('')
+      setPeriodStart('')
+      setPeriodEnd('')
+    }
+  }, [storedMaps, selectedMapId])
+
+  useEffect(() => {
+    if (!selectedScheduleId) return
+    const schedule = storedSchedules.find(
+      (item) => item.id === selectedScheduleId,
+    )
+    if (!schedule || schedule.mapId !== selectedMapId) {
+      setSelectedScheduleId('')
+      setPeriodStart('')
+      setPeriodEnd('')
+    }
+  }, [storedSchedules, selectedScheduleId, selectedMapId])
+
+  useEffect(() => {
+    if (!activeSession) return
+    const handleBeforeUnload = (event: BeforeUnloadEvent): void => {
+      event.preventDefault()
+      event.returnValue = ''
+    }
+    window.addEventListener('beforeunload', handleBeforeUnload)
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload)
+  }, [activeSession])
+
+  const selectedMap =
+    storedMaps.find((map) => map.id === selectedMapId) ?? null
+  const schedulesForMap = useMemo(
+    () => storedSchedules.filter((schedule) => schedule.mapId === selectedMapId),
+    [storedSchedules, selectedMapId],
+  )
+  const selectedSchedule =
+    schedulesForMap.find((schedule) => schedule.id === selectedScheduleId) ??
+    null
+
+  const parsedSettings = useMemo(
+    () => parseModelSettingsDraft(settingsDraft),
+    [settingsDraft],
+  )
+
+  const launchInput = useMemo<SimulationLaunchInput | null>(() => {
+    if (!selectedMap || !selectedSchedule) return null
+    return {
+      map: selectedMap,
+      groups: storedGroups,
+      schedule: selectedSchedule,
+      period: { start: periodStart, end: periodEnd },
+      settings: parsedSettings,
+      renderEnabled,
+    }
+  }, [
+    selectedMap,
+    selectedSchedule,
+    storedGroups,
+    periodStart,
+    periodEnd,
+    parsedSettings,
+    renderEnabled,
+  ])
+
+  const validation = useMemo<SimulationLaunchValidation | null>(
+    () => (launchInput ? validateSimulationLaunch(launchInput) : null),
+    [launchInput],
+  )
+
+  const missingGroupIds = validation?.missingGroupIds ?? []
+  const isExperimentActive = activeSession !== null
+  const status: SimulationRunStatus = activeSession
+    ? (controllerState?.status ?? 'preparing')
+    : 'idle'
+
+  const liveSnapshot =
+    activeSession &&
+    controllerState?.lastSnapshot &&
+    controllerState.lastSnapshot.runId === controllerState.runId
+      ? controllerState.lastSnapshot
+      : null
+
+  const snapshotView: SimulationControllerSnapshotView | null =
+    activeSession && controller && liveSnapshot
+      ? controller.getLastSnapshot()
+      : null
+
+  const canvasMap = activeSession?.map ?? selectedMap
+  const canvasAgents = useMemo(
+    () =>
+      activeSession
+        ? flattenScheduleAgentMembers({
+            map: activeSession.map,
+            schedule: activeSession.schedule,
+            groups: activeSession.groups,
+          })
+        : flattenScheduleAgentMembers({
+            map: selectedMap,
+            schedule: selectedSchedule,
+            groups: storedGroups,
+          }),
+    [activeSession, selectedMap, selectedSchedule, storedGroups],
+  )
+
+  const totalSteps = useMemo(() => {
+    if (!activeSession) return 0
+    const startMs = tryParseLocalDateTime(activeSession.period.start)
+    const endMs = tryParseLocalDateTime(activeSession.period.end)
+    if (startMs === null || endMs === null || endMs <= startMs) return 0
+    const stepMs = activeSession.appliedSettings.stepSeconds * 1000
+    if (!Number.isFinite(stepMs) || stepMs <= 0) return 0
+    return Math.max(0, Math.floor((endMs - startMs) / stepMs + 1e-9))
+  }, [activeSession])
+
+  const modelStep = liveSnapshot?.step ?? 0
+  const modelProgressFraction =
+    totalSteps > 0 ? Math.min(1, modelStep / totalSteps) : 0
+  const periodStartMs = activeSession
+    ? tryParseLocalDateTime(activeSession.period.start)
+    : null
+  const modelTimeMs = liveSnapshot?.modelTimeMs ?? periodStartMs
+  const modelTimeLabel =
+    modelTimeMs !== null && Number.isFinite(modelTimeMs)
+      ? formatLocalDateTime(modelTimeMs)
+      : '—'
+  const elapsedSeconds = liveSnapshot?.elapsedSeconds ?? 0
+  const preparationProgress = activeSession
+    ? (controllerState?.progress ?? null)
+    : null
+  const unreachableAgentCount = liveSnapshot?.unreachableCount ?? 0
+  const unreachableGoalIds = activeSession
+    ? (controllerState?.unreachableGoalIds ?? [])
+    : []
+  const unreachableGoalCount = activeSession
+    ? (liveSnapshot?.unreachableGoalCount ?? unreachableGoalIds.length)
+    : 0
+  const engineError = activeSession ? (controllerState?.error ?? null) : null
+  const visualizationDisabled = Boolean(
+    activeSession && !activeSession.renderEnabled,
+  )
+  const appliedSettings = activeSession?.appliedSettings ?? null
+  const canLaunch = Boolean(
+    controller &&
+      launchInput &&
+      validation?.ready &&
+      missingGroupIds.length === 0 &&
+      actionPending === null &&
+      !busy,
+  )
+
+  const dismissNotice = useCallback(() => setNotice(null), [])
+
+  const applyScheduleDefaults = useCallback((schedule: ScheduleEntity) => {
+    setPeriodStart(schedule.experiment.start)
+    setPeriodEnd(schedule.experiment.end)
+    const margin = schedule.settings?.pathTimeMargin ?? DEFAULT_PATH_TIME_MARGIN
+    setSettingsDraft((previous) => ({
+      ...previous,
+      pathTimeMargin: String(margin),
+    }))
+  }, [])
+
+  const selectMap = useCallback(
+    (mapId: string) => {
+      if (activeSessionRef.current) return
+      setSelectedMapId(mapId)
+      setSelectedScheduleId('')
+      setPeriodStart('')
+      setPeriodEnd('')
+    },
+    [],
+  )
+
+  const selectSchedule = useCallback(
+    (scheduleId: string) => {
+      if (activeSessionRef.current) return
+      setSelectedScheduleId(scheduleId)
+      const schedule = storedSchedules.find(
+        (item) => item.id === scheduleId && item.mapId === selectedMapId,
+      )
+      if (schedule) {
+        applyScheduleDefaults(schedule)
+      } else {
+        setPeriodStart('')
+        setPeriodEnd('')
+      }
+    },
+    [storedSchedules, selectedMapId, applyScheduleDefaults],
+  )
+
+  const resetPeriodToSchedule = useCallback(() => {
+    if (activeSessionRef.current || !selectedSchedule) return
+    setPeriodStart(selectedSchedule.experiment.start)
+    setPeriodEnd(selectedSchedule.experiment.end)
+  }, [selectedSchedule])
+
+  const setPeriod = useCallback(
+    (field: keyof ExperimentPeriod, value: string) => {
+      if (activeSessionRef.current) return
+      if (field === 'start') setPeriodStart(value)
+      else setPeriodEnd(value)
+    },
+    [],
+  )
+
+  const updateSetting = useCallback(
+    (key: ModelSettingKey, value: string) => {
+      if (activeSessionRef.current) return
+      setSettingsDraft((previous) => ({ ...previous, [key]: value }))
+    },
+    [],
+  )
+
+  const setRenderEnabledSafe = useCallback((enabled: boolean) => {
+    if (activeSessionRef.current) return
+    setRenderEnabled(enabled)
+  }, [])
+
+  const handleImportResult = useCallback(
+    async (result: ImportResult): Promise<void> => {
+      if (result.status === 'imported') {
+        const stored = await refreshData()
+        const entityId = result.entity.id
+        if (result.document.kind === 'map') {
+          setSelectedMapId(entityId)
+          setSelectedScheduleId('')
+          setPeriodStart('')
+          setPeriodEnd('')
+          setNotice({
+            tone: result.diagnostics.some(
+              (diagnostic) => diagnostic.severity === 'error',
+            )
+              ? 'warning'
+              : 'success',
+            message: `Карта «${result.entity.name}» импортирована из JSON`,
+            ...(result.diagnostics.length > 0
+              ? { diagnostics: result.diagnostics }
+              : {}),
+          })
+          return
+        }
+        if (result.document.kind === 'schedule') {
+          const schedule = result.entity as ScheduleEntity
+          const mapExists = stored?.maps.some(
+            (map) => map.id === schedule.mapId,
+          )
+          if (mapExists) {
+            setSelectedMapId(schedule.mapId)
+            setSelectedScheduleId(schedule.id)
+            applyScheduleDefaults(schedule)
+            setNotice({
+              tone: result.diagnostics.some(
+                (diagnostic) => diagnostic.severity === 'error',
+              )
+                ? 'warning'
+                : 'success',
+              message: `Расписание «${schedule.name}» импортировано из JSON и выбрано`,
+              ...(result.diagnostics.length > 0
+                ? { diagnostics: result.diagnostics }
+                : {}),
+            })
+          } else {
+            setNotice({
+              tone: 'warning',
+              message: `Расписание «${schedule.name}» импортировано, но карта ${schedule.mapId} отсутствует в локальном хранилище — импортируйте карту и выберите расписание`,
+              ...(result.diagnostics.length > 0
+                ? { diagnostics: result.diagnostics }
+                : {}),
+            })
+          }
+          return
+        }
+        setNotice({
+          tone: 'success',
+          message: 'Документ импортирован из JSON',
+        })
+        return
+      }
+      if (result.status === 'conflict') {
+        setPendingConflict(result)
+        setNotice({ tone: 'warning', message: conflictReasonMessage(result.reason) })
+        return
+      }
+      if (result.status === 'rejected') {
+        setNotice({
+          tone: 'error',
+          message: result.error.message,
+          ...(result.error.issues ? { issues: result.error.issues } : {}),
+        })
+        return
+      }
+      setNotice({ tone: 'info', message: 'Импорт отменён' })
+    },
+    [refreshData, applyScheduleDefaults],
+  )
+
+  const importJsonFile = useCallback(
+    async (kind: 'map' | 'schedule', file: File): Promise<void> => {
+      if (activeSessionRef.current) return
+      try {
+        const text = await file.text()
+        const parsed = parseSimulationImportJson(kind, text)
+        if (!parsed.ok) {
+          setNotice({
+            tone: 'error',
+            message: parsed.message,
+            ...(parsed.issues ? { issues: parsed.issues } : {}),
+          })
+          return
+        }
+        setBusy(true)
+        try {
+          const result = await repository.importDocument(parsed.document)
+          await handleImportResult(result)
+        } finally {
+          if (mountedRef.current) setBusy(false)
+        }
+      } catch (error) {
+        if (mountedRef.current) {
+          setNotice({
+            tone: 'error',
+            message: `Не удалось импортировать JSON: ${errorMessage(error)}`,
+          })
+        }
+      }
+    },
+    [repository, handleImportResult],
+  )
+
+  const importMapFile = useCallback(
+    (file: File) => importJsonFile('map', file),
+    [importJsonFile],
+  )
+  const importScheduleFile = useCallback(
+    (file: File) => importJsonFile('schedule', file),
+    [importJsonFile],
+  )
+
+  const confirmImportConflict = useCallback(async (): Promise<void> => {
+    const pending = pendingConflict
+    if (!pending) return
+    setBusy(true)
+    try {
+      const result = await repository.importDocument(pending.document, {
+        conflict: 'replace',
+        expectedExisting: pending.existing,
+      })
+      if (!mountedRef.current) return
+      if (result.status === 'conflict') {
+        setPendingConflict(result)
+        setNotice({
+          tone: 'warning',
+          message: conflictReasonMessage(result.reason),
+        })
+        return
+      }
+      setPendingConflict(null)
+      await handleImportResult(result)
+    } catch (error) {
+      if (mountedRef.current) {
+        setNotice({
+          tone: 'error',
+          message: `Не удалось выполнить импорт: ${errorMessage(error)}`,
+        })
+      }
+    } finally {
+      if (mountedRef.current) setBusy(false)
+    }
+  }, [pendingConflict, repository, handleImportResult])
+
+  const cancelImportConflict = useCallback(() => {
+    if (busy) return
+    setPendingConflict(null)
+    setNotice({
+      tone: 'info',
+      message: 'Импорт отменён, сохранённая запись не изменена',
+    })
+  }, [busy])
+
+  const launch = useCallback(async (): Promise<void> => {
+    if (!controller || !launchInput || !validation) {
+      setNotice({
+        tone: 'warning',
+        message: 'Сначала выберите карту и её расписание',
+      })
+      return
+    }
+    if (missingGroupIds.length > 0) {
+      setNotice({
+        tone: 'error',
+        message: `Запуск заблокирован: отсутствуют группы ${missingGroupIds.join(', ')}`,
+        diagnostics: validation.diagnostics,
+        issues: validation.issues,
+      })
+      return
+    }
+    if (!validation.ready) {
+      setNotice({
+        tone: 'error',
+        message: 'Запуск заблокирован: исправьте диагностику и параметры',
+        diagnostics: validation.diagnostics,
+        issues: validation.issues,
+      })
+      return
+    }
+    const frozen = createSimulationLaunchSnapshot(launchInput)
+    if (!frozen.ok) {
+      setNotice({
+        tone: 'error',
+        message:
+          frozen.validation.issues[0]?.message ??
+          'Запуск не прошёл проверку исходных данных',
+        diagnostics: frozen.validation.diagnostics,
+        issues: frozen.validation.issues,
+      })
+      return
+    }
+    const session = frozen.snapshot
+    const workerInput: SimulationLaunchInput = {
+      map: session.map,
+      groups: session.groups,
+      schedule: session.schedule,
+      period: session.period,
+      settings: launchInput.settings,
+      renderEnabled: session.renderEnabled,
+    }
+
+    setActionPending('launch')
+    setNotice(null)
+    const launchPromise = controller.launch(workerInput)
+    refreshState()
+    setActiveSession(session)
+    setSpeedState(1)
+    try {
+      const result = await launchPromise
+      if (!mountedRef.current || controllerRef.current !== controller) return
+      if (!result.ok) {
+        setActiveSession(null)
+        setNotice({
+          tone: 'error',
+          message:
+            result.validation.issues[0]?.message ?? 'Запуск отклонён Worker',
+          diagnostics: result.validation.diagnostics,
+          issues: result.validation.issues,
+        })
+        return
+      }
+      if (!session.renderEnabled) {
+        // Явный режим максимально быстрого расчёта без отрисовки: Worker не
+        // ждёт периодических кадров, а скорость выставляется на максимум
+        // поддерживаемой шкалы. Принудительный снимок на паузе остаётся
+        // доступным для результатов и просмотра.
+        setSpeedState(60)
+        const speedResult = await controller.setSpeed(60)
+        if (!mountedRef.current || controllerRef.current !== controller) {
+          return
+        }
+        if (!speedResult.ok) {
+          setSpeedState(1)
+          setNotice({
+            tone: 'warning',
+            message:
+              speedResult.message ??
+              'Не удалось включить максимальную скорость расчёта без отрисовки',
+          })
+        }
+        refreshState()
+      }
+    } catch (error) {
+      if (mountedRef.current && controllerRef.current === controller) {
+        setActiveSession(null)
+        setNotice({
+          tone: 'error',
+          message: `Не удалось запустить расчёт: ${errorMessage(error)}`,
+        })
+      }
+    } finally {
+      if (mountedRef.current && controllerRef.current === controller) {
+        setActionPending(null)
+      }
+    }
+  }, [
+    controller,
+    controllerRef,
+    launchInput,
+    validation,
+    missingGroupIds,
+    refreshState,
+  ])
+
+  const cancelPreparation = useCallback(async (): Promise<void> => {
+    if (!controller || !activeSession || status !== 'preparing') return
+    setActionPending('cancel')
+    try {
+      const result = await controller.cancelPreparation()
+      if (!mountedRef.current || controllerRef.current !== controller) return
+      if (!result.ok) {
+        setNotice({
+          tone: 'error',
+          message: result.message ?? 'Не удалось отменить подготовку',
+        })
+        return
+      }
+      setActiveSession(null)
+      setSpeedState(1)
+      refreshState()
+      setNotice({
+        tone: 'info',
+        message: 'Подготовка отменена. Можно выбрать данные и параметры заново.',
+      })
+    } finally {
+      if (mountedRef.current && controllerRef.current === controller) {
+        setActionPending(null)
+      }
+    }
+  }, [controller, controllerRef, activeSession, status, refreshState])
+
+  const pause = useCallback(async (): Promise<void> => {
+    if (!controller || !activeSession || status !== 'running') return
+    setActionPending('pause')
+    try {
+      const result = await controller.pause()
+      if (!mountedRef.current || controllerRef.current !== controller) return
+      if (!result.ok) {
+        setNotice({
+          tone: 'error',
+          message: result.message ?? 'Не удалось поставить расчёт на паузу',
+        })
+      }
+      refreshState()
+    } finally {
+      if (mountedRef.current && controllerRef.current === controller) {
+        setActionPending(null)
+      }
+    }
+  }, [controller, controllerRef, activeSession, status, refreshState])
+
+  const resume = useCallback(async (): Promise<void> => {
+    if (!controller || !activeSession || status !== 'paused') return
+    setActionPending('resume')
+    try {
+      const result = await controller.resume()
+      if (!mountedRef.current || controllerRef.current !== controller) return
+      if (!result.ok) {
+        setNotice({
+          tone: 'error',
+          message: result.message ?? 'Не удалось продолжить расчёт',
+        })
+      }
+      refreshState()
+    } finally {
+      if (mountedRef.current && controllerRef.current === controller) {
+        setActionPending(null)
+      }
+    }
+  }, [controller, controllerRef, activeSession, status, refreshState])
+
+  const setSpeed = useCallback(
+    async (nextSpeed: SimulationSpeed): Promise<void> => {
+      if (!controller || !activeSession) return
+      if (!SIMULATION_SPEEDS.includes(nextSpeed)) return
+      const previous = speed
+      setSpeedState(nextSpeed)
+      const result = await controller.setSpeed(nextSpeed)
+      if (!mountedRef.current || controllerRef.current !== controller) return
+      if (!result.ok) {
+        setSpeedState(previous)
+        setNotice({
+          tone: 'error',
+          message: result.message ?? 'Не удалось изменить скорость расчёта',
+        })
+      }
+      refreshState()
+    },
+    [controller, controllerRef, activeSession, speed, refreshState],
+  )
+
+  const requestReset = useCallback(() => {
+    if (!activeSessionRef.current) return
+    setResetSaveError(null)
+    setResetSavedMessage(null)
+    setResetDialogOpen(true)
+  }, [])
+
+  const cancelReset = useCallback(() => {
+    if (actionPending === 'reset') return
+    setResetDialogOpen(false)
+    setResetSaveError(null)
+    setResetSavedMessage(null)
+  }, [actionPending])
+
+  const saveBeforeReset = useCallback(() => {
+    const session = activeSessionRef.current
+    if (!session) return
+    try {
+      const fileName = saveSimulationSetup(session, liveSnapshot)
+      setResetSaveError(null)
+      setResetSavedMessage(`Настройки запуска сохранены в файл ${fileName}`)
+    } catch (error) {
+      setResetSavedMessage(null)
+      setResetSaveError(
+        `Не удалось сохранить настройки: ${errorMessage(error)}. Сброс не выполнен.`,
+      )
+    }
+  }, [liveSnapshot])
+
+  const confirmReset = useCallback(async (): Promise<void> => {
+    const session = activeSessionRef.current
+    const activeController = controller
+    if (!session) {
+      setResetDialogOpen(false)
+      return
+    }
+    if (!activeController) {
+      setActiveSession(null)
+      setResetDialogOpen(false)
+      return
+    }
+    const currentStatus = controllerState?.status ?? status
+    if (currentStatus === 'preparing') {
+      setNotice({
+        tone: 'warning',
+        message: 'Сначала отмените подготовку, затем изменить параметры',
+      })
+      return
+    }
+    setActionPending('reset')
+    try {
+      if (
+        currentStatus === 'running' ||
+        currentStatus === 'paused' ||
+        currentStatus === 'completed'
+      ) {
+        const result = await activeController.reset()
+        if (
+          !mountedRef.current ||
+          controllerRef.current !== activeController
+        ) {
+          return
+        }
+        if (!result.ok) {
+          setNotice({
+            tone: 'error',
+            message: result.message ?? 'Не удалось сбросить эксперимент',
+          })
+          return
+        }
+      }
+      if (!mountedRef.current || controllerRef.current !== activeController) {
+        return
+      }
+      setActiveSession(null)
+      setSpeedState(1)
+      setResetDialogOpen(false)
+      setResetSaveError(null)
+      setResetSavedMessage(null)
+      refreshState()
+      setNotice({
+        tone: 'info',
+        message:
+          'Эксперимент сброшен. Можно заново выбрать карту, расписание и параметры запуска.',
+      })
+    } catch (error) {
+      if (mountedRef.current && controllerRef.current === activeController) {
+        setNotice({
+          tone: 'error',
+          message: `Не удалось сбросить эксперимент: ${errorMessage(error)}`,
+        })
+      }
+    } finally {
+      if (
+        mountedRef.current &&
+        controllerRef.current === activeController
+      ) {
+        setActionPending(null)
+      }
+    }
+  }, [controller, controllerRef, controllerState, status, refreshState])
+
+  const selectAgent = useCallback(
+    (agentId: string | null): void => {
+      const activeController = controller
+      if (!activeController || !activeSessionRef.current) return
+      void activeController
+        .selectAgent(agentId)
+        .then((result) => {
+          if (!mountedRef.current || controllerRef.current !== activeController) {
+            return
+          }
+          if (!result.ok) {
+            setNotice({
+              tone: 'error',
+              message: result.message ?? 'Не удалось выбрать агента',
+            })
+          }
+        })
+        .catch((error: unknown) => {
+          if (
+            mountedRef.current &&
+            controllerRef.current === activeController
+          ) {
+            setNotice({
+              tone: 'error',
+              message: `Не удалось выбрать агента: ${errorMessage(error)}`,
+            })
+          }
+        })
+    },
+    [controller, controllerRef],
+  )
+
+  return {
+    repository,
+    controller,
+    controllerState,
+    engineError,
+    creationError,
+    loading,
+    busy,
+    actionPending,
+    notice,
+    dismissNotice,
+    storedMaps,
+    storedSchedules,
+    storedGroups,
+    schedulesForMap,
+    storageDiagnostics,
+    selectedMap,
+    selectedSchedule,
+    selectedMapId,
+    selectedScheduleId,
+    periodStart,
+    periodEnd,
+    settingsDraft,
+    renderEnabled,
+    validation,
+    missingGroupIds,
+    launchInput,
+    canLaunch,
+    refreshData,
+    selectMap,
+    selectSchedule,
+    setPeriod,
+    resetPeriodToSchedule,
+    updateSetting,
+    setRenderEnabled: setRenderEnabledSafe,
+    importMapFile,
+    importScheduleFile,
+    pendingConflict,
+    confirmImportConflict,
+    cancelImportConflict,
+    activeSession,
+    isExperimentActive,
+    status,
+    speed,
+    snapshot: liveSnapshot,
+    snapshotView,
+    selectedAgent: snapshotView?.selectedAgent ?? null,
+    canvasMap,
+    canvasAgents,
+    appliedSettings,
+    totalSteps,
+    modelStep,
+    modelProgressFraction,
+    modelTimeMs,
+    modelTimeLabel,
+    elapsedSeconds,
+    preparationProgress,
+    unreachableAgentCount,
+    unreachableGoalCount,
+    unreachableGoalIds,
+    visualizationDisabled,
+    launch,
+    cancelPreparation,
+    pause,
+    resume,
+    setSpeed,
+    requestReset,
+    cancelReset,
+    saveBeforeReset,
+    confirmReset,
+    resetDialogOpen,
+    resetSaveError,
+    resetSavedMessage,
+    selectAgent,
+  }
+}
+
+export type SimulationWorkspaceController = ReturnType<
+  typeof useSimulationWorkspace
+>

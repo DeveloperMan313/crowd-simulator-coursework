@@ -1,11 +1,17 @@
-import { SectionPage } from '@/components/section-page'
-import { getSection } from '@/lib/sections'
 import { createFileRoute } from '@tanstack/react-router'
+import {
+  SimulationWorkspace,
+  type SimulationWorkspaceProps,
+} from '@/features/simulation'
 
 export const Route = createFileRoute('/simulation')({
-  component: SimulationPage,
+  component: SimulationRoutePage,
 })
 
-function SimulationPage() {
-  return <SectionPage section={getSection('simulation')} />
+function SimulationRoutePage() {
+  return <SimulationWorkspace withRouteGuard />
+}
+
+export function SimulationPage(props: SimulationWorkspaceProps = {}) {
+  return <SimulationWorkspace {...props} />
 }
