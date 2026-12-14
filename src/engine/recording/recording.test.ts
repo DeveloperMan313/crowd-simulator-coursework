@@ -286,6 +286,99 @@ describe('запись .crowdrec', () => {
     }
   })
 
+  it(
+    'не теряет кадры при интервале в один шаг и держит сетку произвольных интервалов',
+    async () => {
+      const period = {
+        start: '2026-05-01T09:00',
+        end: '2026-05-01T09:01',
+      }
+      const startMs = tryParseLocalDateTime(period.start)!
+
+      const runCase = async (hz: number, intervalSeconds: number) => {
+        const snapshot = launchSnapshot(
+          makeSmallLaunchInput({
+            period,
+            settings: { stepFrequencyHz: hz, seed: 42 },
+            renderEnabled: false,
+          }),
+        )
+        const recorder = new SimulationRecorder(snapshot, { intervalSeconds })
+        let run!: SimulationRun
+        const hooks = recorder.createStepHook({
+          captureState: () => run.captureStateSnapshot(),
+        })
+        run = new SimulationRun(snapshot, { hooks })
+        prepare(run)
+        recorder.recordInitialSnapshot(run.captureStateSnapshot())
+        while (!run.isCompleted) run.step()
+        const bytes = await recorder.finalize(run.captureStateSnapshot())
+        const secondFinalize = await recorder.finalize()
+        expect(secondFinalize).toEqual(bytes)
+        const recording = await readCrowdrec(bytes)
+        const recorded = await collectSnapshots(
+          recording.snapshotCount,
+          (index) => recording.getSnapshot(index),
+        )
+        return { run, recording, recorded }
+      }
+
+      for (const hz of [3, 30]) {
+        const { run, recording, recorded } = await runCase(hz, 1 / hz)
+        const expectedSteps = Array.from(
+          { length: run.totalSteps + 1 },
+          (_, index) => index,
+        )
+        expect(recorded).toHaveLength(run.totalSteps + 1)
+        expect(recording.snapshotCount).toBe(run.totalSteps + 1)
+        expect(recorded.map((item) => item.step)).toEqual(expectedSteps)
+        expect(recorded[0]!.kind).toBe('initial')
+        expect(recorded.filter((item) => item.kind === 'final')).toHaveLength(1)
+        expect(recorded[recorded.length - 1]!.kind).toBe('final')
+        expect(recorded[recorded.length - 1]!.modelTimeMs).toBe(
+          startMs + run.totalSteps * (1000 / hz),
+        )
+      }
+
+      // Интервал не кратен шагу: отклонение от идеальной сетки ограничено
+      // одним шагом модели и не растёт к концу периода.
+      const intervalSeconds = 0.4
+      const hz = 3
+      const { run, recording, recorded } = await runCase(hz, intervalSeconds)
+      const dtMs = 1000 / hz
+      const intervalMs = intervalSeconds * 1000
+      const expectedAnchors: { step: number; anchorMs: number }[] = []
+      for (let anchorIndex = 1; ; anchorIndex += 1) {
+        const anchorMs = anchorIndex * intervalMs
+        if (anchorMs > run.totalSteps * dtMs + 1e-6) break
+        const step = Math.min(
+          run.totalSteps,
+          Math.max(1, Math.ceil((anchorMs - 1e-6) / dtMs)),
+        )
+        if (expectedAnchors[expectedAnchors.length - 1]?.step === step) continue
+        expectedAnchors.push({ step, anchorMs })
+      }
+      const automatic = recorded.filter((item) => item.kind !== 'initial')
+      expect(automatic).toHaveLength(expectedAnchors.length)
+      expect(automatic.map((item) => item.step)).toEqual(
+        expectedAnchors.map((item) => item.step),
+      )
+      for (let index = 0; index < automatic.length; index += 1) {
+        const item = automatic[index]!
+        const anchor = expectedAnchors[index]!
+        const lagMs = item.modelTimeMs - startMs - anchor.anchorMs
+        expect(lagMs).toBeGreaterThanOrEqual(-1e-6)
+        expect(lagMs).toBeLessThan(dtMs + 1e-6)
+      }
+      expect(recording.snapshotCount).toBe(recorded.length)
+      expect(
+        recorded.filter((item) => item.kind === 'final'),
+      ).toHaveLength(1)
+      expect(recorded[recorded.length - 1]!.kind).toBe('final')
+    },
+    20_000,
+  )
+
   it('позволяет выгрузить запись на паузе и продолжить без потери снимков', async () => {
     const snapshot = launchSnapshot(
       makeSmallLaunchInput({

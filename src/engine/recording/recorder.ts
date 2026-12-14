@@ -132,6 +132,7 @@ export class SimulationRecorder {
   private readonly pointIdToIndex: Map<string, number>
   private readonly agentCount: number
   private readonly pointCount: number
+  private readonly totalSteps: number
   private readonly insidePointIndices: Uint16Array
   private readonly roomOccupancy: Uint32Array
 
@@ -185,6 +186,13 @@ export class SimulationRecorder {
     )
     this.agentCount = stored.agents.length
     this.pointCount = stored.launch.map.points.length
+    const stepMs = stored.launch.appliedSettings.stepSeconds * 1000
+    this.totalSteps = Math.max(
+      0,
+      Math.floor(
+        (stored.periodEndMs - stored.periodStartMs) / stepMs + 1e-9,
+      ),
+    )
     this.layout = getSnapshotLayout(this.agentCount, this.pointCount)
     this.goalIdToIndex = new Map(
       stored.goalPointIds.map((id, index) => [id, index]),
@@ -235,17 +243,23 @@ export class SimulationRecorder {
       throw new Error('Запись уже финализирована')
     }
     this.applyRoomEvents(observation)
-    const elapsedMs = observation.modelTimeMs - this.periodStartMs
-    const due = this.nextAnchorIndex * this.intervalMs <= elapsedMs + ANCHOR_EPSILON_MS
+    // Считаем относительное время по номеру шага, а не вычитанием больших
+    // абсолютных отметок времени: иначе округление Float64 около даты
+    // эксперимента превышает допуск сетки и якоря теряются.
+    const stepMs = observation.dtSeconds * 1000
+    const elapsedMs = observation.completedSteps * stepMs
+    const toleranceMs = Math.max(
+      ANCHOR_EPSILON_MS,
+      Math.abs(elapsedMs) * 1e-12,
+    )
+    const due =
+      this.nextAnchorIndex * this.intervalMs <= elapsedMs + toleranceMs
     if (due) {
-      const next = Math.floor((elapsedMs + ANCHOR_EPSILON_MS) / this.intervalMs) + 1
+      const next =
+        Math.floor((elapsedMs + toleranceMs) / this.intervalMs) + 1
       this.nextAnchorIndex = Math.max(this.nextAnchorIndex + 1, next)
     }
-    const durationMs = this.periodEndMs - this.periodStartMs
-    const stepMs = observation.dtSeconds * 1000
-    const remainingMs = durationMs - (observation.modelTimeMs - this.periodStartMs)
-    const isFinalStep =
-      remainingMs <= ANCHOR_EPSILON_MS || remainingMs < stepMs - ANCHOR_EPSILON_MS
+    const isFinalStep = observation.completedSteps >= this.totalSteps
     if (!due && !isFinalStep) return
 
     const source = captureState
