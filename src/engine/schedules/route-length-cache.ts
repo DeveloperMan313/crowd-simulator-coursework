@@ -5,11 +5,18 @@ import { isSupportedPoint } from '@/engine/geometry'
  * Узкий структурный контракт навигации, необходимый расписаниям.
  * Не зависит от конкретного класса NavigationSystem и его внутренних полей,
  * поэтому изменения навигации затрагивают только реализацию этого метода.
- * Длина маршрута считается общим полем максимального радиуса; `null` —
- * цель недоступна. Индивидуальный обход по радиусу агента не выполняется.
+ *
+ * Третий аргумент — фактический радиус агента (как в актуальном API
+ * NavigationSystem). Без него длина считается общим полем максимального
+ * радиуса; `null` — цель/подход недоступны. Индивидуальный поиск поля не
+ * выполняется: навигация лишь проверяет допустимость общего подхода.
  */
 export interface ScheduleNavigationSource {
-  getRouteLength(goalPointId: string, startPosition: Vec2): number | null
+  getRouteLength(
+    goalPointId: string,
+    startPosition: Vec2,
+    agentRadiusM?: number,
+  ): number | null
   readonly maxRadiusM?: number
   readonly cellSizeM?: number
 }
@@ -17,10 +24,11 @@ export interface ScheduleNavigationSource {
 /**
  * Кэш длин маршрутов между точками.
  *
- * Ключ включает объект навигации (через WeakMap), цель, координаты старта и
- * релевантные параметры поля (максимальный радиус и размер ячейки). Скорость,
- * запас времени и ожидание в ключ не входят: они применяются на агента.
- * Недоступные маршруты (`null`) тоже кэшируются до смены объекта навигации.
+ * Ключ включает объект навигации (через WeakMap), цель, координаты старта,
+ * фактический радиус (если запрошен) и релевантные параметры поля
+ * (максимальный радиус и размер ячейки). Скорость, запас времени и ожидание
+ * в ключ не входят: они применяются на агента. Недоступные маршруты (`null`)
+ * тоже кэшируются до смены объекта навигации.
  */
 export class RouteLengthCache {
   private caches = new WeakMap<object, Map<string, number | null>>()
@@ -29,6 +37,7 @@ export class RouteLengthCache {
     navigation: ScheduleNavigationSource,
     goalPointId: string,
     startPosition: Vec2,
+    agentRadiusM?: number,
   ): number | null {
     if (!isSupportedPoint(startPosition)) return null
     const navigationKey = navigation as object
@@ -41,14 +50,16 @@ export class RouteLengthCache {
       goalPointId,
       startPosition.x,
       startPosition.y,
+      agentRadiusM ?? '',
       navigation.maxRadiusM ?? '',
       navigation.cellSizeM ?? '',
     ].join('\u0000')
     if (cache.has(key)) return cache.get(key) ?? null
-    const value = navigation.getRouteLength(goalPointId, {
-      x: startPosition.x,
-      y: startPosition.y,
-    })
+    const start = { x: startPosition.x, y: startPosition.y }
+    const value =
+      agentRadiusM === undefined
+        ? navigation.getRouteLength(goalPointId, start)
+        : navigation.getRouteLength(goalPointId, start, agentRadiusM)
     const normalized =
       typeof value === 'number' && Number.isFinite(value) && value >= 0
         ? value

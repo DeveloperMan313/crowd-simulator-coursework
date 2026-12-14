@@ -7,7 +7,12 @@ import {
   type ScheduleEntity,
 } from '@/models/schedule'
 import type { ScheduleOccurrence } from '@/models/validation'
-import { isSupportedNumber, isSupportedPoint } from '@/engine/geometry'
+import {
+  checkPath,
+  checkPosition,
+  isSupportedNumber,
+  isSupportedPoint,
+} from '@/engine/geometry'
 import {
   RoomService,
   type RoomEvent,
@@ -107,7 +112,10 @@ export interface SchedulePositionSnapshot {
 
 interface GroupPlan {
   readonly occurrences: ScheduleOccurrence[]
-  readonly legLengths: (number | null)[]
+  /** Кэш длин от фактической опорной точки с учётом радиуса агента. */
+  readonly anchorLengths: Map<string, number | null>
+  /** Длина прямого видимого пути для старта ровно на границе записи. */
+  readonly startupDirectLengths: Map<string, number | null>
 }
 
 interface AgentRuntime {
@@ -120,6 +128,12 @@ interface AgentRuntime {
   insidePointId: string | null
   exitRequested: boolean
   anchorPointId: string
+  /** До первого входа/смены цели считать следующий выход от точки привязки. */
+  startupAnchorOverride: boolean
+  departureCacheValid: boolean
+  departureCacheOccurrenceIndex: number
+  departureCacheSourcePointId: string
+  departureCacheLengthM: number | null
 }
 
 function validatePathTimeMargin(value: number): number {
@@ -208,10 +222,11 @@ export class ScheduleRoomController {
       const groupOccurrences = occurrencesByGroup.get(binding.groupId) ?? []
       const plan: GroupPlan = {
         occurrences: groupOccurrences,
-        legLengths: new Array<number | null>(groupOccurrences.length).fill(null),
+        anchorLengths: new Map(),
+        startupDirectLengths: new Map(),
       }
       this.groupPlans.set(binding.groupId, plan)
-      this.recomputeLegLengths(binding.groupId)
+      this.warmPlannedRouteLengths(binding.groupId)
     }
 
     this.runtimes = this.agents.map((agent) => {
@@ -229,6 +244,11 @@ export class ScheduleRoomController {
         insidePointId: null,
         exitRequested: false,
         anchorPointId: agent.startPointId,
+        startupAnchorOverride: false,
+        departureCacheValid: false,
+        departureCacheOccurrenceIndex: -1,
+        departureCacheSourcePointId: '',
+        departureCacheLengthM: null,
       }
       this.initializeOnMap(runtime, periodStartMs)
       return runtime
@@ -257,8 +277,15 @@ export class ScheduleRoomController {
   setNavigation(navigation: ScheduleNavigationSource): void {
     if (navigation === this.navigation) return
     this.navigation = navigation
+    for (const plan of this.groupPlans.values()) {
+      plan.anchorLengths.clear()
+      plan.startupDirectLengths.clear()
+    }
+    for (const runtime of this.runtimes) {
+      runtime.departureCacheValid = false
+    }
     for (const groupId of this.groupPlans.keys()) {
-      this.recomputeLegLengths(groupId)
+      this.warmPlannedRouteLengths(groupId)
     }
     for (const runtime of this.runtimes) {
       if (runtime.phase !== 'on-map' || runtime.targetIndex === null) continue
@@ -402,6 +429,8 @@ export class ScheduleRoomController {
         runtime.status = 'inside'
         runtime.exitRequested = false
         runtime.anchorPointId = event.pointId
+        runtime.startupAnchorOverride = false
+        runtime.departureCacheValid = false
       } else {
         if (runtime.phase !== 'inside') continue
         const previousInsideIndex = runtime.insideIndex
@@ -413,6 +442,8 @@ export class ScheduleRoomController {
         runtime.targetIndex = null
         runtime.status = 'waiting'
         runtime.anchorPointId = previousInsidePoint
+        runtime.startupAnchorOverride = false
+        runtime.departureCacheValid = false
         exitPlacements.push({
           agentIndex: event.agentIndex,
           x: event.x,
@@ -464,10 +495,33 @@ export class ScheduleRoomController {
     runtime.insidePointId = null
     runtime.exitRequested = false
     runtime.anchorPointId = runtime.agent.startPointId
+    runtime.startupAnchorOverride = false
+    runtime.departureCacheValid = false
+    const current = this.activeOccurrenceIndex(runtime, timeMs)
+    if (current >= 0) {
+      runtime.startupAnchorOverride = true
+    }
     const target = this.resolveInitialOccurrence(runtime, timeMs)
     if (target !== null) {
       this.setTarget(runtime, target, timeMs)
     }
+    if (current < 0 || target !== current) {
+      runtime.startupAnchorOverride = false
+    }
+  }
+
+  private activeOccurrenceIndex(
+    runtime: AgentRuntime,
+    timeMs: number,
+  ): number {
+    const occurrences = runtime.plan.occurrences
+    for (let index = 0; index < occurrences.length; index += 1) {
+      const occurrence = occurrences[index]!
+      if (occurrence.startMs <= timeMs && timeMs < occurrence.endMs) {
+        return index
+      }
+    }
+    return -1
   }
 
   private resolveInitialOccurrence(
@@ -476,14 +530,7 @@ export class ScheduleRoomController {
   ): number | null {
     const occurrences = runtime.plan.occurrences
     if (occurrences.length === 0) return null
-    let current = -1
-    for (let index = 0; index < occurrences.length; index += 1) {
-      const occurrence = occurrences[index]!
-      if (occurrence.startMs <= timeMs && timeMs < occurrence.endMs) {
-        current = index
-        break
-      }
-    }
+    const current = this.activeOccurrenceIndex(runtime, timeMs)
     if (current >= 0) {
       const next = current + 1
       if (
@@ -532,6 +579,10 @@ export class ScheduleRoomController {
   ): void {
     if (runtime.targetIndex !== occurrenceIndex) {
       this.rooms.cancelEntry(runtime.agent.index)
+      if (runtime.targetIndex !== null) {
+        runtime.startupAnchorOverride = false
+      }
+      runtime.departureCacheValid = false
     }
     runtime.targetIndex = occurrenceIndex
     this.applyTargetStatus(runtime)
@@ -548,11 +599,10 @@ export class ScheduleRoomController {
       runtime.status = 'waiting'
       return
     }
-    const anchor = this.requirePoint(runtime.anchorPointId)
-    const length = this.routeCache.getRouteLength(
-      this.navigation,
+    const length = this.routeLengthForAnchor(
+      runtime,
       occurrence.destinationPointId,
-      anchor.position,
+      runtime.anchorPointId,
     )
     if (length === null) {
       runtime.status = 'unreachable'
@@ -571,7 +621,53 @@ export class ScheduleRoomController {
     if (!occurrence) {
       throw new RangeError(`Запись ${occurrenceIndex} отсутствует в плане группы`)
     }
-    const pathLengthM = runtime.plan.legLengths[occurrenceIndex] ?? null
+    const plan = runtime.plan
+    let pathLengthM: number | null
+    const plannedSourcePointId =
+      occurrenceIndex === 0
+        ? this.bindingStartPointIds.get(runtime.agent.groupId) ?? runtime.agent.startPointId
+        : plan.occurrences[occurrenceIndex - 1]!.destinationPointId
+    const useStartupAnchor =
+      runtime.phase === 'on-map' &&
+      runtime.startupAnchorOverride &&
+      runtime.anchorPointId !== plannedSourcePointId
+    const sourcePointId = useStartupAnchor
+      ? runtime.anchorPointId
+      : plannedSourcePointId
+    const isStartupBoundary =
+      useStartupAnchor &&
+      occurrenceIndex > 0 &&
+      nowMs === plan.occurrences[occurrenceIndex - 1]!.startMs
+    if (isStartupBoundary) {
+      pathLengthM = this.startupDirectRouteLength(
+        runtime,
+        occurrence.destinationPointId,
+        sourcePointId,
+      )
+      if (pathLengthM === null) {
+        pathLengthM = this.routeLengthForAnchor(
+          runtime,
+          occurrence.destinationPointId,
+          sourcePointId,
+        )
+      }
+    } else if (
+      runtime.departureCacheValid &&
+      runtime.departureCacheOccurrenceIndex === occurrenceIndex &&
+      runtime.departureCacheSourcePointId === sourcePointId
+    ) {
+      pathLengthM = runtime.departureCacheLengthM
+    } else {
+      pathLengthM = this.routeLengthForAnchor(
+        runtime,
+        occurrence.destinationPointId,
+        sourcePointId,
+      )
+      runtime.departureCacheValid = true
+      runtime.departureCacheOccurrenceIndex = occurrenceIndex
+      runtime.departureCacheSourcePointId = sourcePointId
+      runtime.departureCacheLengthM = pathLengthM
+    }
     const travelSeconds =
       pathLengthM === null
         ? 0
@@ -598,7 +694,103 @@ export class ScheduleRoomController {
     )
   }
 
-  private recomputeLegLengths(groupId: string): void {
+  private routeLengthForAnchor(
+    runtime: AgentRuntime,
+    destinationPointId: string,
+    anchorPointId: string,
+  ): number | null {
+    const key = `${runtime.agent.radiusM}\u0000${anchorPointId}\u0000${destinationPointId}`
+    const plan = runtime.plan
+    if (plan.anchorLengths.has(key)) {
+      return plan.anchorLengths.get(key) ?? null
+    }
+    const anchor = this.requirePoint(anchorPointId)
+    const length = this.getAgentRouteLength(
+      runtime.agent.radiusM,
+      destinationPointId,
+      anchor.position,
+    )
+    plan.anchorLengths.set(key, length)
+    return length
+  }
+
+  /**
+   * Длина маршрута для фактического радиуса агента поверх общего поля
+   * максимального радиуса. Если общий маршрут недоступен, индивидуальный
+   * поиск не запускается. Для агента с общим радиусом используется общий кэш.
+   */
+  private getAgentRouteLength(
+    agentRadiusM: number,
+    destinationPointId: string,
+    anchorPosition: Vec2,
+  ): number | null {
+    const maxRadiusM = this.navigation.maxRadiusM
+    if (maxRadiusM === undefined) {
+      return this.routeCache.getRouteLength(
+        this.navigation,
+        destinationPointId,
+        anchorPosition,
+        agentRadiusM,
+      )
+    }
+    if (agentRadiusM >= maxRadiusM - 1e-9) {
+      return this.routeCache.getRouteLength(
+        this.navigation,
+        destinationPointId,
+        anchorPosition,
+      )
+    }
+    const common = this.routeCache.getRouteLength(
+      this.navigation,
+      destinationPointId,
+      anchorPosition,
+    )
+    if (common === null) return null
+    return this.routeCache.getRouteLength(
+      this.navigation,
+      destinationPointId,
+      anchorPosition,
+      agentRadiusM,
+    )
+  }
+
+  /**
+   * Для старта ровно на границе записи, когда агент ещё ни разу не был в
+   * предыдущей комнате, путь к следующей цели считается от точки привязки.
+   * Если диск максимального радиуса проходит прямо, длина равна евклидовой
+   * и не расходует запрос навигационного маршрута.
+   */
+  private startupDirectRouteLength(
+    runtime: AgentRuntime,
+    destinationPointId: string,
+    anchorPointId: string,
+  ): number | null {
+    const maxRadiusM = this.navigation.maxRadiusM
+    if (maxRadiusM === undefined) return null
+    const plan = runtime.plan
+    const key = `${runtime.agent.radiusM}\u0000${anchorPointId}\u0000${destinationPointId}`
+    if (plan.startupDirectLengths.has(key)) {
+      return plan.startupDirectLengths.get(key) ?? null
+    }
+    const anchor = this.requirePoint(anchorPointId)
+    const destination = this.requirePoint(destinationPointId)
+    const point = { x: destination.position.x, y: destination.position.y }
+    let length: number | null = null
+    if (
+      checkPosition(this.map, point, maxRadiusM).allowed &&
+      checkPath(this.map, anchor.position, point, maxRadiusM).allowed
+    ) {
+      length = Math.hypot(
+        destination.position.x - anchor.position.x,
+        destination.position.y - anchor.position.y,
+      )
+    }
+    plan.startupDirectLengths.set(key, length)
+    return length
+  }
+
+  /** Прогревает общий кэш длин между последовательными точками плана. */
+  private warmPlannedRouteLengths(groupId: string): void {
     const plan = this.groupPlans.get(groupId)
     if (!plan) return
     const startPointId = this.bindingStartPointIds.get(groupId)
@@ -608,21 +800,16 @@ export class ScheduleRoomController {
       const occurrence = plan.occurrences[index]!
       const sourcePointId =
         index === 0 ? startPointId : plan.occurrences[index - 1]!.destinationPointId
-      const source = this.requirePoint(sourcePointId)
       const destinationId = occurrence.destinationPointId
       const pairKey = `${sourcePointId}\u0000${destinationId}`
-      let length: number | null
-      if (pairLengths.has(pairKey)) {
-        length = pairLengths.get(pairKey) ?? null
-      } else {
-        length = this.routeCache.getRouteLength(
-          this.navigation,
-          destinationId,
-          source.position,
-        )
-        pairLengths.set(pairKey, length)
-      }
-      plan.legLengths[index] = length
+      if (pairLengths.has(pairKey)) continue
+      const source = this.requirePoint(sourcePointId)
+      const length = this.routeCache.getRouteLength(
+        this.navigation,
+        destinationId,
+        source.position,
+      )
+      pairLengths.set(pairKey, length)
     }
   }
 

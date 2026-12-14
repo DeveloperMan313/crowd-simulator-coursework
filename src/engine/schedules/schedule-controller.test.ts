@@ -264,9 +264,9 @@ describe('ScheduleRoomController: раннее отправление 10:50 и �
     stub: ReturnType<typeof makeStubNavigation>
   } {
     const map = makeMap([
-      { id: 'start', x: 0, y: 0 },
-      { id: 'room-a', x: 10, y: 0, throughput: throughputA },
-      { id: 'room-b', x: 20, y: 0, throughput: 1000 },
+      { id: 'start', x: 0, y: 10 },
+      { id: 'room-a', x: 10, y: 10, throughput: throughputA },
+      { id: 'room-b', x: 20, y: 10, throughput: 1000 },
     ])
     const schedule = makeSchedule({
       start: '2026-05-01T09:00',
@@ -276,11 +276,9 @@ describe('ScheduleRoomController: раннее отправление 10:50 и �
         makeRecord('r-b', '11:00', '12:00', 'room-b'),
       ],
     })
-    const stub = makeStubNavigation((goalPointId, startPosition) => {
+    const stub = makeStubNavigation((goalPointId) => {
       if (goalPointId === 'room-a') return 10
-      if (goalPointId === 'room-b') {
-        return startPosition.x === 10 ? 500 : 600
-      }
+      if (goalPointId === 'room-b') return 500
       return null
     })
     return { map, schedule, groups: [makeGroup()], stub }
@@ -296,7 +294,7 @@ describe('ScheduleRoomController: раннее отправление 10:50 и �
       waitEstimator: () => 0,
       period: { start: '2026-05-01T10:00', end: '2026-05-01T12:30' },
     })
-    const outsidePositions = positionsAt([{ x: 0, y: 0 }])
+    const outsidePositions = positionsAt([{ x: 0, y: 10 }])
     expect(outside.getInitialPhysicsState().goalPointIds).toEqual(['room-a'])
     expect(
       outside.advanceAt(
@@ -330,8 +328,8 @@ describe('ScheduleRoomController: раннее отправление 10:50 и �
       waitEstimator: () => 0,
     })
     const positions = positionsAt([
-      { x: 10, y: 0 },
-      { x: 10, y: 0 },
+      { x: 10, y: 10 },
+      { x: 10, y: 10 },
     ])
     const entered0 = inside.advanceAt(
       localTime('09:00'),
@@ -478,6 +476,71 @@ describe('ScheduleRoomController: раннее отправление 10:50 и �
 })
 
 describe('ScheduleRoomController: старт внутри интервала', () => {
+  it('считает порог следующей цели от фактической стартовой точки, а не от непосещённой комнаты', () => {
+    const map = makeMap(
+      [
+        { id: 'start', x: 1, y: 2 },
+        { id: 'room-a', x: 55, y: 2 },
+        { id: 'room-b', x: 61, y: 2 },
+      ],
+      { x: 0, y: 0, width: 65, height: 8 },
+    )
+    const group = makeGroup({ speeds: [0.12] })
+    const schedule = makeSchedule({
+      start: '2026-05-01T10:50',
+      end: '2026-05-01T12:00',
+      records: [
+        makeRecord('r-a', '10:00', '11:00', 'room-a'),
+        makeRecord('r-b', '11:00', '11:50', 'room-b'),
+      ],
+    })
+    const navigation = prepareNavigation({
+      map,
+      activeParticipants: group.members,
+      goalPointIds: ['room-a', 'room-b'],
+    })
+    expect(
+      navigation.getRouteLength('room-b', { x: 1, y: 2 }),
+    ).toBeCloseTo(60, 6)
+    expect(
+      navigation.getRouteLength('room-b', { x: 55, y: 2 }),
+    ).toBeCloseTo(6, 6)
+    const controller = new ScheduleRoomController({
+      map,
+      schedule,
+      groups: [group],
+      navigation,
+    })
+    const initial = controller.getInitialPhysicsState()
+    expect(Array.from(initial.x)).toEqual([1])
+    expect(Array.from(initial.y)).toEqual([2])
+    expect(initial.goalPointIds).toEqual(['room-b'])
+  })
+
+  it('запускает ночную запись на дате 0000-01-01 через локальный календарь', () => {
+    const map = makeMap([
+      { id: 'start', x: 2, y: 2 },
+      { id: 'room-a', x: 5, y: 2 },
+    ])
+    const schedule = makeSchedule({
+      start: '0000-01-01T00:00',
+      end: '0000-01-02T00:30',
+      records: [
+        makeRecord('night', '23:30', '01:00', 'room-a', '0000-01-01'),
+      ],
+    })
+    const stub = makeStubNavigation(() => 10)
+    expect(
+      () =>
+        new ScheduleRoomController({
+          map,
+          schedule,
+          groups: [makeGroup()],
+          navigation: stub.navigation,
+        }),
+    ).not.toThrow()
+  })
+
   it('запрашивает текущую цель, а ровно в момент следующего отправления — следующую', () => {
     const map = makeMap([
       { id: 'start', x: 0, y: 0 },
@@ -489,11 +552,9 @@ describe('ScheduleRoomController: старт внутри интервала', (
       makeRecord('r-b', '11:00', '12:00', 'room-b'),
     ]
     const navFor = () =>
-      makeStubNavigation((goalPointId, startPosition) => {
+      makeStubNavigation((goalPointId) => {
         if (goalPointId === 'room-a') return 10
-        if (goalPointId === 'room-b') {
-          return startPosition.x === 10 ? 500 : 600
-        }
+        if (goalPointId === 'room-b') return 500
         return null
       })
     const controllerAt = (start: string) =>
@@ -577,6 +638,128 @@ describe('ScheduleRoomController: недостижимые цели', () => {
     expect(stub.calls[0]).toEqual({ goalPointId: 'room-a', x: 0, y: 0 })
     controller.resetUnreachableCounter()
     expect(controller.unreachableAgentCount).toBe(0)
+  })
+
+  it('учитывает фактический радиус и отказ agent_too_small_for_common_approach без роста запросов', () => {
+    const map = makeMap([
+      { id: 'start', x: 5, y: 3 },
+      { id: 'room-a', x: 0.08, y: 3 },
+    ])
+    const group = makeGroup({ speeds: [1, 1], radii: [0.2, 0.6] })
+    const schedule = makeSchedule({
+      start: '2026-05-01T10:00',
+      end: '2026-05-01T11:00',
+      count: 2,
+      records: [makeRecord('r-a', '10:00', '11:00', 'room-a')],
+    })
+    const navigation = prepareNavigation({
+      map,
+      activeParticipants: group.members,
+      goalPointIds: ['room-a'],
+    })
+    expect(
+      navigation.sampleDirection('room-a', { x: 5, y: 3 }, 0.6).status,
+    ).toBe('ok')
+    expect(
+      navigation.sampleDirection('room-a', { x: 5, y: 3 }, 0.2).reason,
+    ).toBe('agent_too_small_for_common_approach')
+    const calls: Array<{ id: string; radius: number | undefined }> = []
+    const wrapped: ScheduleNavigationSource = {
+      maxRadiusM: navigation.maxRadiusM,
+      cellSizeM: navigation.cellSizeM,
+      getRouteLength(id, from, radius) {
+        calls.push({ id, radius })
+        return navigation.getRouteLength(id, from, radius)
+      },
+    }
+    const controller = new ScheduleRoomController({
+      map,
+      schedule,
+      groups: [group],
+      navigation: wrapped,
+    })
+    expect(controller.getAgentState(0).status).toBe('unreachable')
+    expect(controller.getAgentState(1).status).toBe('moving')
+    expect(controller.unreachableAgentCount).toBe(1)
+    expect(controller.unreachableAgentIds).toEqual([0])
+    const callsAfterStart = calls.length
+    const positions = positionsAt([
+      { x: 5, y: 3 },
+      { x: 5, y: 3 },
+    ])
+    for (let tick = 0; tick < 10; tick += 1) {
+      controller.advanceAt(localTime('10:00', tick), positions)
+    }
+    expect(controller.getAgentState(0).status).toBe('unreachable')
+    expect(controller.unreachableAgentCount).toBe(1)
+    expect(calls.length).toBe(callsAfterStart)
+    expect(calls.some((call) => call.radius === 0.2)).toBe(true)
+  })
+
+  it('снимает устаревшую заявку входа, сохраняет агента на карте и принимает его при повторном подходе', () => {
+    const map = makeMap([
+      { id: 'start', x: 1, y: 2 },
+      { id: 'room-a', x: 5, y: 2, capacity: 2, throughput: 2 },
+    ])
+    const schedule = makeSchedule({
+      start: '2026-05-01T10:00',
+      end: '2026-05-01T11:00',
+      count: 3,
+      records: [makeRecord('r-a', '10:00', '11:00', 'room-a')],
+    })
+    const stub = makeStubNavigation(() => 10)
+    const controller = new ScheduleRoomController({
+      map,
+      schedule,
+      groups: [makeGroup({ speeds: [1, 1, 1] })],
+      navigation: stub.navigation,
+      waitEstimator: () => 0,
+    })
+    const initialPositions = positionsAt([
+      { x: 4.75, y: 2 },
+      { x: 5.25, y: 2 },
+      { x: 4, y: 2 },
+    ])
+    const first = controller.advanceAt(localTime('10:00'), initialPositions)
+    expect(first.events.map((event) => [event.kind, event.agentIndex])).toEqual([
+      ['entry', 0],
+    ])
+    expect(controller.rooms.getQueuedEntryAgentIds('room-a')).toEqual([1])
+
+    const displaced = positionsAt([
+      { x: 4.75, y: 2 },
+      { x: 5.8, y: 2 },
+      { x: 4.75, y: 2 },
+    ])
+    const busy = controller.advanceAt(localTime('10:00', 0.4), displaced)
+    expect(busy.events).toEqual([])
+    expect(controller.rooms.getQueuedEntryAgentIds('room-a')).toEqual([2])
+
+    const release = controller.advanceAt(localTime('10:00', 0.5), displaced)
+    expect(release.events.map((event) => [event.kind, event.agentIndex])).toEqual([
+      ['entry', 2],
+    ])
+    expect(Array.from(release.activeMask)).toEqual([0, 1, 0])
+    expect(controller.getAgentState(1).phase).toBe('on-map')
+    expect(controller.rooms.getOccupancy('room-a')).toBe(2)
+    expect(controller.rooms.getQueuedEntryAgentIds('room-a')).toEqual([])
+
+    expect(controller.rooms.requestExit(0, localTime('10:00', 1))).toBe('queued')
+    const approached = positionsAt([
+      { x: 4.75, y: 2 },
+      { x: 4.75, y: 2 },
+      { x: 4.75, y: 2 },
+    ])
+    const exitTick = controller.advanceAt(localTime('10:00', 1), approached)
+    expect(exitTick.events.map((event) => [event.kind, event.agentIndex])).toEqual([
+      ['exit', 0],
+    ])
+    const reentered = controller.advanceAt(localTime('10:00', 1.5), approached)
+    expect(reentered.events.map((event) => [event.kind, event.agentIndex])).toEqual([
+      ['entry', 1],
+    ])
+    expect(Array.from(reentered.activeMask)).toEqual([1, 0, 0])
+    expect(controller.rooms.getOccupancy('room-a')).toBe(2)
   })
 
   it('общее поле максимального радиуса делает недоступными и малых агентов', () => {
