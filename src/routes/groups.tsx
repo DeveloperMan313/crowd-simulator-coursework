@@ -2,17 +2,23 @@ import { createFileRoute } from '@tanstack/react-router'
 import {
   GroupDialogs,
   GroupEditorPanel,
+  GroupRouteGuard,
   GroupWorkspace,
   useGroupDocuments,
+  type GroupDocumentsController,
 } from '@/features/group-editor'
 
 export const Route = createFileRoute('/groups')({
-  component: GroupsPage,
+  component: GroupsRoutePage,
 })
 
-export function GroupsPage() {
-  const documents = useGroupDocuments()
-
+function GroupsPageView({
+  documents,
+  withRouteGuard,
+}: {
+  documents: GroupDocumentsController
+  withRouteGuard: boolean
+}) {
   return (
     <div className="flex h-[calc(100dvh-3.5625rem)] min-h-[32rem] w-full flex-col md:flex-row">
       <GroupEditorPanel documents={documents} />
@@ -22,6 +28,17 @@ export function GroupsPage() {
       </main>
 
       <GroupDialogs documents={documents} />
+      {withRouteGuard && <GroupRouteGuard documents={documents} />}
     </div>
   )
+}
+
+function GroupsRoutePage() {
+  const documents = useGroupDocuments()
+  return <GroupsPageView documents={documents} withRouteGuard />
+}
+
+export function GroupsPage() {
+  const documents = useGroupDocuments()
+  return <GroupsPageView documents={documents} withRouteGuard={false} />
 }
