@@ -980,7 +980,7 @@ export class SimulationWorkerRuntime {
       'requestAnalytics',
     )
     if (!run) return
-    if (run.status !== 'paused') {
+    if (run.status !== 'paused' && run.status !== 'completed') {
       this.emitCommandResult(
         run.runId,
         requestId,
@@ -988,7 +988,7 @@ export class SimulationWorkerRuntime {
         false,
         run.status,
         'NOT_PAUSED',
-        'Сводки аналитики доступны на паузе',
+        'Сводки аналитики доступны на паузе или после завершения',
       )
       return
     }
@@ -1015,7 +1015,7 @@ export class SimulationWorkerRuntime {
       'requestAnalyticsReport',
     )
     if (!run) return
-    if (run.status !== 'paused') {
+    if (run.status !== 'paused' && run.status !== 'completed') {
       this.emitCommandResult(
         run.runId,
         requestId,
@@ -1023,7 +1023,7 @@ export class SimulationWorkerRuntime {
         false,
         run.status,
         'NOT_PAUSED',
-        'Отчёт аналитики доступен на паузе',
+        'Отчёт аналитики доступен на паузе или после завершения',
       )
       return
     }
@@ -1308,6 +1308,7 @@ export class SimulationWorkerRuntime {
         run.lastTickAt = this.timer.now()
         this.startRecordingFinalization(run)
         this.requestSnapshot(run, true)
+        this.emitZoneAnalytics(run)
         return
       }
       // setTimeout(0) уступает event loop между порциями: пауза, сброс и
@@ -1357,6 +1358,7 @@ export class SimulationWorkerRuntime {
         run.accumulatorSeconds = 0
         this.startRecordingFinalization(run)
         this.requestSnapshot(run, true)
+        this.emitZoneAnalytics(run)
         return
       }
       const due = run.accumulatorSeconds + 1e-12 >= dt

@@ -690,20 +690,42 @@ export class SimulationController {
       return
     }
     this.lastSnapshotSequence = message.sequence
-    const analytics =
+    const currentAnalytics =
       this.state.analytics && this.state.analytics.runId === message.runId
-        ? {
-            ...this.state.analytics,
-            status: message.status,
-            modelTimeMs: message.modelTimeMs,
-          }
-        : this.state.analytics
+        ? this.state.analytics
+        : null
+    const analytics =
+      currentAnalytics === null
+        ? this.state.analytics
+        : message.modelTimeMs !== currentAnalytics.modelTimeMs ||
+            (message.status === 'completed' &&
+              currentAnalytics.status !== 'completed')
+          ? {
+              ...currentAnalytics,
+              status: message.status,
+              modelTimeMs: message.modelTimeMs,
+              // Старые агрегаты с паузы/предыдущего шага нельзя показывать
+              // как итоговые; достоверную сводку заменит zoneAnalytics.
+              summaries: [],
+            }
+          : {
+              ...currentAnalytics,
+              status: message.status,
+            }
+    const analyticsReport =
+      this.state.analyticsReport &&
+      this.state.analyticsReport.runId === message.runId &&
+      this.state.analyticsReport.status === message.status &&
+      this.state.analyticsReport.modelTimeMs === message.modelTimeMs
+        ? this.state.analyticsReport
+        : null
     this.state = {
       ...this.state,
       status: message.status,
       speed: message.speed,
       lastSnapshot: message,
       analytics,
+      analyticsReport,
     }
     this.ackSnapshot(message.runId, message.sequence)
     this.emit({ type: 'snapshot', message })
@@ -925,6 +947,11 @@ export class SimulationController {
       analytics: this.state.analytics
         ? { ...this.state.analytics, status }
         : this.state.analytics,
+      analyticsReport:
+        this.state.analyticsReport &&
+        this.state.analyticsReport.status === status
+          ? this.state.analyticsReport
+          : null,
     }
   }
 

@@ -402,7 +402,7 @@ describe('зоны аналитики в Worker и контроллере', () =
     const relaunched = await controller.launch(
       movingAnalyticsInput(
         [analyticsZone('fresh', { x: 1, y: 1, width: 1, height: 1 })],
-        false,
+        true,
       ),
     )
     expect(relaunched.ok).toBe(true)
@@ -413,6 +413,99 @@ describe('зоны аналитики в Worker и контроллере', () =
     ])
     expect(controller.getAnalyticsSummaries()[0]?.observedDurationS).toBe(0)
     controller.dispose()
+  })
+
+  it('публикует итоговую аналитику и отдаёт отчёт после завершения в обоих режимах', async () => {
+    const zones = [
+      analyticsZone('left', { x: 0.75, y: 1, width: 0.5, height: 2 }),
+      analyticsZone('right', { x: 1.25, y: 1, width: 0.5, height: 2 }),
+      analyticsZone('visit', { x: 1.25, y: 1, width: 0.5, height: 2 }),
+      analyticsZone('broad', { x: 0, y: 0, width: 12, height: 8 }),
+    ]
+    const run = async (renderEnabled: boolean) => {
+      const worker = new ManualWorkerBridge({
+        maxInFlightSnapshots: 100,
+        snapshotIntervalMs: 0,
+      })
+      const controller = new SimulationController({ worker })
+      const launched = await controller.launch(
+        movingAnalyticsInput(zones, renderEnabled),
+      )
+      expect(launched.ok).toBe(true)
+      if (!launched.ok) return null
+      worker.timer.advance(0)
+      if (renderEnabled) {
+        const speed = await controller.setSpeed(60)
+        expect(speed.ok).toBe(true)
+        worker.timer.advance(1200)
+      } else {
+        worker.timer.advance(0)
+      }
+      expect(controller.status).toBe('completed')
+      const finalSummariesMessages = worker.received.filter(
+        (message) =>
+          message.kind === 'zoneAnalytics' &&
+          message.status === 'completed',
+      )
+      expect(finalSummariesMessages.length).toBeGreaterThanOrEqual(1)
+      expect(controller.getState().analytics?.status).toBe('completed')
+      const visitSummary = controller
+        .getAnalyticsSummaries()
+        .find((summary) => summary.config.id === 'visit')
+      expect(visitSummary?.metrics).toMatchObject({
+        entrances: 1,
+        exits: 1,
+        completedVisits: 1,
+        completedVisitDurationsS: [0.5],
+      })
+
+      const deniedEdit = await controller.upsertZone({
+        ...zones[0]!,
+        name: 'Запрещено после завершения',
+      })
+      expect(deniedEdit).toMatchObject({
+        ok: false,
+        code: 'NOT_PAUSED',
+        status: 'completed',
+      })
+      const deniedDelete = await controller.deleteZone('left')
+      expect(deniedDelete).toMatchObject({
+        ok: false,
+        code: 'NOT_PAUSED',
+        status: 'completed',
+      })
+
+      const summariesRequest = await controller.requestAnalytics()
+      expect(summariesRequest).toMatchObject({
+        ok: true,
+        status: 'completed',
+      })
+      const report = await controller.getAnalyticsReport({
+        id: 'final-report',
+        name: 'Итоговая аналитика',
+      })
+      expect(report.ok).toBe(true)
+      controller.dispose()
+      if (!report.ok) return null
+      expect(() => AnalyticsSchema.parse(report.report)).not.toThrow()
+      const parsed = parseExchangeDocument(report.json)
+      expect(parsed.ok).toBe(true)
+      if (parsed.ok) {
+        expect(parsed.document.kind).toBe('analytics')
+      }
+      expect(report.report.zones).toHaveLength(zones.length)
+      return {
+        report: report.report,
+        json: report.json,
+      }
+    }
+
+    const visual = await run(true)
+    const headless = await run(false)
+    expect(visual).not.toBeNull()
+    expect(headless).not.toBeNull()
+    expect(headless?.report).toEqual(visual?.report)
+    expect(headless?.json).toBe(visual?.json)
   })
 
   it('даёт одинаковый отчёт с рендером и без него на одном шаге паузы', async () => {
@@ -484,5 +577,141 @@ describe('зоны аналитики в Worker и контроллере', () =
       expect(rendered.report.report).toEqual(headless.report.report)
       expect(rendered.report.json).toBe(headless.report.json)
     }
+  })
+
+  it('не публикует сводку с паузы как итоговую и учитывает вторую зону после продолжения', async () => {
+    const zones = [
+      analyticsZone('start-zone', {
+        x: 0.5,
+        y: 1,
+        width: 1.5,
+        height: 2,
+      }),
+      analyticsZone('far-zone', { x: 3, y: 1, width: 0.5, height: 2 }),
+    ]
+    let controller: SimulationController | null = null
+    let pausePromise:
+      | ReturnType<SimulationController['pause']>
+      | undefined
+    let paused = false
+    const worker = new ManualWorkerBridge(
+      { maxInFlightSnapshots: 100, snapshotIntervalMs: 0 },
+      {
+        onStep(observation) {
+          if (
+            observation.completedSteps === 1 &&
+            !paused &&
+            controller !== null
+          ) {
+            paused = true
+            pausePromise = controller.pause()
+          }
+        },
+      },
+    )
+    controller = new SimulationController({ worker })
+    const launched = await controller.launch(
+      movingAnalyticsInput(zones, false),
+    )
+    expect(launched.ok).toBe(true)
+    worker.timer.advance(0)
+    expect(pausePromise).toBeDefined()
+    await pausePromise
+    expect(controller.status).toBe('paused')
+    expect(controller.getState().lastSnapshot?.step).toBe(1)
+    const pausedSummaries = new Map(
+      controller
+        .getAnalyticsSummaries()
+        .map((summary) => [summary.config.id, summary]),
+    )
+    expect(pausedSummaries.get('start-zone')?.observedDurationS).toBe(0.5)
+    expect(pausedSummaries.get('far-zone')?.observedDurationS).toBe(0.5)
+    expect(pausedSummaries.get('far-zone')?.metrics.entrances).toBe(0)
+    expect(pausedSummaries.get('far-zone')?.metrics.peakDensity).toBe(0)
+    const pausedReport = await controller.getAnalyticsReport({
+      id: 'pause-report',
+      name: 'Сводка на паузе',
+    })
+    expect(pausedReport.ok).toBe(true)
+    if (!pausedReport.ok) return
+    expect(pausedReport.report.zones[1]?.metrics.entrances).toBe(0)
+
+    let completedSnapshotState: {
+      readonly analyticsStatus: string | undefined
+      readonly summariesCount: number
+      readonly report: unknown
+    } | null = null
+    const unsubscribe = controller.subscribe((event) => {
+      if (
+        event.type === 'snapshot' &&
+        event.message.status === 'completed' &&
+        completedSnapshotState === null
+      ) {
+        const analytics = controller!.getState().analytics
+        completedSnapshotState = {
+          analyticsStatus: analytics?.status,
+          summariesCount: analytics?.summaries.length ?? -1,
+          report: controller!.getState().analyticsReport,
+        }
+      }
+    })
+
+    const resumed = await controller.resume()
+    expect(resumed).toMatchObject({ ok: true, status: 'running' })
+    worker.timer.advance(0)
+    expect(controller.status).toBe('completed')
+    expect(completedSnapshotState).not.toBeNull()
+    // Снимок завершения не превращает старую сводку с паузы в итоговую.
+    expect(completedSnapshotState).toEqual({
+      analyticsStatus: 'completed',
+      summariesCount: 0,
+      report: null,
+    })
+
+    const finalAnalytics = controller.getState().analytics!
+    expect(finalAnalytics.status).toBe('completed')
+    expect(finalAnalytics.modelTimeMs).toBe(
+      tryParseLocalDateTime(ZONE_PERIOD.end),
+    )
+    const finalSummaries = new Map(
+      finalAnalytics.summaries.map((summary) => [
+        summary.config.id,
+        summary,
+      ]),
+    )
+    expect(finalSummaries.get('far-zone')?.metrics).toMatchObject({
+      entrances: 1,
+      exits: 1,
+      completedVisits: 1,
+      completedVisitDurationsS: [0.5],
+    })
+    expect(finalSummaries.get('far-zone')?.observedDurationS).toBeGreaterThan(
+      0,
+    )
+    const summariesRequest = await controller.requestAnalytics()
+    expect(summariesRequest).toMatchObject({
+      ok: true,
+      status: 'completed',
+    })
+    const finalReport = await controller.getAnalyticsReport({
+      id: 'final-report',
+      name: 'Итоговая сводка',
+    })
+    expect(finalReport.ok).toBe(true)
+    if (!finalReport.ok) return
+    expect(finalReport.report.zones[1]?.metrics).toEqual(
+      finalSummaries.get('far-zone')?.metrics,
+    )
+    const parsed = parseExchangeDocument(finalReport.json)
+    expect(parsed.ok).toBe(true)
+    if (parsed.ok && parsed.document.kind === 'analytics') {
+      expect(parsed.document.data.zones[1]?.metrics).toEqual(
+        finalSummaries.get('far-zone')?.metrics,
+      )
+    }
+    // Отчёт с паузы остаётся отдельным валидным снимком прежнего времени.
+    expect(pausedReport.report.zones[1]?.metrics.entrances).toBe(0)
+    unsubscribe()
+    controller.dispose()
   })
 })
