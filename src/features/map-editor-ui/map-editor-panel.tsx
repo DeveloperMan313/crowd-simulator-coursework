@@ -367,6 +367,7 @@ export function MapEditorPanel({ editor, documents, inactive = false }: MapEdito
               type="button"
               size="xs"
               variant="outline"
+              data-testid="map-import-button"
               onClick={() => fileInputRef.current?.click()}
               disabled={documents.busy}
             >
@@ -428,6 +429,7 @@ export function MapEditorPanel({ editor, documents, inactive = false }: MapEdito
               type="button"
               size="xs"
               variant="secondary"
+              data-testid="map-open-button"
               onClick={handleOpenStored}
               disabled={!effectiveStoredId || documents.busy}
             >
@@ -469,7 +471,13 @@ export function MapEditorPanel({ editor, documents, inactive = false }: MapEdito
                 />
               </Field>
             </div>
-            <Button type="submit" size="xs" variant="secondary" disabled={documents.busy}>
+            <Button
+              type="submit"
+              size="xs"
+              variant="secondary"
+              data-testid="map-create-button"
+              disabled={documents.busy}
+            >
               Создать карту
             </Button>
           </form>

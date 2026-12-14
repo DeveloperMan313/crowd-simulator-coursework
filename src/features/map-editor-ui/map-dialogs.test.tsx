@@ -109,3 +109,34 @@ describe('диалог конфликта импорта', () => {
     trigger.remove()
   })
 })
+
+describe('запасной возврат фокуса конфликта импорта', () => {
+  it('возвращает фокус на кнопку импорта, даже если она временно недоступна', async () => {
+    const trigger = document.createElement('button')
+    trigger.dataset.testid = 'map-import-button'
+    trigger.textContent = 'Импорт JSON'
+    trigger.disabled = true
+    document.body.appendChild(trigger)
+    const resolve = vi.fn(async () => {})
+    const openDocs = {
+      ...(stubDocuments(conflictOf(makeMap({ omitPointIds: ['point-room'] }), makeMap())) as object),
+      resolveImportConflict: resolve,
+    } as unknown as MapDocumentsController
+    const { rerender } = render(<MapDialogs documents={openDocs} />)
+    const dialog = await screen.findByTestId('import-conflict-dialog')
+    await waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true))
+    fireEvent.keyDown(document.activeElement ?? dialog, { key: 'Escape' })
+    await waitFor(() => expect(resolve).toHaveBeenCalledWith('cancel'))
+    rerender(
+      <MapDialogs
+        documents={{
+          ...(stubDocuments(null) as object),
+          resolveImportConflict: resolve,
+        } as unknown as MapDocumentsController}
+      />,
+    )
+    trigger.disabled = false
+    await waitFor(() => expect(document.activeElement).toBe(trigger))
+    trigger.remove()
+  })
+})

@@ -10,6 +10,8 @@ interface ModalDialogProps {
   testId: string
   children: ReactNode
   className?: string
+  /** Запасной доступный элемент фокуса, если исходный инициатор потерян/недоступен. */
+  fallbackFocusSelector?: string
 }
 
 /**
@@ -24,21 +26,48 @@ export function ModalDialog({
   testId,
   children,
   className,
+  fallbackFocusSelector,
 }: ModalDialogProps) {
   const previousFocusRef = useRef<HTMLElement | null>(null)
 
   const capturePreviousFocus = (): void => {
     const active = document.activeElement
-    previousFocusRef.current = active instanceof HTMLElement ? active : null
+    previousFocusRef.current =
+      active instanceof HTMLElement &&
+      active !== document.body &&
+      active !== document.documentElement
+        ? active
+        : null
   }
 
   const restorePreviousFocus = (event: Event): void => {
     event.preventDefault()
-    const target = previousFocusRef.current
+    const candidates: HTMLElement[] = []
+    const previous = previousFocusRef.current
     previousFocusRef.current = null
-    if (target && target.isConnected) {
-      target.focus({ preventScroll: true })
+    if (previous) candidates.push(previous)
+    if (fallbackFocusSelector) {
+      const fallback = document.querySelector(fallbackFocusSelector)
+      if (fallback instanceof HTMLElement) candidates.push(fallback)
     }
+    let attempts = 0
+    const tryRestore = (): void => {
+      for (const candidate of candidates) {
+        if (
+          candidate.isConnected &&
+          !candidate.matches(':disabled') &&
+          !candidate.closest('[inert]')
+        ) {
+          candidate.focus({ preventScroll: true })
+          if (document.activeElement === candidate) return
+        }
+      }
+      attempts += 1
+      if (attempts <= 6) {
+        window.setTimeout(tryRestore, 0)
+      }
+    }
+    tryRestore()
   }
 
   return (

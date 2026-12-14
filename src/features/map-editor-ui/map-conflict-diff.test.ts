@@ -33,6 +33,19 @@ describe('различия версий при конфликте импорта
     expect(diff.differences.some((row) => row.key === 'map:points')).toBe(true)
   })
 
+  it('не теряет точность при малом отличии границ', () => {
+    const existing = makeMap({ id: 'precision' })
+    existing.bounds.width = 100.0004
+    const incoming = makeMap({ id: 'precision' })
+    const diff = buildMapConflictDiff(incoming, existing)
+    expect(diff.hasDifferences).toBe(true)
+    const bounds = diff.differences.find((row) => row.key === 'map:bounds')
+    expect(bounds?.status).toBe('changed')
+    expect(bounds?.incoming).toContain('100 × 100 м')
+    expect(bounds?.existing).toContain('100.0004 × 100 м')
+    expect(bounds?.existing).not.toBe(bounds?.incoming)
+  })
+
   it('описывает импорт при отсутствии сохранённой записи', () => {
     const incoming = makeMap({ id: 'fresh' })
     const diff = buildMapConflictDiff(incoming, null)

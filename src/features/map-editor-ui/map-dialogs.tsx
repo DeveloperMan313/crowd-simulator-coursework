@@ -187,6 +187,15 @@ export function MapDialogs({ documents }: MapDialogsProps) {
           pendingReplacement ? <p>{replacementDescription(pendingReplacement)}</p> : ''
         }
         testId="unsaved-dialog"
+        fallbackFocusSelector={
+          pendingReplacement?.kind === 'create'
+            ? '[data-testid="map-create-button"]'
+            : pendingReplacement?.kind === 'open'
+              ? '[data-testid="map-open-button"]'
+              : pendingReplacement?.kind === 'import'
+                ? '[data-testid="map-import-button"]'
+                : undefined
+        }
       >
         {pendingReplacement && (
           <>
@@ -226,6 +235,7 @@ export function MapDialogs({ documents }: MapDialogsProps) {
           pendingImport ? <p>{conflictReasonText(pendingImport.reason)}</p> : ''
         }
         testId="import-conflict-dialog"
+        fallbackFocusSelector='[data-testid="map-import-button"]'
       >
         {pendingImport && (
           <>

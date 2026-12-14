@@ -29,7 +29,10 @@ export interface MapConflictDiff {
 
 function formatNumber(value: number): string {
   if (!Number.isFinite(value)) return String(value)
-  return Number.isInteger(value) ? String(value) : String(Number(value.toFixed(3)))
+  if (Object.is(value, -0)) return '0'
+  // Точное представление важно для подтверждения показанного снимка:
+  // значения вроде 100 и 100.0004 должны различаться в диалоге.
+  return String(value)
 }
 
 function formatBounds(map: MapEntity): string {
