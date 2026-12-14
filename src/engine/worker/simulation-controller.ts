@@ -26,6 +26,7 @@ import {
   type LaunchRejectedMessage,
   type PreparedMessage,
   type PreparationProgressMessage,
+  type RecordingExportMessage,
   type SimulationCommandKind,
   type SnapshotMessage,
   type WorkerErrorMessage,
@@ -94,6 +95,24 @@ export type SimulationAnalyticsReportResult =
       readonly message?: string
     }
 
+export type SimulationRecordingExportResult =
+  | {
+      readonly ok: true
+      readonly status: SimulationRunStatus
+      readonly modelTimeMs: number
+      readonly bytes: ArrayBuffer
+      readonly finalized: boolean
+      readonly snapshotCount: number
+      readonly intervalSeconds: number
+    }
+  | {
+      readonly ok: false
+      readonly command: 'exportRecording'
+      readonly status: SimulationRunStatus
+      readonly code?: string
+      readonly message?: string
+    }
+
 export interface SimulationControllerState {
   readonly status: SimulationRunStatus
   readonly runId: string | null
@@ -110,6 +129,7 @@ export interface SimulationControllerState {
   readonly error: { readonly code: string; readonly message: string } | null
   readonly analytics: SimulationAnalyticsView | null
   readonly analyticsReport: SimulationAnalyticsReportView | null
+  readonly recordingIntervalSeconds: number | null
 }
 
 export type SimulationControllerEvent =
@@ -126,6 +146,10 @@ export type SimulationControllerEvent =
   | { readonly type: 'snapshot'; readonly message: SnapshotMessage }
   | { readonly type: 'zoneAnalytics'; readonly message: ZoneAnalyticsMessage }
   | { readonly type: 'analyticsReport'; readonly message: AnalyticsReportMessage }
+  | {
+      readonly type: 'recordingExport'
+      readonly message: RecordingExportMessage
+    }
   | {
       readonly type: 'commandResult'
       readonly result: SimulationCommandResult
@@ -157,6 +181,11 @@ interface PendingCommand {
 interface PendingAnalyticsReport {
   readonly runId: string
   resolve(result: SimulationAnalyticsReportResult): void
+}
+
+interface PendingRecordingExport {
+  readonly runId: string
+  resolve(result: SimulationRecordingExportResult): void
 }
 
 interface PendingLaunch {
@@ -193,6 +222,7 @@ const INITIAL_STATE: SimulationControllerState = Object.freeze({
   error: null,
   analytics: null,
   analyticsReport: null,
+  recordingIntervalSeconds: null,
 })
 
 /**
@@ -211,6 +241,10 @@ export class SimulationController {
   private readonly pendingAnalyticsReports = new Map<
     string,
     PendingAnalyticsReport
+  >()
+  private readonly pendingRecordingExports = new Map<
+    string,
+    PendingRecordingExport
   >()
   private pendingLaunch: PendingLaunch | null = null
   private runCounter = 0
@@ -443,6 +477,46 @@ export class SimulationController {
     return this.requestAnalyticsReport(meta)
   }
 
+  /** Экспортирует .crowdrec на паузе или после завершения через transferable. */
+  exportRecording(): Promise<SimulationRecordingExportResult> {
+    const runId = this.state.runId
+    if (this.disposed || !runId) {
+      return Promise.resolve({
+        ok: false,
+        command: 'exportRecording',
+        status: this.disposed ? 'failed' : this.state.status,
+        code: this.disposed ? 'DISPOSED' : 'NO_RUN',
+        message: 'Нет активного запуска',
+      })
+    }
+    const requestId = `cmd-${++this.requestCounter}`
+    return new Promise<SimulationRecordingExportResult>((resolve) => {
+      this.pendingRecordingExports.set(requestId, { runId, resolve })
+      try {
+        this.post({
+          protocolVersion: SIMULATION_PROTOCOL_VERSION,
+          kind: 'exportRecording',
+          runId,
+          requestId,
+        })
+      } catch (error) {
+        this.pendingRecordingExports.delete(requestId)
+        resolve({
+          ok: false,
+          command: 'exportRecording',
+          status: this.state.status,
+          code: 'WORKER_ERROR',
+          message: error instanceof Error ? error.message : String(error),
+        })
+      }
+    })
+  }
+
+  /** Явная команда UI для сохранения записи перед сбросом запуска. */
+  saveRecordingBeforeReset(): Promise<SimulationRecordingExportResult> {
+    return this.exportRecording()
+  }
+
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
@@ -530,6 +604,9 @@ export class SimulationController {
       case 'analyticsReport':
         this.handleAnalyticsReport(raw)
         return
+      case 'recordingExport':
+        this.handleRecordingExport(raw)
+        return
       case 'commandResult':
         this.handleCommandResult(raw)
         return
@@ -601,6 +678,7 @@ export class SimulationController {
       seed: message.seed,
       goalPointIds: message.goalPointIds,
       unreachableGoalIds: message.unreachableGoalIds,
+      recordingIntervalSeconds: message.recordingIntervalSeconds ?? null,
     }
     this.emit({ type: 'prepared', message })
   }
@@ -692,6 +770,34 @@ export class SimulationController {
     }
   }
 
+  private handleRecordingExport(message: RecordingExportMessage): void {
+    if (message.runId !== this.state.runId) return
+    const pending = message.requestId
+      ? this.pendingRecordingExports.get(message.requestId)
+      : undefined
+    if (message.requestId && pending) {
+      this.pendingRecordingExports.delete(message.requestId)
+      pending.resolve({
+        ok: true,
+        status: message.status,
+        modelTimeMs: message.modelTimeMs,
+        bytes: message.bytes,
+        finalized: message.finalized,
+        snapshotCount: message.snapshotCount,
+        intervalSeconds: message.intervalSeconds,
+      })
+      this.emit({
+        type: 'commandResult',
+        result: {
+          ok: true,
+          command: 'exportRecording',
+          status: message.status,
+        },
+      })
+    }
+    this.emit({ type: 'recordingExport', message })
+  }
+
   private handleCommandResult(message: CommandResultMessage): void {
     if (message.kind === 'commandResult' && message.command === 'launch') {
       const launch = this.pendingLaunch
@@ -726,6 +832,28 @@ export class SimulationController {
       }
     }
     if (message.requestId) {
+      const recordingPending = this.pendingRecordingExports.get(
+        message.requestId,
+      )
+      if (recordingPending) {
+        if (!message.ok) {
+          this.pendingRecordingExports.delete(message.requestId)
+          recordingPending.resolve({
+            ok: false,
+            command: 'exportRecording',
+            status: message.status,
+            ...(message.code !== undefined ? { code: message.code } : {}),
+            ...(message.message !== undefined
+              ? { message: message.message }
+              : {}),
+          })
+          this.emit({
+            type: 'commandResult',
+            result: this.toPublicResult(message),
+          })
+        }
+        return
+      }
       const reportPending = this.pendingAnalyticsReports.get(message.requestId)
       if (reportPending) {
         if (!message.ok) {
@@ -823,6 +951,19 @@ export class SimulationController {
       })
     }
     if (message.requestId) {
+      const exportPending = this.pendingRecordingExports.get(
+        message.requestId,
+      )
+      if (exportPending) {
+        this.pendingRecordingExports.delete(message.requestId)
+        exportPending.resolve({
+          ok: false,
+          command: 'exportRecording',
+          status: message.status,
+          code: message.code,
+          message: message.message,
+        })
+      }
       const reportPending = this.pendingAnalyticsReports.get(message.requestId)
       if (reportPending) {
         this.pendingAnalyticsReports.delete(message.requestId)
@@ -901,6 +1042,16 @@ export class SimulationController {
       pending.resolve({
         ok: false,
         command: 'requestAnalyticsReport',
+        status: this.state.status,
+        code,
+        message,
+      })
+    }
+    for (const [requestId, pending] of this.pendingRecordingExports) {
+      this.pendingRecordingExports.delete(requestId)
+      pending.resolve({
+        ok: false,
+        command: 'exportRecording',
         status: this.state.status,
         code,
         message,

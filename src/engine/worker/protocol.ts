@@ -83,6 +83,10 @@ export interface RequestAnalyticsReportMessage extends CommandEnvelope {
   readonly meta?: SimulationAnalyticsReportMetaInput
 }
 
+export interface ExportRecordingMessage extends CommandEnvelope {
+  readonly kind: 'exportRecording'
+}
+
 export interface AckSnapshotMessage extends ProtocolEnvelope {
   readonly kind: 'ackSnapshot'
   readonly runId: string
@@ -102,6 +106,7 @@ export type SimulationCommandKind =
   | 'deleteZone'
   | 'requestAnalytics'
   | 'requestAnalyticsReport'
+  | 'exportRecording'
 
 export type ControllerToWorkerMessage =
   | LaunchMessage
@@ -116,6 +121,7 @@ export type ControllerToWorkerMessage =
   | DeleteZoneMessage
   | RequestAnalyticsMessage
   | RequestAnalyticsReportMessage
+  | ExportRecordingMessage
   | AckSnapshotMessage
 
 export interface LaunchRejectedMessage extends ProtocolEnvelope {
@@ -144,6 +150,7 @@ export interface PreparedMessage extends ProtocolEnvelope {
   readonly goalPointIds: readonly string[]
   readonly unreachableGoalIds: readonly string[]
   readonly unreachableGoalCount: number
+  readonly recordingIntervalSeconds?: number
 }
 
 export interface SnapshotMessage extends ProtocolEnvelope {
@@ -213,6 +220,18 @@ export interface AnalyticsReportMessage extends ProtocolEnvelope {
   readonly json: string
 }
 
+export interface RecordingExportMessage extends ProtocolEnvelope {
+  readonly kind: 'recordingExport'
+  readonly runId: string
+  readonly requestId?: string
+  readonly status: SimulationRunStatus
+  readonly modelTimeMs: number
+  readonly bytes: ArrayBuffer
+  readonly finalized: boolean
+  readonly snapshotCount: number
+  readonly intervalSeconds: number
+}
+
 export type WorkerToControllerMessage =
   | LaunchRejectedMessage
   | PreparationProgressMessage
@@ -222,6 +241,7 @@ export type WorkerToControllerMessage =
   | WorkerErrorMessage
   | ZoneAnalyticsMessage
   | AnalyticsReportMessage
+  | RecordingExportMessage
 
 export function isWorkerToControllerMessage(
   value: unknown,
@@ -244,4 +264,10 @@ export function isZoneAnalyticsMessage(
   message: WorkerToControllerMessage,
 ): message is ZoneAnalyticsMessage {
   return message.kind === 'zoneAnalytics'
+}
+
+export function isRecordingExportMessage(
+  message: WorkerToControllerMessage,
+): message is RecordingExportMessage {
+  return message.kind === 'recordingExport'
 }

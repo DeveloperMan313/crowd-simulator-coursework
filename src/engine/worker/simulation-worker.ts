@@ -25,6 +25,7 @@ import {
   type ControllerToWorkerMessage,
   type PreparedMessage,
   type PreparationProgressMessage,
+  type RecordingExportMessage,
   type SimulationCommandKind,
   type SnapshotMessage,
   type WorkerErrorMessage,
@@ -77,6 +78,7 @@ interface ActiveRun {
   nextSequence: number
   inFlight: Set<number>
   snapshotDirty: boolean
+  recordingFinalization: Promise<void> | null
 }
 
 const DEFAULT_SNAPSHOT_INTERVAL_MS = 1000 / 30
@@ -270,6 +272,11 @@ export class SimulationWorkerRuntime {
           },
         )
         return
+      case 'exportRecording':
+        this.handleExportRecording(
+          raw as ControllerToWorkerMessage & { kind: 'exportRecording' },
+        )
+        return
       case 'ackSnapshot':
         this.handleAckSnapshot(
           raw as ControllerToWorkerMessage & { kind: 'ackSnapshot' },
@@ -355,6 +362,7 @@ export class SimulationWorkerRuntime {
       nextSequence: 0,
       inFlight: new Set(),
       snapshotDirty: false,
+      recordingFinalization: null,
     }
     this.run = run
     this.emitCommandResult(runId, requestId, 'launch', true, 'preparing')
@@ -457,10 +465,14 @@ export class SimulationWorkerRuntime {
         goalPointIds: run.simulation.preparedGoalPointIds,
         unreachableGoalIds: run.simulation.unreachableGoalIds,
         unreachableGoalCount: run.simulation.unreachableGoalCount,
+        recordingIntervalSeconds: run.simulation.recordingIntervalSeconds,
       }
       this.emit(preparedMessage)
       this.requestSnapshot(run, true)
       if (emitAnalytics) this.emitZoneAnalytics(run)
+      if (run.status === 'completed') {
+        this.startRecordingFinalization(run)
+      }
       if (run.status === 'running') {
         run.lastTickAt = this.timer.now()
         run.accumulatorSeconds = 0
@@ -662,6 +674,7 @@ export class SimulationWorkerRuntime {
       run.pauseRequested = false
       run.status = 'paused'
       run.snapshotDirty = false
+      run.recordingFinalization = null
       this.emitCommandResult(run.runId, requestId, 'reset', true, 'paused')
       this.requestSnapshot(run, true)
       this.emitZoneAnalytics(run, requestId)
@@ -1050,6 +1063,114 @@ export class SimulationWorkerRuntime {
     this.emit(reportMessage)
   }
 
+  private handleExportRecording(message: {
+    readonly runId?: unknown
+    readonly requestId?: unknown
+  }): void {
+    const requestId =
+      typeof message.requestId === 'string' ? message.requestId : undefined
+    const run = this.resolveRunForCommand(
+      message.runId,
+      requestId,
+      'exportRecording',
+    )
+    if (!run) return
+    if (run.status !== 'paused' && run.status !== 'completed') {
+      this.emitCommandResult(
+        run.runId,
+        requestId,
+        'exportRecording',
+        false,
+        run.status,
+        'NOT_PAUSED_OR_COMPLETED',
+        'Экспорт записи доступен на паузе или после завершения',
+      )
+      return
+    }
+    const simulation = run.simulation
+    const token = simulation.recordingToken
+    const statusAtRequest = run.status
+    const modelTimeAtRequest = simulation.modelTimeMs
+    void (async () => {
+      try {
+        if (statusAtRequest === 'completed') {
+          await this.startRecordingFinalization(run).catch(() => undefined)
+        }
+        const bytes = await simulation.exportRecording()
+        if (this.disposed) return
+        if (!this.isCurrent(run)) return
+        if (simulation.recordingToken !== token) {
+          this.emitCommandResult(
+            run.runId,
+            requestId,
+            'exportRecording',
+            false,
+            run.status,
+            'RECORDING_CHANGED',
+            'Запись была сброшена или заменена',
+          )
+          return
+        }
+        const copy = bytes.slice()
+        const buffer = copy.buffer as ArrayBuffer
+        this.emitCommandResult(
+          run.runId,
+          requestId,
+          'exportRecording',
+          true,
+          statusAtRequest,
+        )
+        const exportMessage: RecordingExportMessage = {
+          protocolVersion: SIMULATION_PROTOCOL_VERSION,
+          kind: 'recordingExport',
+          runId: run.runId,
+          ...(requestId !== undefined ? { requestId } : {}),
+          status: statusAtRequest,
+          modelTimeMs: modelTimeAtRequest,
+          bytes: buffer,
+          finalized: simulation.isRecordingFinalized,
+          snapshotCount: simulation.recordingSnapshotCount,
+          intervalSeconds: simulation.recordingIntervalSeconds,
+        }
+        this.emit(exportMessage, [buffer])
+      } catch (error) {
+        if (this.disposed) return
+        if (!this.isCurrent(run)) return
+        if (simulation.recordingToken !== token) {
+          this.emitCommandResult(
+            run.runId,
+            requestId,
+            'exportRecording',
+            false,
+            run.status,
+            'RECORDING_CHANGED',
+            'Запись была сброшена или заменена',
+          )
+          return
+        }
+        this.emitCommandResult(
+          run.runId,
+          requestId,
+          'exportRecording',
+          false,
+          run.status,
+          'RECORDING_FAILED',
+          errorMessage(error),
+        )
+      }
+    })()
+  }
+
+  private startRecordingFinalization(run: ActiveRun): Promise<void> {
+    if (run.recordingFinalization) return run.recordingFinalization
+    const promise = run.simulation
+      .finalizeRecording()
+      .then(() => undefined)
+      .catch(() => undefined)
+    run.recordingFinalization = promise
+    return promise
+  }
+
   private emitZoneAnalytics(run: ActiveRun, requestId?: string): void {
     if (!this.isCurrent(run)) return
     const summaries = run.simulation.getAnalyticsSummaries()
@@ -1181,6 +1302,7 @@ export class SimulationWorkerRuntime {
       if (run.simulation.isCompleted) {
         run.status = 'completed'
         run.accumulatorSeconds = 0
+        this.startRecordingFinalization(run)
         this.requestSnapshot(run, true)
         return
       }
