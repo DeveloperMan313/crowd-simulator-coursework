@@ -77,6 +77,15 @@ export class CrowdrecPlayer {
   private currentTimeMs: number
   private currentSnapshot: RecordingSnapshot
   private currentSelectedAgentId: string | null
+  /** Поколение воспроизведения: pause/достижение конца отменяют старые advance. */
+  private playEpoch = 0
+  /** Номер последнего advance; устаревшие запросы не коммитят время и кадр. */
+  private advanceToken = 0
+  /** Цель последнего ещё не подтверждённого advance для цепочки частых кадров. */
+  private pendingAdvanceTimeMs: number | null = null
+  /** Номер последнего seek; старый seek не перезаписывает новый. */
+  private seekToken = 0
+  private pendingSeekToken: number | null = null
 
   private constructor(
     recording: CrowdrecRecording,
@@ -144,13 +153,19 @@ export class CrowdrecPlayer {
   }
 
   play(): void {
-    if (this.currentTimeMs < this.lastModelTimeMs) {
+    if (this.currentTimeMs < this.lastModelTimeMs && !this.playing) {
       this.playing = true
+      this.playEpoch += 1
+      this.pendingAdvanceTimeMs = null
     }
   }
 
   pause(): void {
+    if (!this.playing) return
     this.playing = false
+    this.playEpoch += 1
+    this.advanceToken += 1
+    this.pendingAdvanceTimeMs = null
   }
 
   setSpeed(speed: number): void {
@@ -168,12 +183,37 @@ export class CrowdrecPlayer {
       this.lastModelTimeMs,
       Math.max(this.firstModelTimeMs, modelTimeMs),
     )
-    await this.updateSnapshotForTime(target)
-    this.currentTimeMs = target
-    if (this.playing && target >= this.lastModelTimeMs) {
-      this.playing = false
+    const token = ++this.seekToken
+    this.pendingSeekToken = token
+    // Явная перемотка отменяет незавершённые advance: они не должны вернуть
+    // старое время после того, как пользователь уже выбрал новый момент.
+    this.advanceToken += 1
+    this.pendingAdvanceTimeMs = null
+    try {
+      const index = await this.recording.findSnapshotIndexAtTime(target)
+      if (token !== this.seekToken) return this.getState()
+      const nextSnapshot =
+        index === this.currentSnapshot.index
+          ? this.currentSnapshot
+          : await this.recording.getSnapshot(index)
+      if (token !== this.seekToken) return this.getState()
+      if (this.pendingSeekToken === token) this.pendingSeekToken = null
+      this.currentSnapshot = nextSnapshot
+      this.currentTimeMs = target
+      if (this.playing && target >= this.lastModelTimeMs) {
+        this.playing = false
+        this.playEpoch += 1
+        this.advanceToken += 1
+        this.pendingAdvanceTimeMs = null
+      }
+      return this.getState()
+    } catch (error) {
+      if (token === this.seekToken && this.pendingSeekToken === token) {
+        this.pendingSeekToken = null
+      }
+      if (token !== this.seekToken) return this.getState()
+      throw error
     }
-    return this.getState()
   }
 
   async advance(realDeltaMs: number): Promise<RecordingPlayerState> {
@@ -181,18 +221,56 @@ export class CrowdrecPlayer {
       throw new RangeError('Шаг реального времени должен быть неотрицательным конечным числом')
     }
     if (!this.playing || realDeltaMs === 0) return this.getState()
+    // Пока выполняется явный seek, не двигаем старую шкалу; после его
+    // завершения следующие кадры продолжатся от выбранного момента.
+    if (this.pendingSeekToken !== null) return this.getState()
+    const playEpoch = this.playEpoch
+    const token = ++this.advanceToken
+    const baseTimeMs = Math.max(
+      this.currentTimeMs,
+      this.pendingAdvanceTimeMs ?? this.currentTimeMs,
+    )
     const nextTime = Math.min(
       this.lastModelTimeMs,
-      this.currentTimeMs + realDeltaMs * this.currentSpeed,
+      baseTimeMs + realDeltaMs * this.currentSpeed,
     )
-    if (nextTime !== this.currentTimeMs) {
-      await this.updateSnapshotForTime(nextTime)
+    this.pendingAdvanceTimeMs = nextTime
+    try {
+      const index = await this.recording.findSnapshotIndexAtTime(nextTime)
+      if (!this.isAdvanceCurrent(playEpoch, token)) {
+        return this.getState()
+      }
+      let nextSnapshot = this.currentSnapshot
+      if (index !== this.currentSnapshot.index) {
+        nextSnapshot = await this.recording.getSnapshot(index)
+        if (!this.isAdvanceCurrent(playEpoch, token)) {
+          return this.getState()
+        }
+      }
+      this.currentSnapshot = nextSnapshot
       this.currentTimeMs = nextTime
+      this.pendingAdvanceTimeMs = null
+      if (nextTime >= this.lastModelTimeMs) {
+        this.playing = false
+        this.playEpoch += 1
+        this.advanceToken += 1
+      }
+      return this.getState()
+    } catch (error) {
+      if (token === this.advanceToken) {
+        this.pendingAdvanceTimeMs = null
+      }
+      throw error
     }
-    if (this.currentTimeMs >= this.lastModelTimeMs) {
-      this.playing = false
-    }
-    return this.getState()
+  }
+
+  private isAdvanceCurrent(playEpoch: number, token: number): boolean {
+    return (
+      this.playing &&
+      playEpoch === this.playEpoch &&
+      token === this.advanceToken &&
+      this.pendingSeekToken === null
+    )
   }
 
   selectAgent(agentId: string | null): RecordingSelectedAgent | null {
@@ -227,11 +305,6 @@ export class CrowdrecPlayer {
     }
   }
 
-  private async updateSnapshotForTime(timeMs: number): Promise<void> {
-    const index = await this.recording.findSnapshotIndexAtTime(timeMs)
-    if (index === this.currentSnapshot.index) return
-    this.currentSnapshot = await this.recording.getSnapshot(index)
-  }
 }
 
 export function createCrowdrecPlayer(
