@@ -5,6 +5,7 @@ import type { SelectedAgentDetails } from '@/engine/core'
 import type { SnapshotMessage, SimulationControllerSnapshotView } from '@/engine/worker'
 import type { CanvasPointerEvent } from '@/renderer/camera-controller'
 import { screenToWorld, worldToScreen } from '@/renderer/camera'
+import { parseLocalDateTime } from '@/models/time'
 import { makeMap, makeRecord, makeSchedule } from '@/test/fixtures'
 import { SimulationCanvas } from './simulation-canvas'
 
@@ -58,8 +59,8 @@ function makeSnapshot(
     step: 3,
     modelTimeMs: 100,
     elapsedSeconds: 0.1,
-    periodStartMs: 0,
-    periodEndMs: 10000,
+    periodStartMs: parseLocalDateTime('2026-05-01T08:00'),
+    periodEndMs: parseLocalDateTime('2026-05-02T12:00'),
     seed: 1,
     speed: 1,
     count: 2,
@@ -220,6 +221,102 @@ describe('SimulationCanvas: панель выбранного агента', () 
     expect(updated).toHaveTextContent('10:00–11:00')
     expect(updated).toHaveTextContent('ежедневно')
     expect(updated).toHaveTextContent('Интервал №2')
+  })
+
+  it('сохраняет ID и интервал записи при входе в помещение и обновляет при следующей', () => {
+    const map = makeMap()
+    const schedule = makeScheduled()
+    const firstSnapshot = makeSnapshot(makeSelected())
+    const { rerender } = render(
+      <SimulationCanvas
+        map={map}
+        snapshot={firstSnapshot}
+        agents={agents}
+        schedule={schedule}
+        onSelectAgent={vi.fn()}
+      />,
+    )
+    expect(screen.getByTestId('simulation-agent-info')).toHaveAttribute(
+      'data-record-id',
+      'record-1',
+    )
+
+    const inside = makeSelected({
+      phase: 'inside',
+      status: 'inside',
+      targetRecordId: null,
+      targetOccurrenceIndex: null,
+      goalPointId: null,
+      insidePointId: 'point-room',
+      velocity: { x: 0, y: 0 },
+      speedMps: 0,
+      route: null,
+    })
+    rerender(
+      <SimulationCanvas
+        map={map}
+        snapshot={makeSnapshot(inside, { sequence: 2 })}
+        agents={agents}
+        schedule={schedule}
+        onSelectAgent={vi.fn()}
+      />,
+    )
+    const insideInfo = screen.getByTestId('simulation-agent-info')
+    expect(insideInfo).toHaveAttribute('data-record-id', 'record-1')
+    expect(insideInfo).toHaveTextContent('record-1')
+    expect(insideInfo).toHaveTextContent('09:00–10:00')
+    expect(insideInfo).toHaveTextContent('Зал (point-room)')
+    expect(insideInfo).toHaveTextContent(
+      'Агент в помещении: Зал (point-room)',
+    )
+
+    const next = makeSelected({
+      targetRecordId: 'record-2',
+      targetOccurrenceIndex: 1,
+      goalPointId: 'point-start',
+    })
+    rerender(
+      <SimulationCanvas
+        map={map}
+        snapshot={makeSnapshot(next, { sequence: 3 })}
+        agents={agents}
+        schedule={schedule}
+        onSelectAgent={vi.fn()}
+      />,
+    )
+    const nextInfo = screen.getByTestId('simulation-agent-info')
+    expect(nextInfo).toHaveAttribute('data-record-id', 'record-2')
+    expect(nextInfo).toHaveTextContent('10:00–11:00')
+    expect(nextInfo).not.toHaveTextContent('09:00–10:00')
+  })
+
+  it('находит запись при выборе по снимку внутри помещения без истории UI', () => {
+    const map = makeMap()
+    const schedule = makeScheduled()
+    const inside = makeSelected({
+      phase: 'inside',
+      status: 'inside',
+      targetRecordId: null,
+      targetOccurrenceIndex: null,
+      goalPointId: 'point-room',
+      insidePointId: 'point-room',
+      velocity: { x: 0, y: 0 },
+      speedMps: 0,
+      route: null,
+    })
+    render(
+      <SimulationCanvas
+        map={map}
+        snapshot={makeSnapshot(inside)}
+        agents={agents}
+        schedule={schedule}
+        onSelectAgent={vi.fn()}
+      />,
+    )
+    const info = screen.getByTestId('simulation-agent-info')
+    expect(info).toHaveAttribute('data-record-id', 'record-1')
+    expect(info).toHaveTextContent('09:00–10:00')
+    expect(info).toHaveTextContent('Агент в помещении: Зал (point-room)')
   })
 
   it('показывает вход в помещение и отсутствие записи без расписания', () => {

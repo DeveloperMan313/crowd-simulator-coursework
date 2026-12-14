@@ -21,6 +21,9 @@ export type SimulationCanvasSnapshot =
 export interface SimulationFrame {
   readonly step: number
   readonly modelTimeMs: number
+  readonly periodStartMs: number
+  readonly periodEndMs: number
+  readonly runId: string | null
   readonly count: number
   readonly x: ArrayLike<number>
   readonly y: ArrayLike<number>
@@ -41,6 +44,9 @@ function fromMessage(message: SnapshotMessage): SimulationFrame {
   return {
     step: message.step,
     modelTimeMs: message.modelTimeMs,
+    periodStartMs: message.periodStartMs,
+    periodEndMs: message.periodEndMs,
+    runId: message.runId,
     count: message.count,
     x: message.x,
     y: message.y,
@@ -57,6 +63,9 @@ function fromStateSnapshot(snapshot: SimulationStateSnapshot): SimulationFrame {
   return {
     step: snapshot.step,
     modelTimeMs: snapshot.modelTimeMs,
+    periodStartMs: snapshot.periodStartMs,
+    periodEndMs: snapshot.periodEndMs,
+    runId: null,
     count: snapshot.count,
     x: snapshot.state.x,
     y: snapshot.state.y,

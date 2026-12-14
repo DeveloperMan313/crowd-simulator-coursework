@@ -29,7 +29,9 @@ const OCCUPANCY_RADIUS_PX = 11
 const OCCUPANCY_STROKE_PX = 3
 const LABEL_OFFSET_X_PX = 14
 const LABEL_OFFSET_Y_PX = -14
-const ROUTE_STROKE_PX = 2.5
+// Маршрут шире вектора скорости, чтобы на совпадающем прямом участке
+// оба цвета оставались различимы без смещения линии или конца вектора.
+const ROUTE_STROKE_PX = 5
 const SELECTION_STROKE_PX = 2.5
 const SELECTION_PADDING_PX = 3
 const VELOCITY_STROKE_PX = 2.5

@@ -10,10 +10,16 @@ import {
   type MapCanvasLayer,
   type MapCanvasLayerContext,
 } from '@/renderer/map-canvas'
+import {
+  getGroupOccurrencesForPeriod,
+  observeSelectedTarget,
+  resolveActiveRecord,
+  type RecordHistoryEntry,
+  type ResolvedActiveRecord,
+} from './active-record'
 import { pickAgentAtWorldPoint } from './geometry'
 import {
   describeScheduleRule,
-  findScheduleRecord,
   formatPointLabel,
 } from './schedule-format'
 import { SimulationSceneLayer, type SimulationLayerData } from './simulation-layer'
@@ -64,20 +70,27 @@ function SelectedAgentInfo({
   agent,
   map,
   schedule,
+  activeRecord,
 }: {
   agent: SelectedAgentDetails
   map: MapEntity | null
   schedule: ScheduleEntity | null
+  activeRecord: ResolvedActiveRecord
 }) {
-  const record = findScheduleRecord(schedule, agent.targetRecordId)
-  const destinationLabel = formatPointLabel(
-    map,
-    record?.destinationPointId ?? agent.goalPointId,
-  )
+  const record = activeRecord.record
+  const activeRecordId = activeRecord.recordId
+  const isInside = agent.phase === 'inside' && agent.insidePointId !== null
+  const destinationPointId =
+    record?.destinationPointId ??
+    activeRecord.destinationPointId ??
+    agent.goalPointId ??
+    agent.insidePointId
+  const destinationLabel = formatPointLabel(map, destinationPointId)
   const insideLabel = formatPointLabel(map, agent.insidePointId)
   const route = agent.route
   const routePoints = route?.points.length ?? 0
   const routeLength = route?.lengthM ?? null
+  const occurrenceIndex = activeRecord.occurrenceIndex
 
   return (
     <aside
@@ -85,8 +98,8 @@ function SelectedAgentInfo({
       data-agent-id={agent.agentId}
       data-agent-group={agent.groupId}
       data-agent-status={agent.status}
-      data-record-id={agent.targetRecordId ?? ''}
-      data-target-point-id={agent.goalPointId ?? ''}
+      data-record-id={activeRecordId ?? ''}
+      data-target-point-id={destinationPointId ?? ''}
       data-route-points={String(routePoints)}
       data-speed={formatNumber(agent.speedMps, 4)}
       className="pointer-events-none absolute top-2 left-2 z-10 w-[min(23rem,calc(100%-1rem))] space-y-1.5 rounded-md border bg-card/92 px-3 py-2 text-xs text-card-foreground shadow-sm backdrop-blur-sm select-none"
@@ -140,30 +153,35 @@ function SelectedAgentInfo({
             </div>
             <div>Цель: {destinationLabel}</div>
           </div>
-        ) : agent.targetRecordId ? (
+        ) : activeRecordId ? (
           <div className="space-y-0.5 text-muted-foreground">
-            <div className="font-mono text-foreground">{agent.targetRecordId}</div>
+            <div className="font-mono text-foreground">{activeRecordId}</div>
             <div>Цель: {destinationLabel}</div>
             <div>
-              {agent.targetOccurrenceIndex !== null
-                ? `Интервал №${agent.targetOccurrenceIndex + 1}`
+              {occurrenceIndex !== null
+                ? `Интервал №${occurrenceIndex + 1}`
                 : 'Текущий интервал не указан'}
             </div>
             {!schedule && (
               <div>Детали записи недоступны без переданного расписания.</div>
             )}
           </div>
-        ) : agent.insidePointId ? (
+        ) : isInside ? (
           <div className="text-muted-foreground">
-            Агент в помещении: {insideLabel}
-            {agent.exitRequested ? ' · запрошен выход' : ''}
+            ID действующей записи не передан снимком.
           </div>
         ) : (
           <div className="text-muted-foreground">Нет активной записи</div>
         )}
-        {record && agent.targetOccurrenceIndex !== null && (
+        {record && occurrenceIndex !== null && (
           <div className="text-muted-foreground">
-            Интервал №{agent.targetOccurrenceIndex + 1}
+            Интервал №{occurrenceIndex + 1}
+          </div>
+        )}
+        {isInside && (
+          <div className="mt-1 text-muted-foreground">
+            Агент в помещении: {insideLabel}
+            {agent.exitRequested ? ' · запрошен выход' : ''}
           </div>
         )}
       </div>
@@ -199,6 +217,43 @@ export function SimulationCanvas({
   const onSelectAgentRef = useRef(onSelectAgent)
   onSelectAgentRef.current = onSelectAgent
   const controllerRef = useRef<CameraController | null>(null)
+  const recordHistoryRef = useRef(new Map<string, RecordHistoryEntry>())
+
+  const selectedAgent = normalized.selectedAgent
+  const frame = normalized.frame
+  const periodStartMs = frame?.periodStartMs
+  const periodEndMs = frame?.periodEndMs
+  const selectedGroupId = selectedAgent?.groupId
+  const occurrences = useMemo(
+    () =>
+      schedule && selectedGroupId
+        ? getGroupOccurrencesForPeriod(
+            schedule,
+            periodStartMs,
+            periodEndMs,
+            selectedGroupId,
+          )
+        : [],
+    [schedule, periodStartMs, periodEndMs, selectedGroupId],
+  )
+
+  if (!frame) {
+    recordHistoryRef.current.clear()
+  } else if (selectedAgent) {
+    observeSelectedTarget(
+      recordHistoryRef.current,
+      schedule,
+      frame,
+      selectedAgent,
+    )
+  }
+  const activeRecord = resolveActiveRecord({
+    schedule,
+    frame,
+    agent: selectedAgent,
+    occurrences,
+    history: recordHistoryRef.current,
+  })
 
   const toolHandlers = useMemo<CanvasToolHandlers>(
     () => ({
@@ -231,8 +286,6 @@ export function SimulationCanvas({
     [],
   )
 
-  const selectedAgent = normalized.selectedAgent
-
   return (
     <div
       className={cn('relative min-h-0 w-full overflow-hidden', className)}
@@ -251,6 +304,7 @@ export function SimulationCanvas({
           agent={selectedAgent}
           map={map}
           schedule={schedule}
+          activeRecord={activeRecord}
         />
       )}
     </div>

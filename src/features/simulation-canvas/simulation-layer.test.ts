@@ -528,6 +528,26 @@ describe('слой визуализации SimulationSceneLayer', () => {
       ),
     ).toBe(true)
 
+    // Маршрут и вектор используют цвета CSS-токенов, но разную толщину,
+    // чтобы на совпадающем участке оба оставались различимы.
+    const routeStroke = calls.find(
+      (call) =>
+        call.method === 'stroke' &&
+        (call.args[0] as { color?: number }).color === 0x445566,
+    )
+    const velocityStroke = calls.find(
+      (call) =>
+        call.method === 'stroke' &&
+        (call.args[0] as { color?: number }).color === 0x771111,
+    )
+    expect(routeStroke).toBeDefined()
+    expect(velocityStroke).toBeDefined()
+    expect((routeStroke!.args[0] as { width: number }).width).toBeGreaterThan(
+      (velocityStroke!.args[0] as { width: number }).width,
+    )
+    expect((routeStroke!.args[0] as { width: number }).width).toBe(5 / 10)
+    expect((velocityStroke!.args[0] as { width: number }).width).toBe(2.5 / 10)
+
     // Кольцо выбора: радиус 0.3 + 3px/zoom.
     expect(
       calls.some(
