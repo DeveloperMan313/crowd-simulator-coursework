@@ -1,5 +1,5 @@
 import 'fake-indexeddb/auto'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   createGroupDocument,
   createMapDocument,
@@ -13,7 +13,7 @@ import {
   validateScheduleContext,
 } from '@/models/validation'
 import { createDatabase, type CrowdSimulatorDatabase } from './db'
-import { LocalRepository } from './repository'
+import { LocalRepository, StorageCorruptionError } from './repository'
 import {
   GROUP_ID,
   MAP_ID,
@@ -21,11 +21,13 @@ import {
   SCHEDULE_ID,
   SECOND_GROUP_ID,
   START_POINT_ID,
+  makeAnalytics,
   makeGroup,
   makeMap,
   makeRecord,
   makeSchedule,
 } from '@/test/fixtures'
+import type { MapEntity } from '@/models/map'
 
 let counter = 0
 const databases: CrowdSimulatorDatabase[] = []
@@ -199,6 +201,8 @@ describe('IndexedDB через Dexie', () => {
 
     const smallGroup = makeGroup({ memberCount: 1 })
     const json = serializeExchangeDocument(createGroupDocument(smallGroup))
+    const conflict = await repo.importJson(json)
+    expect(conflict.status).toBe('conflict')
     const result = await repo.importJson(json, { conflict: 'replace' })
 
     expect(result.status).toBe('imported')
@@ -281,6 +285,247 @@ describe('IndexedDB через Dexie', () => {
       schedules: await repo.listSchedules(),
     })
     expect(allDiagnostics).toEqual([])
+  })
+
+  it('отклоняет некорректные даты и время импортом без изменения сохранённого расписания', async () => {
+    const { repo } = newRepository()
+    const original = makeSchedule()
+    await repo.saveSchedule(original)
+
+    const badDate = makeSchedule()
+    badDate.experiment.start = '2026-02-30T10:00'
+    const badDateResult = await repo.importJson(makeDocumentJson(badDate), { conflict: 'replace' })
+    expect(badDateResult.status).toBe('rejected')
+    if (badDateResult.status === 'rejected') {
+      expect(badDateResult.error.code).toBe('INVALID_FORMAT')
+    }
+
+    const badTime = makeSchedule()
+    badTime.records[0]!.interval.start = '25:00'
+    const badTimeResult = await repo.importJson(makeDocumentJson(badTime), { conflict: 'replace' })
+    expect(badTimeResult.status).toBe('rejected')
+    if (badTimeResult.status === 'rejected') {
+      expect(badTimeResult.error.code).toBe('INVALID_FORMAT')
+    }
+
+    const badAnalytics = makeAnalytics()
+    badAnalytics.zones[0]!.observationWindow.from = '2026-02-30T10:00'
+    const badAnalyticsResult = await repo.importJson(
+      JSON.stringify({ kind: 'analytics', version: 1, data: badAnalytics }),
+    )
+    expect(badAnalyticsResult.status).toBe('rejected')
+    expect(await repo.getSchedule(SCHEDULE_ID)).toEqual(original)
+    expect(await repo.getAnalytics('analytics-1')).toBeUndefined()
+  })
+
+  it('импортирует расписание с началом 0100-01-01 и возвращает диагностику вместо исключения', async () => {
+    const { repo } = newRepository()
+    const boundary = makeSchedule({
+      experiment: { start: '0100-01-01T00:00', end: '0100-01-02T00:00' },
+      records: [
+        makeRecord({
+          id: 'night',
+          interval: { start: '23:30', end: '01:00' },
+          rule: { kind: 'daily' },
+        }),
+      ],
+    })
+
+    const result = await repo.importJson(makeDocumentJson(boundary))
+    expect(result.status).toBe('imported')
+    if (result.status === 'imported') {
+      const codes = result.diagnostics.map((item) => item.code)
+      expect(codes).toContain('MISSING_MAP')
+      expect(codes).toContain('MISSING_GROUP')
+    }
+    expect(await repo.getSchedule(SCHEDULE_ID)).toEqual(boundary)
+  })
+
+  it('не оставляет частичной записи при сбое диагностики после записи', async () => {
+    const { repo } = newRepository()
+    const incoming = makeMap({ id: 'rollback-map' })
+    const prototype = LocalRepository.prototype as unknown as {
+      collectDiagnosticsAfterImport: (kind: unknown, entityId: string) => Promise<unknown>
+    }
+    const spy = vi
+      .spyOn(prototype, 'collectDiagnosticsAfterImport')
+      .mockRejectedValueOnce(new Error('Сбой диагностики'))
+    try {
+      const result = await repo.importJson(makeDocumentJson(incoming))
+      expect(result.status).toBe('rejected')
+      if (result.status === 'rejected') {
+        expect(result.error.code).toBe('DIAGNOSTICS_FAILED')
+      }
+      expect(await repo.getMap('rollback-map')).toBeUndefined()
+    } finally {
+      spy.mockRestore()
+    }
+
+    const original = makeMap()
+    await repo.saveMap(original)
+    const replacement = makeMap()
+    replacement.name = 'Incoming'
+    const replacementJson = makeDocumentJson(replacement)
+    const conflict = await repo.importJson(replacementJson)
+    expect(conflict.status).toBe('conflict')
+
+    const replaceSpy = vi
+      .spyOn(prototype, 'collectDiagnosticsAfterImport')
+      .mockRejectedValueOnce(new Error('Сбой диагностики при замене'))
+    try {
+      const replaced = await repo.importJson(replacementJson, { conflict: 'replace' })
+      expect(replaced.status).toBe('rejected')
+      if (replaced.status === 'rejected') {
+        expect(replaced.error.code).toBe('DIAGNOSTICS_FAILED')
+      }
+      expect(await repo.getMap(MAP_ID)).toEqual(original)
+    } finally {
+      replaceSpy.mockRestore()
+    }
+  })
+
+  it('отмена конфликта не пишет даже если запись удалена вторым соединением', async () => {
+    const name = uniqueDbName('cancel-two-connections')
+    const first = newRepository(name)
+    const second = newRepository(name)
+
+    await first.repo.saveMap(makeMap())
+    const incoming = makeMap()
+    incoming.name = 'Incoming'
+    const incomingJson = makeDocumentJson(incoming)
+    const conflict = await first.repo.importJson(incomingJson)
+    expect(conflict.status).toBe('conflict')
+
+    await second.repo.deleteMap(MAP_ID)
+    const cancelled = await first.repo.importJson(incomingJson, { conflict: 'cancel' })
+    expect(cancelled.status).toBe('cancelled')
+    expect(await first.repo.getMap(MAP_ID)).toBeUndefined()
+    expect(await second.repo.getMap(MAP_ID)).toBeUndefined()
+  })
+
+  it('замена требует прежнего снимка и запрашивает новое решение при изменении или удалении', async () => {
+    const name = uniqueDbName('replace-two-connections')
+    const first = newRepository(name)
+    const second = newRepository(name)
+
+    const original = makeMap()
+    await first.repo.saveMap(original)
+    const incoming = makeMap()
+    incoming.name = 'Incoming'
+    const incomingJson = makeDocumentJson(incoming)
+
+    const conflict = await first.repo.importJson(incomingJson)
+    expect(conflict.status).toBe('conflict')
+    if (conflict.status !== 'conflict') return
+
+    const elsewhere = makeMap()
+    elsewhere.name = 'Saved elsewhere'
+    await second.repo.saveMap(elsewhere)
+
+    const changed = await first.repo.importJson(incomingJson, {
+      conflict: 'replace',
+      expectedExisting: conflict.existing,
+    })
+    expect(changed.status).toBe('conflict')
+    if (changed.status === 'conflict') {
+      expect(changed.reason).toBe('changed')
+      expect(changed.existing).toEqual(elsewhere)
+    }
+    expect(await first.repo.getMap(MAP_ID)).toEqual(elsewhere)
+
+    await second.repo.deleteMap(MAP_ID)
+    const deleted = await first.repo.importJson(incomingJson, { conflict: 'replace' })
+    expect(deleted.status).toBe('conflict')
+    if (deleted.status === 'conflict') {
+      expect(deleted.reason).toBe('deleted')
+      expect(deleted.existing).toBeNull()
+    }
+    expect(await first.repo.getMap(MAP_ID)).toBeUndefined()
+
+    const confirmAfterDelete = await first.repo.importJson(incomingJson, {
+      conflict: 'replace',
+    })
+    expect(confirmAfterDelete.status).toBe('imported')
+    expect((await first.repo.getMap(MAP_ID))?.name).toBe('Incoming')
+  })
+
+  it('экспортирует аналитику без записи и замены в IndexedDB', async () => {
+    const { repo } = newRepository()
+    const fresh = makeAnalytics()
+    const exported = await repo.exportAnalyticsJson(fresh)
+    expect(JSON.parse(exported)).toMatchObject({ kind: 'analytics', version: 1 })
+    expect(await repo.getAnalytics('analytics-1')).toBeUndefined()
+
+    const stored = makeAnalytics()
+    stored.name = 'Previously saved'
+    await repo.saveAnalytics(stored)
+    const exportOnly = makeAnalytics()
+    exportOnly.name = 'Export only'
+    await repo.exportAnalyticsJson(exportOnly)
+    expect((await repo.getAnalytics('analytics-1'))?.name).toBe('Previously saved')
+  })
+
+  it('выдаёт разные имена файлов для групп с разными не-ASCII ID', async () => {
+    const { repo } = newRepository()
+    const firstGroup = makeGroup({ id: 'grp-Я', memberIds: ['agent-ya'] })
+    const secondGroup = makeGroup({ id: 'grp-Ю', memberIds: ['agent-yu'] })
+    const schedule = makeSchedule({
+      groupId: 'grp-Я',
+      count: 1,
+      extraBindings: [{ groupId: 'grp-Ю', startPointId: START_POINT_ID, count: 1 }],
+      records: [
+        makeRecord({ id: 'record-1', groupId: 'grp-Я' }),
+        makeRecord({
+          id: 'record-2',
+          groupId: 'grp-Ю',
+          interval: { start: '11:00', end: '12:00' },
+        }),
+      ],
+    })
+
+    await repo.saveMap(makeMap())
+    await repo.saveGroup(firstGroup)
+    await repo.saveGroup(secondGroup)
+    await repo.saveSchedule(schedule)
+
+    const files = await repo.exportScheduleSet(SCHEDULE_ID)
+    const groupFiles = files.filter((file) => file.kind === 'group')
+    expect(groupFiles).toHaveLength(2)
+    const names = groupFiles.map((file) => file.fileName)
+    expect(new Set(names).size).toBe(2)
+    expect(groupFiles.map((file) => file.id).sort()).toEqual(['grp-Ю', 'grp-Я'].sort())
+  })
+
+  it('валидирует чтение из IndexedDB и сообщает о повреждённых записях', async () => {
+    const { db, repo } = newRepository()
+    const valid = makeMap({ id: 'map-valid' })
+    await repo.saveMap(valid)
+    const corrupted = makeMap()
+    corrupted.bounds.width = 0
+    await db.maps.put(corrupted as unknown as MapEntity)
+
+    await expect(repo.getMap(MAP_ID)).rejects.toBeInstanceOf(StorageCorruptionError)
+    await expect(repo.listMaps()).rejects.toBeInstanceOf(StorageCorruptionError)
+
+    const single = await repo.readMap(MAP_ID)
+    expect(single.ok).toBe(false)
+    if (!single.ok) {
+      expect(single.diagnostics[0]).toMatchObject({
+        code: 'CORRUPTED_RECORD',
+        table: 'maps',
+        recordId: MAP_ID,
+      })
+      expect(single.diagnostics[0]?.issues.some((issue) => issue.path === 'bounds.width')).toBe(
+        true,
+      )
+    }
+
+    const list = await repo.readMaps()
+    expect(list.ok).toBe(false)
+    if (!list.ok) {
+      expect(list.entities.map((map) => map.id)).toEqual(['map-valid'])
+      expect(list.diagnostics).toHaveLength(1)
+    }
   })
 
   it('сохраняет состав при изменении N в расписании и отдаёт первых N без мутации', async () => {

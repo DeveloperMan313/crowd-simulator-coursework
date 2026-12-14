@@ -1,3 +1,4 @@
+import type { ZodType } from 'zod'
 import type { Table } from 'dexie'
 import {
   AnalyticsSchema,
@@ -9,11 +10,13 @@ import {
   createGroupDocument,
   createMapDocument,
   createScheduleDocument,
+  formatZodIssues,
   parseExchangeDocument,
   serializeExchangeDocument,
   type DocumentKind,
   type ExchangeDocument,
   type ExchangeFormatError,
+  type FormatIssue,
 } from '@/models/documents'
 import { GroupSchema, type GroupEntity } from '@/models/group'
 import { MapSchema, type MapEntity } from '@/models/map'
@@ -27,10 +30,46 @@ import type { CrowdSimulatorDatabase } from './db'
 
 export type StoredEntity = MapEntity | GroupEntity | ScheduleEntity | AnalyticsEntity
 
+export type StorageTableName = 'maps' | 'groups' | 'schedules' | 'analytics'
+
+export interface StorageDiagnostic {
+  code: 'CORRUPTED_RECORD'
+  table: StorageTableName
+  recordId?: string
+  message: string
+  issues: FormatIssue[]
+}
+
+export class StorageCorruptionError extends Error {
+  readonly diagnostics: StorageDiagnostic[]
+
+  constructor(diagnostics: StorageDiagnostic[]) {
+    const details = diagnostics.map((diagnostic) => diagnostic.message).join('; ')
+    super(`Обнаружены повреждённые записи локального хранилища: ${details}`)
+    this.name = 'StorageCorruptionError'
+    this.diagnostics = diagnostics
+  }
+}
+
+export type ReadResult<T> =
+  | { ok: true; entity: T | undefined }
+  | { ok: false; diagnostics: StorageDiagnostic[] }
+
+export type ReadListResult<T> =
+  | { ok: true; entities: T[] }
+  | { ok: false; entities: T[]; diagnostics: StorageDiagnostic[] }
+
 export interface ImportOptions {
   /** Без явного решения при совпадении ID импорт не пишет данные. */
   conflict?: 'replace' | 'cancel'
+  /**
+   * Снимок существующей записи, который был показан пользователю при решении
+   * о замене. null означает подтверждённое отсутствие записи после удаления.
+   */
+  expectedExisting?: StoredEntity | null
 }
+
+export type ImportConflictReason = 'exists' | 'changed' | 'deleted'
 
 export interface ImportSuccess {
   status: 'imported'
@@ -44,7 +83,8 @@ export interface ImportConflict {
   document: ExchangeDocument
   kind: DocumentKind
   id: string
-  existing: StoredEntity
+  existing: StoredEntity | null
+  reason: ImportConflictReason
 }
 
 export interface ImportCancelled {
@@ -72,19 +112,166 @@ export interface ExportFile {
   json: string
 }
 
-function safeFileNamePart(value: string): string {
-  return value.replace(/[^A-Za-z0-9._-]/g, '_')
+function encodeFileNamePart(value: string): string {
+  const bytes = new TextEncoder().encode(value)
+  let result = ''
+  for (const byte of bytes) {
+    const char = String.fromCharCode(byte)
+    if (/[A-Za-z0-9_-]/.test(char)) {
+      result += char
+    } else {
+      result += `~${byte.toString(16).toUpperCase().padStart(2, '0')}`
+    }
+  }
+  return result
+}
+
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value) ?? 'null'
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(stableStringify).join(',')}]`
+  }
+  const record = value as Record<string, unknown>
+  const keys = Object.keys(record).sort()
+  return `{${keys
+    .map((key) => `${JSON.stringify(key)}:${stableStringify(record[key])}`)
+    .join(',')}}`
+}
+
+function snapshotsEqual(left: unknown, right: unknown): boolean {
+  return stableStringify(left) === stableStringify(right)
+}
+
+function rawRecordId(raw: unknown): string | undefined {
+  if (typeof raw === 'object' && raw !== null && 'id' in raw) {
+    const id = (raw as { id?: unknown }).id
+    if (typeof id === 'string') return id
+  }
+  return undefined
+}
+
+function parseStoredRecord<T extends { id: string }>(
+  table: StorageTableName,
+  schema: ZodType<T>,
+  raw: unknown,
+  expectedId?: string,
+): { ok: true; entity: T } | { ok: false; diagnostic: StorageDiagnostic } {
+  const recordId = expectedId ?? rawRecordId(raw)
+
+  let parsed: ReturnType<ZodType<T>['safeParse']>
+  try {
+    parsed = schema.safeParse(raw)
+  } catch (error) {
+    return {
+      ok: false,
+      diagnostic: {
+        code: 'CORRUPTED_RECORD',
+        table,
+        recordId,
+        message: `Запись ${table}${recordId ? ` (${recordId})` : ''} не удалось проверить: ${
+          error instanceof Error ? error.message : 'неизвестная ошибка'
+        }`,
+        issues: [
+          {
+            path: '',
+            message: error instanceof Error ? error.message : 'неизвестная ошибка',
+          },
+        ],
+      },
+    }
+  }
+
+  if (!parsed.success) {
+    const issues = formatZodIssues(parsed.error)
+    return {
+      ok: false,
+      diagnostic: {
+        code: 'CORRUPTED_RECORD',
+        table,
+        recordId,
+        message: `Повреждённая запись ${table}${recordId ? ` (${recordId})` : ''}: ${issues
+          .map((issue) => `${issue.path || '<корень>'}: ${issue.message}`)
+          .join('; ')}`,
+        issues,
+      },
+    }
+  }
+
+  if (expectedId !== undefined && parsed.data.id !== expectedId) {
+    const issue = {
+      path: 'id',
+      message: `Идентификатор записи ${parsed.data.id} не совпадает с ключом ${expectedId}`,
+    }
+    return {
+      ok: false,
+      diagnostic: {
+        code: 'CORRUPTED_RECORD',
+        table,
+        recordId,
+        message: `Повреждённая запись ${table} (${expectedId}): ${issue.message}`,
+        issues: [issue],
+      },
+    }
+  }
+
+  return { ok: true, entity: parsed.data }
 }
 
 export class LocalRepository {
+  private readonly conflictSnapshots = new Map<string, StoredEntity | null>()
+
   constructor(readonly db: CrowdSimulatorDatabase) {}
 
+  private async readOne<T extends { id: string }>(
+    tableName: StorageTableName,
+    schema: ZodType<T>,
+    id: string,
+  ): Promise<ReadResult<T>> {
+    const raw: unknown = await this.db.table(tableName).get(id)
+    if (raw === undefined) return { ok: true, entity: undefined }
+    const parsed = parseStoredRecord(tableName, schema, raw, id)
+    if (!parsed.ok) return { ok: false, diagnostics: [parsed.diagnostic] }
+    return { ok: true, entity: parsed.entity }
+  }
+
+  private async readAll<T extends { id: string }>(
+    tableName: StorageTableName,
+    schema: ZodType<T>,
+  ): Promise<ReadListResult<T>> {
+    const rawItems: unknown[] = await this.db.table(tableName).toArray()
+    const entities: T[] = []
+    const diagnostics: StorageDiagnostic[] = []
+    for (const raw of rawItems) {
+      const parsed = parseStoredRecord(tableName, schema, raw)
+      if (parsed.ok) entities.push(parsed.entity)
+      else diagnostics.push(parsed.diagnostic)
+    }
+    if (diagnostics.length > 0) {
+      return { ok: false, entities, diagnostics }
+    }
+    return { ok: true, entities }
+  }
+
+  async readMap(id: string): Promise<ReadResult<MapEntity>> {
+    return this.readOne('maps', MapSchema, id)
+  }
+
+  async readMaps(): Promise<ReadListResult<MapEntity>> {
+    return this.readAll('maps', MapSchema)
+  }
+
   async listMaps(): Promise<MapEntity[]> {
-    return this.db.maps.toArray()
+    const result = await this.readMaps()
+    if (!result.ok) throw new StorageCorruptionError(result.diagnostics)
+    return result.entities
   }
 
   async getMap(id: string): Promise<MapEntity | undefined> {
-    return this.db.maps.get(id)
+    const result = await this.readMap(id)
+    if (!result.ok) throw new StorageCorruptionError(result.diagnostics)
+    return result.entity
   }
 
   async saveMap(map: MapEntity): Promise<MapEntity> {
@@ -98,12 +285,24 @@ export class LocalRepository {
     await this.db.maps.delete(id)
   }
 
+  async readGroup(id: string): Promise<ReadResult<GroupEntity>> {
+    return this.readOne('groups', GroupSchema, id)
+  }
+
+  async readGroups(): Promise<ReadListResult<GroupEntity>> {
+    return this.readAll('groups', GroupSchema)
+  }
+
   async listGroups(): Promise<GroupEntity[]> {
-    return this.db.groups.toArray()
+    const result = await this.readGroups()
+    if (!result.ok) throw new StorageCorruptionError(result.diagnostics)
+    return result.entities
   }
 
   async getGroup(id: string): Promise<GroupEntity | undefined> {
-    return this.db.groups.get(id)
+    const result = await this.readGroup(id)
+    if (!result.ok) throw new StorageCorruptionError(result.diagnostics)
+    return result.entity
   }
 
   async saveGroup(group: GroupEntity): Promise<GroupEntity> {
@@ -116,12 +315,24 @@ export class LocalRepository {
     await this.db.groups.delete(id)
   }
 
+  async readSchedule(id: string): Promise<ReadResult<ScheduleEntity>> {
+    return this.readOne('schedules', ScheduleSchema, id)
+  }
+
+  async readSchedules(): Promise<ReadListResult<ScheduleEntity>> {
+    return this.readAll('schedules', ScheduleSchema)
+  }
+
   async listSchedules(): Promise<ScheduleEntity[]> {
-    return this.db.schedules.toArray()
+    const result = await this.readSchedules()
+    if (!result.ok) throw new StorageCorruptionError(result.diagnostics)
+    return result.entities
   }
 
   async getSchedule(id: string): Promise<ScheduleEntity | undefined> {
-    return this.db.schedules.get(id)
+    const result = await this.readSchedule(id)
+    if (!result.ok) throw new StorageCorruptionError(result.diagnostics)
+    return result.entity
   }
 
   async saveSchedule(schedule: ScheduleEntity): Promise<ScheduleEntity> {
@@ -134,12 +345,24 @@ export class LocalRepository {
     await this.db.schedules.delete(id)
   }
 
+  async readAnalytics(id: string): Promise<ReadResult<AnalyticsEntity>> {
+    return this.readOne('analytics', AnalyticsSchema, id)
+  }
+
+  async readAnalyticsList(): Promise<ReadListResult<AnalyticsEntity>> {
+    return this.readAll('analytics', AnalyticsSchema)
+  }
+
   async listAnalytics(): Promise<AnalyticsEntity[]> {
-    return this.db.analytics.toArray()
+    const result = await this.readAnalyticsList()
+    if (!result.ok) throw new StorageCorruptionError(result.diagnostics)
+    return result.entities
   }
 
   async getAnalytics(id: string): Promise<AnalyticsEntity | undefined> {
-    return this.db.analytics.get(id)
+    const result = await this.readAnalytics(id)
+    if (!result.ok) throw new StorageCorruptionError(result.diagnostics)
+    return result.entity
   }
 
   async saveAnalytics(analytics: AnalyticsEntity): Promise<AnalyticsEntity> {
@@ -180,42 +403,20 @@ export class LocalRepository {
     }
   }
 
+  private conflictSnapshotKey(document: ExchangeDocument): string {
+    const entity = document.data as StoredEntity
+    return `${document.kind}:${entity.id}:${stableStringify(entity)}`
+  }
+
   private async importParsedDocument(
     document: ExchangeDocument,
     options: ImportOptions,
   ): Promise<ImportResult> {
     const table = this.tableFor(document.kind)
     const entity = document.data as StoredEntity
+    const snapshotKey = this.conflictSnapshotKey(document)
 
-    type TransactionOutcome =
-      | { status: 'created' }
-      | { status: 'replaced' }
-      | { status: 'conflict'; existing: StoredEntity }
-      | { status: 'cancelled' }
-
-    const outcome: TransactionOutcome = await this.db.transaction('rw', table, async () => {
-      const existing = await table.get(entity.id)
-      if (existing) {
-        if (!options.conflict) return { status: 'conflict', existing }
-        if (options.conflict === 'cancel') return { status: 'cancelled' }
-        await table.put(entity)
-        return { status: 'replaced' }
-      }
-      await table.put(entity)
-      return { status: 'created' }
-    })
-
-    if (outcome.status === 'conflict') {
-      return {
-        status: 'conflict',
-        document,
-        kind: document.kind,
-        id: entity.id,
-        existing: outcome.existing,
-      }
-    }
-
-    if (outcome.status === 'cancelled') {
+    if (options.conflict === 'cancel') {
       return {
         status: 'cancelled',
         document,
@@ -224,12 +425,119 @@ export class LocalRepository {
       }
     }
 
-    const diagnostics = await this.collectDiagnosticsAfterImport(document.kind, entity.id)
+    type TransactionOutcome =
+      | { status: 'imported'; diagnostics: Diagnostic[] }
+      | {
+          status: 'conflict'
+          existing: StoredEntity | null
+          reason: ImportConflictReason
+        }
+
+    let outcome: TransactionOutcome
+    try {
+      outcome = await this.db.transaction(
+        'rw',
+        this.db.maps,
+        this.db.groups,
+        this.db.schedules,
+        this.db.analytics,
+        async (): Promise<TransactionOutcome> => {
+          const current = (await table.get(entity.id)) as StoredEntity | undefined
+
+          let expected: StoredEntity | null | undefined
+          if (Object.prototype.hasOwnProperty.call(options, 'expectedExisting')) {
+            expected = options.expectedExisting ?? null
+          } else if (this.conflictSnapshots.has(snapshotKey)) {
+            expected = this.conflictSnapshots.get(snapshotKey) ?? null
+          }
+
+          if (options.conflict === undefined) {
+            if (current !== undefined) {
+              this.conflictSnapshots.set(snapshotKey, current)
+              return { status: 'conflict', existing: current, reason: 'exists' }
+            }
+            await table.put(entity)
+            const diagnostics = await this.collectDiagnosticsAfterImport(
+              document.kind,
+              entity.id,
+            )
+            return { status: 'imported', diagnostics }
+          }
+
+          // options.conflict === 'replace'
+          if (expected === undefined) {
+            if (current !== undefined) {
+              this.conflictSnapshots.set(snapshotKey, current)
+              return { status: 'conflict', existing: current, reason: 'exists' }
+            }
+            await table.put(entity)
+            const diagnostics = await this.collectDiagnosticsAfterImport(
+              document.kind,
+              entity.id,
+            )
+            return { status: 'imported', diagnostics }
+          }
+
+          if (expected === null) {
+            if (current !== undefined) {
+              this.conflictSnapshots.set(snapshotKey, current)
+              return { status: 'conflict', existing: current, reason: 'changed' }
+            }
+            await table.put(entity)
+            const diagnostics = await this.collectDiagnosticsAfterImport(
+              document.kind,
+              entity.id,
+            )
+            return { status: 'imported', diagnostics }
+          }
+
+          if (current === undefined) {
+            this.conflictSnapshots.set(snapshotKey, null)
+            return { status: 'conflict', existing: null, reason: 'deleted' }
+          }
+
+          if (!snapshotsEqual(current, expected)) {
+            this.conflictSnapshots.set(snapshotKey, current)
+            return { status: 'conflict', existing: current, reason: 'changed' }
+          }
+
+          await table.put(entity)
+          const diagnostics = await this.collectDiagnosticsAfterImport(
+            document.kind,
+            entity.id,
+          )
+          return { status: 'imported', diagnostics }
+        },
+      )
+    } catch (error) {
+      return {
+        status: 'rejected',
+        error: {
+          code: 'DIAGNOSTICS_FAILED',
+          message: `Не удалось выполнить импорт и проверить зависимости: ${
+            error instanceof Error ? error.message : 'неизвестная ошибка'
+          }`,
+        },
+      }
+    }
+
+    if (outcome.status === 'conflict') {
+      return {
+        status: 'conflict',
+        document,
+        kind: document.kind,
+        id: entity.id,
+        existing: outcome.existing,
+        reason: outcome.reason,
+      }
+    }
+
+    this.conflictSnapshots.delete(snapshotKey)
     return {
       status: 'imported',
       document,
       entity,
-      diagnostics,
+      diagnostics: outcome.diagnostics,
     }
   }
 
@@ -237,13 +545,13 @@ export class LocalRepository {
     kind: DocumentKind,
     entityId: string,
   ): Promise<Diagnostic[]> {
+    if (kind === 'analytics') return []
+
     const [maps, groups, schedules] = await Promise.all([
       this.listMaps(),
       this.listGroups(),
       this.listSchedules(),
     ])
-
-    if (kind === 'analytics') return []
 
     const mapsById = new Map(maps.map((map) => [map.id, map]))
     const diagnostics: Diagnostic[] = []
@@ -254,9 +562,7 @@ export class LocalRepository {
       diagnostics.push(...validateMapContext(map))
       for (const schedule of schedules) {
         if (schedule.mapId !== map.id) continue
-        diagnostics.push(
-          ...validateScheduleContext(schedule, { map, groups }),
-        )
+        diagnostics.push(...validateScheduleContext(schedule, { map, groups }))
       }
       return diagnostics
     }
@@ -268,7 +574,8 @@ export class LocalRepository {
       diagnostics.push(
         ...validateGroupMembership(groups).filter(
           (diagnostic) =>
-            diagnostic.referenceId !== undefined && importedAgentIds.has(diagnostic.referenceId),
+            diagnostic.referenceId !== undefined &&
+            importedAgentIds.has(diagnostic.referenceId),
         ),
       )
       for (const schedule of schedules) {
@@ -310,7 +617,7 @@ export class LocalRepository {
       files.push({
         kind: 'map',
         id: map.id,
-        fileName: `map-${safeFileNamePart(map.id)}.json`,
+        fileName: `map-${encodeFileNamePart(map.id)}.json`,
         json: serializeExchangeDocument(createMapDocument(map)),
       })
     }
@@ -324,7 +631,7 @@ export class LocalRepository {
         files.push({
           kind: 'group',
           id: group.id,
-          fileName: `group-${safeFileNamePart(group.id)}.json`,
+          fileName: `group-${encodeFileNamePart(group.id)}.json`,
           json: serializeExchangeDocument(createGroupDocument(group)),
         })
       }
@@ -333,14 +640,15 @@ export class LocalRepository {
     files.push({
       kind: 'schedule',
       id: schedule.id,
-      fileName: `schedule-${safeFileNamePart(schedule.id)}.json`,
+      fileName: `schedule-${encodeFileNamePart(schedule.id)}.json`,
       json: serializeExchangeDocument(createScheduleDocument(schedule)),
     })
 
     return files
   }
 
+  /** Чистая сериализация аналитики: не читает и не изменяет IndexedDB. */
   async exportAnalyticsJson(analytics: AnalyticsEntity): Promise<string> {
-    return serializeExchangeDocument(createAnalyticsDocument(await this.saveAnalytics(analytics)))
+    return serializeExchangeDocument(createAnalyticsDocument(analytics))
   }
 }
