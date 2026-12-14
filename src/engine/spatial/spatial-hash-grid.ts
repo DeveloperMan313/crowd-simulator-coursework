@@ -55,6 +55,7 @@ export class SpatialHashGrid {
   readonly cellCount: number
 
   private agentCapacity = 0
+  private stagingCapacity = 0
   private countValue = 0
   private activeCountValue = 0
   private positionX = new Float64Array(0)
@@ -64,6 +65,9 @@ export class SpatialHashGrid {
   private sortedAgents = new Int32Array(0)
   private cellStart = new Int32Array(0)
   private cellCursor = new Int32Array(0)
+  private stagedX = new Float64Array(0)
+  private stagedY = new Float64Array(0)
+  private stagedActive = new Uint8Array(0)
 
   constructor(options: SpatialHashGridOptions) {
     const { bounds } = options
@@ -140,11 +144,20 @@ export class SpatialHashGrid {
       throw new RangeError('Число агентов превышает длину маски активности')
     }
 
-    // Сначала проверяем все активные координаты, чтобы ошибка не оставила
-    // опубликованным частично построенный снимок.
+    // Вход читаем ровно один раз в переиспользуемый буфер: источник может
+    // бросать или возвращать разные значения при повторном чтении.
+    this.ensureStagingCapacity(count)
+    const { stagedX, stagedY, stagedActive } = this
     for (let index = 0; index < count; index += 1) {
-      const isActive = activeMask ? Boolean(activeMask[index]) : true
-      if (!isActive) continue
+      let isActive = true
+      if (activeMask) {
+        const maskValue = activeMask[index]
+        isActive = Boolean(maskValue)
+      }
+      if (!isActive) {
+        stagedActive[index] = 0
+        continue
+      }
       const px = x[index]
       const py = y[index]
       if (
@@ -157,23 +170,25 @@ export class SpatialHashGrid {
           `Координаты активного агента ${index} должны быть конечными числами`,
         )
       }
+      stagedX[index] = px
+      stagedY[index] = py
+      stagedActive[index] = 1
     }
 
+    // Строим новый снимок из прочитанного буфера и публикуем счётчики только
+    // после завершения построения.
     this.ensureCapacity(count)
-
     const { columns, cellStart, cellCursor, agentCell } = this
     cellStart.fill(0)
-    this.countValue = count
-    this.activeCountValue = 0
+    let activeCount = 0
 
     for (let index = 0; index < count; index += 1) {
-      const isActive = activeMask ? Boolean(activeMask[index]) : true
-      if (!isActive) {
+      if (stagedActive[index] === 0) {
         this.active[index] = 0
         continue
       }
-      const px = x[index]!
-      const py = y[index]!
+      const px = stagedX[index]!
+      const py = stagedY[index]!
       const column = this.columnForCoordinate(px)
       const row = this.rowForCoordinate(py)
       const cell = row * columns + column
@@ -182,7 +197,7 @@ export class SpatialHashGrid {
       this.active[index] = 1
       agentCell[index] = cell
       cellStart[cell + 1] = cellStart[cell + 1]! + 1
-      this.activeCountValue += 1
+      activeCount += 1
     }
 
     for (let cell = 1; cell <= this.cellCount; cell += 1) {
@@ -198,6 +213,9 @@ export class SpatialHashGrid {
       this.sortedAgents[writeAt] = index
       cellCursor[cell] = writeAt + 1
     }
+
+    this.countValue = count
+    this.activeCountValue = activeCount
   }
 
   /**
@@ -312,6 +330,25 @@ export class SpatialHashGrid {
     return visited
   }
 
+  private ensureStagingCapacity(required: number): void {
+    if (required <= this.stagingCapacity) return
+    const capacity = Math.max(
+      MIN_CAPACITY,
+      required,
+      this.stagingCapacity * 2,
+    )
+    if (capacity > MAX_ARRAY_LENGTH) {
+      throw new RangeError('Слишком большое число агентов для пространственного индекса')
+    }
+    const stagedX = new Float64Array(capacity)
+    const stagedY = new Float64Array(capacity)
+    const stagedActive = new Uint8Array(capacity)
+    this.stagedX = stagedX
+    this.stagedY = stagedY
+    this.stagedActive = stagedActive
+    this.stagingCapacity = capacity
+  }
+
   private ensureCapacity(required: number): void {
     if (required <= this.agentCapacity) return
     const capacity = Math.max(
@@ -322,11 +359,16 @@ export class SpatialHashGrid {
     if (capacity > MAX_ARRAY_LENGTH) {
       throw new RangeError('Слишком большое число агентов для пространственного индекса')
     }
-    this.positionX = new Float64Array(capacity)
-    this.positionY = new Float64Array(capacity)
-    this.active = new Uint8Array(capacity)
-    this.agentCell = new Int32Array(capacity)
-    this.sortedAgents = new Int32Array(capacity)
+    const positionX = new Float64Array(capacity)
+    const positionY = new Float64Array(capacity)
+    const active = new Uint8Array(capacity)
+    const agentCell = new Int32Array(capacity)
+    const sortedAgents = new Int32Array(capacity)
+    this.positionX = positionX
+    this.positionY = positionY
+    this.active = active
+    this.agentCell = agentCell
+    this.sortedAgents = sortedAgents
     this.agentCapacity = capacity
   }
 

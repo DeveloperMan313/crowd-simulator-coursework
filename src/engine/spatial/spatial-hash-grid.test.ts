@@ -490,6 +490,186 @@ describe('SpatialHashGrid: перестроение и ошибки', () => {
     ])
   })
 
+  it('сохраняет снимок при исключении ArrayLike в середине первого чтения и затем перестраивается', () => {
+    const grid = new SpatialHashGrid({
+      bounds: { x: -4.3, y: -1.25, width: 10.1, height: 8.7 },
+      cellSizeM: 2,
+    })
+    const initialX = new Float64Array([1, 2])
+    const initialY = new Float64Array([1, 1])
+    grid.rebuild(initialX.length, initialX, initialY)
+    const beforeCircle = collectCircle(grid, 0, 0, 20)
+    const beforeNeighbors = collectNeighbors(grid, 0, 20)
+
+    const coordinateError = new RangeError('coordinate read failed')
+    let xReads = 0
+    const failingX: ArrayLike<number> = {
+      length: 3,
+      0: 5,
+      2: 7,
+      get 1(): number {
+        xReads += 1
+        throw coordinateError
+      },
+    }
+    let caught: unknown
+    try {
+      grid.rebuild(3, failingX, [1, 1, 1])
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBe(coordinateError)
+    expect(xReads).toBe(1)
+    expect(grid.agentCount).toBe(2)
+    expect(grid.activeAgentCount).toBe(2)
+    expect(collectCircle(grid, 0, 0, 20)).toEqual(beforeCircle)
+    expect(collectNeighbors(grid, 0, 20)).toEqual(beforeNeighbors)
+
+    let yReads = 0
+    const failingY: ArrayLike<number> = {
+      length: 3,
+      0: 1,
+      2: 1,
+      get 1(): number {
+        yReads += 1
+        throw coordinateError
+      },
+    }
+    caught = undefined
+    try {
+      grid.rebuild(3, [5, 6, 7], failingY)
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBe(coordinateError)
+    expect(yReads).toBe(1)
+    expect(grid.agentCount).toBe(2)
+    expect(grid.activeAgentCount).toBe(2)
+    expect(collectCircle(grid, 0, 0, 20)).toEqual(beforeCircle)
+    expect(collectNeighbors(grid, 0, 20)).toEqual(beforeNeighbors)
+
+    const maskError = new RangeError('mask read failed')
+    let maskReads = 0
+    const failingMask: SpatialActiveMask = {
+      length: 3,
+      0: 1,
+      2: 1,
+      get 1(): boolean | number {
+        maskReads += 1
+        throw maskError
+      },
+    }
+    caught = undefined
+    try {
+      grid.rebuild(3, [5, 6, 7], [1, 1, 1], failingMask)
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBe(maskError)
+    expect(maskReads).toBe(1)
+    expect(grid.agentCount).toBe(2)
+    expect(grid.activeAgentCount).toBe(2)
+    expect(collectCircle(grid, 0, 0, 20)).toEqual(beforeCircle)
+    expect(collectNeighbors(grid, 0, 20)).toEqual(beforeNeighbors)
+
+    // Рост count за ёмкость с ошибкой в конце чтения тоже не публикует снимок.
+    let growthReads = 0
+    const failingGrowthX = Array.from({ length: 20 }, () => 5)
+    Object.defineProperty(failingGrowthX, 19, {
+      configurable: true,
+      get() {
+        growthReads += 1
+        throw coordinateError
+      },
+    })
+    caught = undefined
+    try {
+      grid.rebuild(20, failingGrowthX, Array(20).fill(1))
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBe(coordinateError)
+    expect(growthReads).toBe(1)
+    expect(grid.agentCount).toBe(2)
+    expect(grid.activeAgentCount).toBe(2)
+    expect(collectCircle(grid, 0, 0, 20)).toEqual(beforeCircle)
+    expect(collectNeighbors(grid, 0, 20)).toEqual(beforeNeighbors)
+
+    // Следующее успешное перестроение публикует новый снимок.
+    grid.rebuild(3, new Float64Array([5, 6, 7]), new Float64Array([1, 1, 1]))
+    expect(grid.agentCount).toBe(3)
+    expect(grid.activeAgentCount).toBe(3)
+    expect(collectCircle(grid, 0, 0, 20).map((neighbor) => neighbor.index)).toEqual([
+      0, 1, 2,
+    ])
+    expect(collectNeighbors(grid, 0, 20).map((neighbor) => neighbor.index)).toEqual([
+      1, 2,
+    ])
+
+    grid.rebuild(
+      20,
+      new Float64Array(20).fill(5),
+      new Float64Array(20).fill(1),
+    )
+    expect(grid.agentCount).toBe(20)
+    expect(grid.activeAgentCount).toBe(20)
+    expect(collectCircle(grid, 5, 1, 0).map((neighbor) => neighbor.index)).toEqual(
+      Array.from({ length: 20 }, (_, index) => index),
+    )
+  })
+
+  it('не читает ArrayLike повторно: геттеры координат и маски вызываются один раз', () => {
+    const grid = new SpatialHashGrid({
+      bounds: { x: -4.3, y: -1.25, width: 10.1, height: 8.7 },
+      cellSizeM: 2,
+    })
+    grid.rebuild(2, new Float64Array([1, 2]), new Float64Array([1, 1]))
+
+    const repeatError = new RangeError('unexpected repeated coordinate read')
+    let xReads = 0
+    const xs: ArrayLike<number> = {
+      length: 3,
+      0: 5,
+      2: 7,
+      get 1() {
+        xReads += 1
+        if (xReads > 1) throw repeatError
+        return 6
+      },
+    }
+    expect(() => grid.rebuild(3, xs, [1, 1, 1])).not.toThrow()
+    expect(xReads).toBe(1)
+    expect(grid.agentCount).toBe(3)
+    expect(grid.activeAgentCount).toBe(3)
+    expect(collectCircle(grid, 0, 0, 20).map((neighbor) => neighbor.index)).toEqual([
+      0, 1, 2,
+    ])
+    expect(collectNeighbors(grid, 0, 20).map((neighbor) => neighbor.index)).toEqual([
+      1, 2,
+    ])
+
+    let maskReads = 0
+    const mask: SpatialActiveMask = {
+      length: 3,
+      0: 1,
+      2: 1,
+      get 1() {
+        maskReads += 1
+        if (maskReads > 1) throw repeatError
+        return 1
+      },
+    }
+    expect(() =>
+      grid.rebuild(3, [5, 6, 7], [1, 1, 1], mask),
+    ).not.toThrow()
+    expect(maskReads).toBe(1)
+    expect(grid.agentCount).toBe(3)
+    expect(grid.activeAgentCount).toBe(3)
+    expect(collectNeighbors(grid, 0, 20).map((neighbor) => neighbor.index)).toEqual([
+      1, 2,
+    ])
+  })
+
   it('проверяет аргументы перестроения и запросов', () => {
     const grid = new SpatialHashGrid({
       bounds: { x: 0, y: 0, width: 10, height: 10 },
