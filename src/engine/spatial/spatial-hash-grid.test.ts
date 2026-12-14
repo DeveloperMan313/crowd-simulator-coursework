@@ -274,6 +274,62 @@ describe('SpatialHashGrid: точный круг и фильтрация', () =>
     expect(center.map((neighbor) => neighbor.index).sort()).toEqual([0, 1])
     expect(collectNeighbors(grid, 0, 0).map((neighbor) => neighbor.index)).toEqual([1])
   })
+
+  it('включает точную двоичную границу круга на смещённой карте для обоих API', () => {
+    const u = (2 ** 29 + 6) / 2 ** 31
+    const centerX = -1
+    const centerY = 1
+    const radius = 5 * u
+    const pointX = centerX + 3 * u
+    const pointY = centerY + 4 * u
+    const grid = new SpatialHashGrid({
+      bounds: { x: -4.3, y: -1.25, width: 10.1, height: 8.7 },
+      cellSizeM: 0.625,
+    })
+    const xs = new Float64Array([centerX, pointX, pointX, pointX])
+    const ys = new Float64Array([
+      centerY,
+      pointY,
+      pointY - 2 ** -30,
+      pointY + 2 ** -30,
+    ])
+    grid.rebuild(xs.length, xs, ys)
+
+    const circle = collectCircle(grid, centerX, centerY, radius)
+    expect(circle.map((neighbor) => neighbor.index).sort()).toEqual([0, 1, 2])
+    const neighbors = collectNeighbors(grid, 0, radius)
+    expect(neighbors.map((neighbor) => neighbor.index).sort()).toEqual([1, 2])
+  })
+
+  it('не включает точку непосредственно снаружи круга радиуса 2 м', () => {
+    const grid = new SpatialHashGrid({
+      bounds: { x: -4.3, y: -1.25, width: 10.1, height: 8.7 },
+      cellSizeM: 2,
+    })
+    const xs = new Float64Array([-1, 1, 1])
+    const ys = new Float64Array([1, 1, 1 + 2 ** -26])
+    grid.rebuild(xs.length, xs, ys)
+
+    const circle = collectCircle(grid, -1, 1, 2)
+    expect(circle.map((neighbor) => neighbor.index).sort()).toEqual([0, 1])
+    const neighbors = collectNeighbors(grid, 0, 2)
+    expect(neighbors.map((neighbor) => neighbor.index).sort()).toEqual([1])
+  })
+
+  it('при нулевом радиусе отличает совпадение от смещения 1e-200 в той же ячейке', () => {
+    const grid = new SpatialHashGrid({
+      bounds: { x: -4.3, y: -1.25, width: 10.1, height: 8.7 },
+      cellSizeM: 2,
+    })
+    const xs = new Float64Array([0, 0, 1e-200])
+    const ys = new Float64Array([0, 0, 0])
+    grid.rebuild(xs.length, xs, ys)
+
+    const circle = collectCircle(grid, 0, 0, 0)
+    expect(circle.map((neighbor) => neighbor.index).sort()).toEqual([0, 1])
+    const neighbors = collectNeighbors(grid, 0, 0)
+    expect(neighbors.map((neighbor) => neighbor.index).sort()).toEqual([1])
+  })
 })
 
 describe('SpatialHashGrid: сверка с полным перебором', () => {
@@ -394,6 +450,44 @@ describe('SpatialHashGrid: перестроение и ошибки', () => {
     const secondOrder = collectCircle(grid, 8.1, 8.05, 1.5)
     expect(secondOrder).toEqual(firstOrder)
     expect(firstOrder.map((neighbor) => neighbor.index)).toEqual([0, 2, 3, 4])
+  })
+
+  it('сохраняет предыдущий снимок после неудачного перестроения', () => {
+    const grid = new SpatialHashGrid({
+      bounds: { x: -4.3, y: -1.25, width: 10.1, height: 8.7 },
+      cellSizeM: 2,
+    })
+    const xs = new Float64Array([1, 2])
+    const ys = new Float64Array([1, 1])
+    grid.rebuild(xs.length, xs, ys)
+    const before = collectCircle(grid, 0, 0, 20)
+    expect(before.map((neighbor) => neighbor.index)).toEqual([0, 1])
+    expect(grid.agentCount).toBe(2)
+    expect(grid.activeAgentCount).toBe(2)
+
+    expect(() =>
+      grid.rebuild(2, new Float64Array([5, Number.NaN]), ys),
+    ).toThrow(RangeError)
+    expect(grid.agentCount).toBe(2)
+    expect(grid.activeAgentCount).toBe(2)
+    expect(collectCircle(grid, 0, 0, 20)).toEqual(before)
+    expect(collectNeighbors(grid, 0, 20).map((neighbor) => neighbor.index)).toEqual([1])
+
+    // Неудачное перестроение с уменьшением count тоже не публикует частичный снимок.
+    expect(() =>
+      grid.rebuild(1, new Float64Array([Number.NaN]), ys),
+    ).toThrow(RangeError)
+    expect(grid.agentCount).toBe(2)
+    expect(grid.activeAgentCount).toBe(2)
+    expect(collectCircle(grid, 0, 0, 20)).toEqual(before)
+
+    // Следующее успешное перестроение снова меняет снимок.
+    grid.rebuild(2, new Float64Array([5, 6]), ys)
+    expect(collectCircle(grid, 0, 0, 2)).toEqual([])
+    expect(collectCircle(grid, 5, 1, 2).map((neighbor) => neighbor.index)).toEqual([
+      0,
+      1,
+    ])
   })
 
   it('проверяет аргументы перестроения и запросов', () => {

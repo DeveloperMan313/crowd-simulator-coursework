@@ -6,6 +6,8 @@ export const DEFAULT_SPATIAL_CELL_SIZE_M = 2
 
 const MAX_ARRAY_LENGTH = 0x7fffffff
 const MIN_CAPACITY = 16
+const CIRCLE_FAST_PATH_RELATIVE_TOLERANCE = 1e-12
+const CIRCLE_FAST_PATH_ABSOLUTE_TOLERANCE = 1e-320
 
 export interface SpatialHashGridOptions {
   readonly bounds: MapBounds
@@ -138,6 +140,25 @@ export class SpatialHashGrid {
       throw new RangeError('Число агентов превышает длину маски активности')
     }
 
+    // Сначала проверяем все активные координаты, чтобы ошибка не оставила
+    // опубликованным частично построенный снимок.
+    for (let index = 0; index < count; index += 1) {
+      const isActive = activeMask ? Boolean(activeMask[index]) : true
+      if (!isActive) continue
+      const px = x[index]
+      const py = y[index]
+      if (
+        px === undefined ||
+        py === undefined ||
+        !isSupportedNumber(px) ||
+        !isSupportedNumber(py)
+      ) {
+        throw new RangeError(
+          `Координаты активного агента ${index} должны быть конечными числами`,
+        )
+      }
+    }
+
     this.ensureCapacity(count)
 
     const { columns, cellStart, cellCursor, agentCell } = this
@@ -151,18 +172,8 @@ export class SpatialHashGrid {
         this.active[index] = 0
         continue
       }
-      const px = x[index]
-      const py = y[index]
-      if (
-        px === undefined ||
-        py === undefined ||
-        !isSupportedNumber(px) ||
-        !isSupportedNumber(py)
-      ) {
-        throw new RangeError(
-          `Координаты активного агента ${index} должны быть конечными числами`,
-        )
-      }
+      const px = x[index]!
+      const py = y[index]!
       const column = this.columnForCoordinate(px)
       const row = this.rowForCoordinate(py)
       const cell = row * columns + column
@@ -273,10 +284,24 @@ export class SpatialHashGrid {
         for (let position = start; position < end; position += 1) {
           const candidate = sortedAgents[position]!
           if (candidate === excludedAgent) continue
-          const deltaX = positionX[candidate]! - x
-          const deltaY = positionY[candidate]! - y
+          const candidateX = positionX[candidate]!
+          const candidateY = positionY[candidate]!
+          const deltaX = candidateX - x
+          const deltaY = candidateY - y
           const distanceSquared = deltaX * deltaX + deltaY * deltaY
-          if (distanceSquared > radiusSquared) continue
+          if (
+            !isWithinCircle(
+              candidateX,
+              candidateY,
+              x,
+              y,
+              radius,
+              radiusSquared,
+              distanceSquared,
+            )
+          ) {
+            continue
+          }
           visited += 1
           if (visitor(candidate, deltaX, deltaY, distanceSquared) === false) {
             return visited
@@ -333,4 +358,80 @@ function clampCellCoordinate(coordinate: number, cellCount: number): number {
   if (coordinate <= 0) return 0
   if (coordinate >= cellCount) return cellCount - 1
   return coordinate
+}
+
+interface DyadicNumber {
+  mantissa: bigint
+  exponent: number
+}
+
+const exactDoubleBuffer = new ArrayBuffer(8)
+const exactDoubleView = new DataView(exactDoubleBuffer)
+
+function decomposeDyadic(value: number): DyadicNumber {
+  if (value === 0) return { mantissa: 0n, exponent: 0 }
+  exactDoubleView.setFloat64(0, value, false)
+  const bits = exactDoubleView.getBigUint64(0, false)
+  const sign = bits >> 63n ? -1n : 1n
+  const exponentBits = Number((bits >> 52n) & 0x7ffn)
+  const fraction = bits & ((1n << 52n) - 1n)
+  if (exponentBits === 0) {
+    return { mantissa: sign * fraction, exponent: -1074 }
+  }
+  return {
+    mantissa: sign * (fraction | (1n << 52n)),
+    exponent: exponentBits - 1023 - 52,
+  }
+}
+
+function exactSquaredDistanceDifference(
+  pointX: number,
+  pointY: number,
+  centerX: number,
+  centerY: number,
+  radius: number,
+): bigint {
+  const values = [pointX, pointY, centerX, centerY, radius].map(decomposeDyadic)
+  let minimumExponent = 0
+  for (const value of values) {
+    if (
+      value.mantissa !== 0n &&
+      value.exponent < minimumExponent
+    ) {
+      minimumExponent = value.exponent
+    }
+  }
+  const scaled = values.map(
+    (value) => value.mantissa << BigInt(value.exponent - minimumExponent),
+  )
+  const [pointXScaled, pointYScaled, centerXScaled, centerYScaled, radiusScaled] =
+    scaled as [bigint, bigint, bigint, bigint, bigint]
+  const deltaX = pointXScaled - centerXScaled
+  const deltaY = pointYScaled - centerYScaled
+  return deltaX * deltaX + deltaY * deltaY - radiusScaled * radiusScaled
+}
+
+function isWithinCircle(
+  pointX: number,
+  pointY: number,
+  centerX: number,
+  centerY: number,
+  radius: number,
+  radiusSquared: number,
+  distanceSquared: number,
+): boolean {
+  if (radius === 0) {
+    return pointX === centerX && pointY === centerY
+  }
+  const scale = distanceSquared + radiusSquared
+  const tolerance =
+    scale * CIRCLE_FAST_PATH_RELATIVE_TOLERANCE +
+    CIRCLE_FAST_PATH_ABSOLUTE_TOLERANCE
+  const difference = distanceSquared - radiusSquared
+  if (difference < -tolerance) return true
+  if (difference > tolerance) return false
+  return (
+    exactSquaredDistanceDifference(pointX, pointY, centerX, centerY, radius) <=
+    0n
+  )
 }
