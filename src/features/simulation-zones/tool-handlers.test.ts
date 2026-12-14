@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { ZoneAnalyticsConfig } from '@/engine/analytics'
 import type { Vec2 } from '@/models/common'
 import { worldToScreen } from '@/renderer/camera'
@@ -45,9 +45,7 @@ function makePointerEvent(
     metaKey: false,
     originalEvent: {
       defaultPrevented: false,
-      preventDefault() {
-        this.defaultPrevented = true
-      },
+      preventDefault() {},
     } as unknown as PointerEvent,
     ...overrides,
   }

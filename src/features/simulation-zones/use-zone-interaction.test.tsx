@@ -45,9 +45,7 @@ function makeEvent(
     metaKey: false,
     originalEvent: {
       defaultPrevented: false,
-      preventDefault() {
-        this.defaultPrevented = true
-      },
+      preventDefault() {},
     } as unknown as PointerEvent,
     ...overrides,
   }

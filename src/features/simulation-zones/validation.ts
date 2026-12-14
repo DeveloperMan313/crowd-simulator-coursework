@@ -94,6 +94,9 @@ export function validateZoneDraft(
   if (Object.keys(errors).length > 0) {
     return { ok: false, errors }
   }
+  if (!nameResult.success || !rectResult.success || !windowResult.success) {
+    return { ok: false, errors }
+  }
 
   return {
     ok: true,
