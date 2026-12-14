@@ -78,6 +78,33 @@ const draftTrackers: Record<DraftKey, DraftTracker> = {
 
 let importConflictGeneration = 0
 
+type SaveDocumentKind = 'map' | 'group' | 'schedule'
+
+// Очередь по типу и ID документа сериализует сами записи, даже если команды
+// используют разные экземпляры репозитория или соединения одной базы.
+const documentSaveQueues = new Map<string, Promise<void>>()
+
+function enqueueDocumentSave<T>(
+  kind: SaveDocumentKind,
+  id: string,
+  task: () => Promise<T>,
+): Promise<T> {
+  const key = `${kind}:${id}`
+  const previous = documentSaveQueues.get(key)
+  const result = previous === undefined ? task() : previous.then(task)
+  let tail: Promise<void>
+  tail = result.then(
+    () => {
+      if (documentSaveQueues.get(key) === tail) documentSaveQueues.delete(key)
+    },
+    () => {
+      if (documentSaveQueues.get(key) === tail) documentSaveQueues.delete(key)
+    },
+  )
+  documentSaveQueues.set(key, tail)
+  return result
+}
+
 function startDraftGeneration(key: DraftKey): number {
   const tracker = draftTrackers[key]
   tracker.generation += 1
@@ -187,9 +214,12 @@ export const useEditorStore = create<EditorState>()((set, get) => ({
       return { status: 'invalid', issues: formatZodIssues(parsed.error) }
     }
     const submittedDraftJson = JSON.stringify(draft)
+    const submitted = cloneValue(parsed.data)
     const tracker = draftTrackers.maps
     const { generation, seq } = beginDraftSave('maps')
-    const saved = await repository.saveMap(cloneValue(parsed.data))
+    const saved = await enqueueDocumentSave('map', submitted.id, () =>
+      repository.saveMap(cloneValue(submitted)),
+    )
     if (tracker.generation !== generation || seq <= tracker.lastAppliedSeq) {
       return { status: 'saved', entity: saved }
     }
@@ -234,9 +264,12 @@ export const useEditorStore = create<EditorState>()((set, get) => ({
       return { status: 'invalid', issues: formatZodIssues(parsed.error) }
     }
     const submittedDraftJson = JSON.stringify(draft)
+    const submitted = cloneValue(parsed.data)
     const tracker = draftTrackers.groups
     const { generation, seq } = beginDraftSave('groups')
-    const saved = await repository.saveGroup(cloneValue(parsed.data))
+    const saved = await enqueueDocumentSave('group', submitted.id, () =>
+      repository.saveGroup(cloneValue(submitted)),
+    )
     if (tracker.generation !== generation || seq <= tracker.lastAppliedSeq) {
       return { status: 'saved', entity: saved }
     }
@@ -281,9 +314,12 @@ export const useEditorStore = create<EditorState>()((set, get) => ({
       return { status: 'invalid', issues: formatZodIssues(parsed.error) }
     }
     const submittedDraftJson = JSON.stringify(draft)
+    const submitted = cloneValue(parsed.data)
     const tracker = draftTrackers.schedules
     const { generation, seq } = beginDraftSave('schedules')
-    const saved = await repository.saveSchedule(cloneValue(parsed.data))
+    const saved = await enqueueDocumentSave('schedule', submitted.id, () =>
+      repository.saveSchedule(cloneValue(submitted)),
+    )
     if (tracker.generation !== generation || seq <= tracker.lastAppliedSeq) {
       return { status: 'saved', entity: saved }
     }

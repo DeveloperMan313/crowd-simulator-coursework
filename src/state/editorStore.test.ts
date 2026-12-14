@@ -38,8 +38,15 @@ function createTestRepository() {
 
 function controlledRepository<T>(persist: (entity: T) => Promise<T>) {
   const calls: Array<{ entity: T; complete: () => Promise<T> }> = []
+  const waiters: Array<{ target: number; resolve: () => void }> = []
   return {
     calls,
+    waitForCalls: (target: number) => {
+      if (calls.length >= target) return Promise.resolve()
+      return new Promise<void>((resolve) => {
+        waiters.push({ target, resolve })
+      })
+    },
     save: (entity: T) => {
       let resolve!: (value: T) => void
       const promise = new Promise<T>((done) => {
@@ -53,6 +60,13 @@ function controlledRepository<T>(persist: (entity: T) => Promise<T>) {
           return saved
         },
       })
+      for (let index = waiters.length - 1; index >= 0; index -= 1) {
+        const waiter = waiters[index]!
+        if (calls.length >= waiter.target) {
+          waiters.splice(index, 1)
+          waiter.resolve()
+        }
+      }
       return promise
     },
   }
@@ -396,13 +410,15 @@ describe('Zustand-состояние редакторов', () => {
     expect((await repo.getSchedule(SCHEDULE_ID))?.name).toBe('Расписание A')
   })
 
-  it('поздний ответ A после фиксации B не откатывает базу и revert', async () => {
+  it('очередь сохраняет B после задержанного подтверждения A и revert возвращает B', async () => {
     const { repo } = createTestRepository()
     const initial = await repo.saveMap(makeMap())
     const committedA = deferred<MapEntity>()
     const ackA = deferred<void>()
+    const invoked: string[] = []
     const delayedAck = {
       saveMap: async (map: MapEntity) => {
+        invoked.push(map.name)
         if (map.name === 'Карта A') {
           const saved = await repo.saveMap(map)
           committedA.resolve(saved)
@@ -420,21 +436,18 @@ describe('Zustand-состояние редакторов', () => {
     expect((await repo.getMap(MAP_ID))?.name).toBe('Карта A')
 
     useEditorStore.getState().updateMapDraft((draft) => ({ ...draft, name: 'Карта B' }))
-    const savingB = await useEditorStore.getState().saveMapDraft(delayedAck)
-    expect(savingB.status).toBe('saved')
+    const savingB = useEditorStore.getState().saveMapDraft(delayedAck)
+    expect(invoked).toEqual(['Карта A'])
+
+    ackA.resolve()
+    await savingA
+    expect((await savingB).status).toBe('saved')
+    expect(invoked).toEqual(['Карта A', 'Карта B'])
     let slot = useEditorStore.getState().maps
     expect(slot.original?.name).toBe('Карта B')
     expect(slot.draft?.name).toBe('Карта B')
     expect(slot.dirty).toBe(false)
     expect((await repo.getMap(MAP_ID))?.name).toBe('Карта B')
-
-    ackA.resolve()
-    await savingA
-    expect((await repo.getMap(MAP_ID))?.name).toBe('Карта B')
-    slot = useEditorStore.getState().maps
-    expect(slot.original?.name).toBe('Карта B')
-    expect(slot.draft?.name).toBe('Карта B')
-    expect(slot.dirty).toBe(false)
 
     useEditorStore.getState().revertMapDraft()
     slot = useEditorStore.getState().maps
@@ -443,7 +456,7 @@ describe('Zustand-состояние редакторов', () => {
     expect(slot.dirty).toBe(false)
   })
 
-  it('ошибка второго сохранения не мешает позднему ответу первого обновить базу', async () => {
+  it('ошибка второго сохранения не откатывает базу первого', async () => {
     const { repo } = createTestRepository()
     const initial = await repo.saveMap(makeMap())
     const committedA = deferred<MapEntity>()
@@ -472,10 +485,10 @@ describe('Zustand-состояние редакторов', () => {
 
     useEditorStore.getState().updateMapDraft((draft) => ({ ...draft, name: 'Карта B' }))
     const savingB = useEditorStore.getState().saveMapDraft(failingSecondSave)
-    await expect(savingB).rejects.toThrow('Вторая запись не удалась')
 
     ackA.resolve()
     await savingA
+    await expect(savingB).rejects.toThrow('Вторая запись не удалась')
     expect((await repo.getMap(MAP_ID))?.name).toBe('Карта A')
     const slot = useEditorStore.getState().maps
     expect(slot.original?.name).toBe('Карта A')
@@ -487,13 +500,130 @@ describe('Zustand-состояние редакторов', () => {
     expect(useEditorStore.getState().maps.dirty).toBe(false)
   })
 
-  it('поздний ответ A не откатывает базу группы и расписания после B', async () => {
+  it('ошибка первого сохранения не блокирует следующую запись того же документа', async () => {
+    const { repo } = createTestRepository()
+    const initial = await repo.saveMap(makeMap())
+    const firstAttempt = deferred<MapEntity>()
+    const invoked: string[] = []
+    const adapter = {
+      saveMap: (map: MapEntity) => {
+        invoked.push(map.name)
+        if (map.name === 'Карта A') return firstAttempt.promise
+        return repo.saveMap(map)
+      },
+    }
+
+    useEditorStore.getState().openMapDraft(initial)
+    useEditorStore.getState().updateMapDraft((draft) => ({ ...draft, name: 'Карта A' }))
+    const savingA = useEditorStore.getState().saveMapDraft(adapter)
+    useEditorStore.getState().updateMapDraft((draft) => ({ ...draft, name: 'Карта B' }))
+    const savingB = useEditorStore.getState().saveMapDraft(adapter)
+    expect(invoked).toEqual(['Карта A'])
+
+    firstAttempt.reject(new Error('Первая запись не удалась'))
+    await expect(savingA).rejects.toThrow('Первая запись не удалась')
+    expect((await savingB).status).toBe('saved')
+    expect(invoked).toEqual(['Карта A', 'Карта B'])
+    expect((await repo.getMap(MAP_ID))?.name).toBe('Карта B')
+    expect(useEditorStore.getState().maps).toMatchObject({
+      original: { name: 'Карта B' },
+      draft: { name: 'Карта B' },
+      dirty: false,
+    })
+  })
+
+  it('сохранения разных документов не блокируют друг друга', async () => {
+    const { repo } = createTestRepository()
+    const mapOne = makeMap()
+    const mapTwo = makeMap({ id: 'map-2' })
+    await repo.saveMap(mapOne)
+    await repo.saveMap(mapTwo)
+    const gate = deferred<void>()
+    const invoked: string[] = []
+    const adapter = {
+      saveMap: async (map: MapEntity) => {
+        invoked.push(`${map.id}:${map.name}`)
+        if (map.id === MAP_ID) await gate.promise
+        return repo.saveMap(map)
+      },
+    }
+
+    useEditorStore.getState().openMapDraft(mapOne)
+    useEditorStore.getState().updateMapDraft((draft) => ({ ...draft, name: 'Первая A' }))
+    const savingOne = useEditorStore.getState().saveMapDraft(adapter)
+
+    useEditorStore.getState().openMapDraft(mapTwo)
+    useEditorStore.getState().updateMapDraft((draft) => ({ ...draft, name: 'Вторая B' }))
+    const savingTwo = useEditorStore.getState().saveMapDraft(adapter)
+    expect(invoked).toEqual([`${MAP_ID}:Первая A`, 'map-2:Вторая B'])
+
+    expect((await savingTwo).status).toBe('saved')
+    expect((await repo.getMap('map-2'))?.name).toBe('Вторая B')
+    expect(useEditorStore.getState().maps).toMatchObject({
+      original: { name: 'Вторая B' },
+      draft: { name: 'Вторая B' },
+      dirty: false,
+    })
+
+    gate.resolve()
+    await savingOne
+    expect((await repo.getMap(MAP_ID))?.name).toBe('Первая A')
+    expect(useEditorStore.getState().maps).toMatchObject({
+      original: { name: 'Вторая B' },
+      draft: { name: 'Вторая B' },
+      dirty: false,
+    })
+  })
+
+  it('сериализует записи одного документа через разные экземпляры репозитория', async () => {
+    const { db, repo } = createTestRepository()
+    const secondDb = createDatabase(db.name)
+    databases.push(secondDb)
+    const secondRepo = new LocalRepository(secondDb)
+    const initial = await repo.saveMap(makeMap())
+    const gate = deferred<void>()
+    const invoked: string[] = []
+    const firstAdapter = {
+      saveMap: async (map: MapEntity) => {
+        invoked.push(`первый:${map.name}`)
+        await gate.promise
+        return repo.saveMap(map)
+      },
+    }
+    const secondAdapter = {
+      saveMap: async (map: MapEntity) => {
+        invoked.push(`второй:${map.name}`)
+        return secondRepo.saveMap(map)
+      },
+    }
+
+    useEditorStore.getState().openMapDraft(initial)
+    useEditorStore.getState().updateMapDraft((draft) => ({ ...draft, name: 'Карта A' }))
+    const savingA = useEditorStore.getState().saveMapDraft(firstAdapter)
+    useEditorStore.getState().updateMapDraft((draft) => ({ ...draft, name: 'Карта B' }))
+    const savingB = useEditorStore.getState().saveMapDraft(secondAdapter)
+    expect(invoked).toEqual(['первый:Карта A'])
+
+    gate.resolve()
+    await Promise.all([savingA, savingB])
+    expect(invoked).toEqual(['первый:Карта A', 'второй:Карта B'])
+    expect((await secondRepo.getMap(MAP_ID))?.name).toBe('Карта B')
+    expect(useEditorStore.getState().maps).toMatchObject({
+      original: { name: 'Карта B' },
+      draft: { name: 'Карта B' },
+      dirty: false,
+    })
+  })
+
+  it('очередь сохраняет B группы и расписания после ответа A', async () => {
     const group = makeGroup()
     const schedule = makeSchedule()
     const groupA = deferred<GroupEntity>()
     const groupB = deferred<GroupEntity>()
     const scheduleA = deferred<ScheduleEntity>()
     const scheduleB = deferred<ScheduleEntity>()
+    const groupInvoked: string[] = []
+    const scheduleInvoked: string[] = []
 
     useEditorStore.getState().openGroupDraft(group)
     useEditorStore.getState().openScheduleDraft(schedule)
@@ -501,33 +631,59 @@ describe('Zustand-состояние редакторов', () => {
     useEditorStore
       .getState()
       .updateScheduleDraft((draft) => ({ ...draft, name: 'Расписание A' }))
-    const savingGroupA = useEditorStore
-      .getState()
-      .saveGroupDraft({ saveGroup: () => groupA.promise })
-    const savingScheduleA = useEditorStore
-      .getState()
-      .saveScheduleDraft({ saveSchedule: () => scheduleA.promise })
+    const savingGroupA = useEditorStore.getState().saveGroupDraft({
+      saveGroup: (entity) => {
+        groupInvoked.push(entity.name)
+        return groupA.promise
+      },
+    })
+    const savingScheduleA = useEditorStore.getState().saveScheduleDraft({
+      saveSchedule: (entity) => {
+        scheduleInvoked.push(entity.name)
+        return scheduleA.promise
+      },
+    })
 
     useEditorStore.getState().updateGroupDraft((draft) => ({ ...draft, name: 'Группа B' }))
     useEditorStore
       .getState()
       .updateScheduleDraft((draft) => ({ ...draft, name: 'Расписание B' }))
-    const savingGroupB = useEditorStore
-      .getState()
-      .saveGroupDraft({ saveGroup: () => groupB.promise })
-    const savingScheduleB = useEditorStore
-      .getState()
-      .saveScheduleDraft({ saveSchedule: () => scheduleB.promise })
+    const savingGroupB = useEditorStore.getState().saveGroupDraft({
+      saveGroup: (entity) => {
+        groupInvoked.push(entity.name)
+        return groupB.promise
+      },
+    })
+    const savingScheduleB = useEditorStore.getState().saveScheduleDraft({
+      saveSchedule: (entity) => {
+        scheduleInvoked.push(entity.name)
+        return scheduleB.promise
+      },
+    })
+    expect(groupInvoked).toEqual(['Группа A'])
+    expect(scheduleInvoked).toEqual(['Расписание A'])
+
+    groupA.resolve({ ...group, name: 'Группа A' })
+    scheduleA.resolve({ ...schedule, name: 'Расписание A' })
+    await savingGroupA
+    await savingScheduleA
+    expect(useEditorStore.getState().groups).toMatchObject({
+      original: { name: 'Группа A' },
+      draft: { name: 'Группа B' },
+      dirty: true,
+    })
+    expect(useEditorStore.getState().schedules).toMatchObject({
+      original: { name: 'Расписание A' },
+      draft: { name: 'Расписание B' },
+      dirty: true,
+    })
 
     groupB.resolve({ ...group, name: 'Группа B' })
     scheduleB.resolve({ ...schedule, name: 'Расписание B' })
     await savingGroupB
     await savingScheduleB
-    groupA.resolve({ ...group, name: 'Группа A' })
-    scheduleA.resolve({ ...schedule, name: 'Расписание A' })
-    await savingGroupA
-    await savingScheduleA
-
+    expect(groupInvoked).toEqual(['Группа A', 'Группа B'])
+    expect(scheduleInvoked).toEqual(['Расписание A', 'Расписание B'])
     expect(useEditorStore.getState().groups).toMatchObject({
       original: { name: 'Группа B' },
       draft: { name: 'Группа B' },
@@ -615,6 +771,7 @@ describe('Zustand-состояние редакторов', () => {
     const savingA = useEditorStore.getState().saveMapDraft({ saveMap: controlled.save })
     useEditorStore.getState().updateMapDraft((draft) => ({ ...draft, name: 'Карта B' }))
     const savingB = useEditorStore.getState().saveMapDraft({ saveMap: controlled.save })
+    expect(controlled.calls.map((call) => call.entity.name)).toEqual(['Карта A'])
 
     await controlled.calls[0]!.complete()
     await savingA
@@ -624,6 +781,8 @@ describe('Zustand-состояние редакторов', () => {
     expect(slot.dirty).toBe(true)
     expect((await repo.getMap(MAP_ID))?.name).toBe('Карта A')
 
+    await controlled.waitForCalls(2)
+    expect(controlled.calls.map((call) => call.entity.name)).toEqual(['Карта A', 'Карта B'])
     await controlled.calls[1]!.complete()
     await savingB
     slot = useEditorStore.getState().maps
