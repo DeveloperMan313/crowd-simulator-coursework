@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { Diagnostic } from '@/models/diagnostics'
-import type {
-  ExchangeDocumentSchedule,
-  FormatIssue,
+import {
+  formatZodIssues,
+  type ExchangeDocumentSchedule,
+  type FormatIssue,
 } from '@/models/documents'
 import type { GroupEntity } from '@/models/group'
 import type { MapEntity } from '@/models/map'
-import type { ScheduleEntity } from '@/models/schedule'
+import { ScheduleSchema, type ScheduleEntity } from '@/models/schedule'
 import type {
   ImportConflict,
   ImportConflictReason,
@@ -88,6 +89,82 @@ function scheduleDraftMatchesSnapshot(snapshot: ScheduleDraftSnapshot): boolean 
     slot.original === snapshot.original &&
     slot.dirty === snapshot.dirty
   )
+}
+
+const scheduleSaveQueues = new Map<string, Promise<void>>()
+
+function enqueueScheduleSave<T>(
+  scheduleId: string,
+  task: () => Promise<T>,
+): Promise<T> {
+  const previous = scheduleSaveQueues.get(scheduleId)
+  const result = previous === undefined ? task() : previous.then(task)
+  let tail: Promise<void>
+  tail = result.then(
+    () => {
+      if (scheduleSaveQueues.get(scheduleId) === tail) {
+        scheduleSaveQueues.delete(scheduleId)
+      }
+    },
+    () => {
+      if (scheduleSaveQueues.get(scheduleId) === tail) {
+        scheduleSaveQueues.delete(scheduleId)
+      }
+    },
+  )
+  scheduleSaveQueues.set(scheduleId, tail)
+  return result
+}
+
+/**
+ * Применяет результат явного сохранения к тому же открытому слоту.
+ * Если пользователь успел изменить черновик, живая правка остаётся, а база
+ * отката обновляется по фактически записанному документу. Другой слот не трогаем.
+ */
+function applySavedScheduleBase(
+  scheduleId: string,
+  saved: ScheduleEntity,
+  submittedDraftJson: string,
+): void {
+  const slot = useEditorStore.getState().schedules
+  if (!slot.draft || slot.draft.id !== scheduleId) return
+  const savedCopy = structuredClone(saved)
+  if (JSON.stringify(slot.draft) === submittedDraftJson) {
+    useEditorStore.setState({
+      schedules: {
+        original: savedCopy,
+        draft: structuredClone(savedCopy),
+        dirty: false,
+      },
+    })
+    return
+  }
+  useEditorStore.setState({
+    schedules: {
+      original: savedCopy,
+      draft: slot.draft,
+      dirty: JSON.stringify(slot.draft) !== JSON.stringify(savedCopy),
+    },
+  })
+}
+
+/**
+ * Поздняя асинхронная замена того же ID: не затираем живую правку, но
+ * актуализируем базу отката по фактически записанному документу.
+ */
+function applyImportedScheduleBase(imported: ScheduleEntity): boolean {
+  const slot = useEditorStore.getState().schedules
+  if (!slot.draft || slot.draft.id !== imported.id) return false
+  const savedCopy = structuredClone(imported)
+  const same = JSON.stringify(slot.draft) === JSON.stringify(savedCopy)
+  useEditorStore.setState({
+    schedules: {
+      original: savedCopy,
+      draft: same ? structuredClone(savedCopy) : slot.draft,
+      dirty: !same,
+    },
+  })
+  return true
 }
 
 export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) {
@@ -204,6 +281,9 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
             result.diagnostics,
           )
         } else {
+          if (applyImportedScheduleBase(result.entity as ScheduleEntity)) {
+            setAutoPeriodSuggestion(false)
+          }
           setNotice({
             tone: result.diagnostics.length > 0 ? 'warning' : 'info',
             message: `Расписание «${result.entity.name}» импортировано в IndexedDB, но более новый черновик не заменён`,
@@ -409,16 +489,31 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
     [handleImportResult, repository],
   )
 
-  const saveCurrentSchedule = useCallback(async (): Promise<void> => {
-    const current = useEditorStore.getState().schedules.draft
-    if (!current) {
+  const saveCurrentSchedule = useCallback(async (): Promise<boolean> => {
+    // Снимок и структурная проверка фиксируются синхронно, до первого await.
+    const slot = useEditorStore.getState().schedules
+    const currentDraft = slot.draft
+    if (!currentDraft) {
       setNotice({ tone: 'warning', message: 'Расписание не открыто' })
-      return
+      return false
     }
+    const submitted = structuredClone(currentDraft)
+    const submittedJson = JSON.stringify(submitted)
+    const submittedId = submitted.id
+    const parsed = ScheduleSchema.safeParse(submitted)
+    if (!parsed.success) {
+      setNotice({
+        tone: 'error',
+        message:
+          'Сохранение расписания заблокировано: черновик не прошёл проверку схемы',
+        issues: formatZodIssues(parsed.error),
+      })
+      return false
+    }
+    const prepared = parsed.data
     setBusy(true)
     try {
-      // Читаем актуальные карты и группы, чтобы заметить удалённые точки или
-      // группы, даже если они изменились после открытия черновика.
+      // Ссылки проверяем по актуальным картам и группам, но по снимку на момент клика.
       const snapshot = await loadStoredScheduleData(repository)
       setStoredSchedules(snapshot.schedules)
       setStoredMaps(snapshot.maps)
@@ -426,8 +521,8 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
       setStorageDiagnostics(snapshot.diagnostics)
       updateStoredIds(new Set(snapshot.schedules.map((schedule) => schedule.id)))
 
-      const map = snapshot.maps.find((item) => item.id === current.mapId)
-      const analysis = analyzeScheduleDraft(current, {
+      const map = snapshot.maps.find((item) => item.id === submitted.mapId)
+      const analysis = analyzeScheduleDraft(submitted, {
         map,
         groups: snapshot.groups,
       })
@@ -440,28 +535,20 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
             ? { diagnostics: analysis.unresolvedLinks }
             : {}),
         })
-        return
+        return false
       }
 
-      const result = await useEditorStore
-        .getState()
-        .saveScheduleDraft(repository)
-      if (result.status === 'saved') {
-        await refreshData()
-        setAutoPeriodSuggestion(false)
-        setNotice({
-          tone: 'success',
-          message: `Расписание «${result.entity.name}» сохранено в IndexedDB`,
-        })
-      } else if (result.status === 'invalid') {
-        setNotice({
-          tone: 'error',
-          message: 'Черновик расписания не прошёл проверку схемы',
-          issues: result.issues,
-        })
-      } else {
-        setNotice({ tone: 'warning', message: 'Расписание не открыто' })
-      }
+      const saved = await enqueueScheduleSave(submittedId, () =>
+        repository.saveSchedule(structuredClone(prepared)),
+      )
+      applySavedScheduleBase(submittedId, saved, submittedJson)
+      await refreshData()
+      setAutoPeriodSuggestion(false)
+      setNotice({
+        tone: 'success',
+        message: `Расписание «${saved.name}» сохранено в IndexedDB`,
+      })
+      return true
     } catch (error) {
       setNotice({
         tone: 'error',
@@ -469,6 +556,7 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
           error instanceof Error ? error.message : 'неизвестная ошибка'
         }`,
       })
+      return false
     } finally {
       setBusy(false)
     }
@@ -563,6 +651,18 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
     [openDraft, pendingMapChange],
   )
 
+  const discardPendingChanges = useCallback((): void => {
+    const slot = useEditorStore.getState().schedules
+    const current = slot.draft
+    if (!current) return
+    setAutoPeriodSuggestion(false)
+    if (storedIdsRef.current.has(current.id)) {
+      useEditorStore.getState().revertScheduleDraft()
+    } else {
+      useEditorStore.getState().clearScheduleDraft()
+    }
+  }, [])
+
   const dismissNotice = useCallback((): void => {
     setNotice(null)
   }, [])
@@ -592,6 +692,7 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
     saveCurrentSchedule,
     downloadCurrentSchedule,
     revertCurrentSchedule,
+    discardPendingChanges,
     confirmPendingReplacement,
     cancelPendingReplacement,
     resolveImportConflict,

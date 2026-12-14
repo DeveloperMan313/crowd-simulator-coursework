@@ -425,6 +425,267 @@ describe('документы расписания поверх Zustand и Indexe
     expect(await repo.getSchedule('schedule-late')).toBeDefined()
   }, 20000)
 
+  it('фиксирует снимок сохранения до первого await и не теряет последующие правки', async () => {
+    const repo = createRepo()
+    await repo.saveMap(makeMap())
+    await repo.saveGroup(makeGroup())
+    const saved = makeSchedule({ id: 'schedule-save-snapshot', name: 'Оригинал' })
+    await repo.saveSchedule(saved)
+    const { result } = setup(repo)
+    await waitFor(() => expect(result.current.loading).toBe(false))
+    act(() => {
+      result.current.openStoredSchedule(saved)
+    })
+    await waitFor(() => expect(result.current.draft?.id).toBe(saved.id))
+    act(() => {
+      useEditorStore.getState().updateScheduleDraft((schedule) => ({
+        ...schedule,
+        name: 'Снимок в момент команды',
+      }))
+    })
+
+    const originalReadMaps = repo.readMaps.bind(repo)
+    let releaseReads!: () => void
+    const gate = new Promise<void>((resolve) => {
+      releaseReads = resolve
+    })
+    vi.spyOn(repo, 'readMaps').mockImplementationOnce(async () => {
+      const value = await originalReadMaps()
+      await gate
+      return value
+    })
+
+    let savePromise!: Promise<boolean>
+    act(() => {
+      savePromise = result.current.saveCurrentSchedule()
+    })
+    await waitFor(() => expect(repo.readMaps).toHaveBeenCalled())
+    act(() => {
+      useEditorStore.getState().updateScheduleDraft((schedule) => ({
+        ...schedule,
+        name: 'Следующая несохранённая правка',
+      }))
+    })
+    releaseReads()
+    await act(async () => {
+      expect(await savePromise).toBe(true)
+    })
+    await waitFor(() =>
+      expect(result.current.notice?.message).toContain('сохранено'),
+    )
+    expect((await repo.getSchedule(saved.id))?.name).toBe(
+      'Снимок в момент команды',
+    )
+    expect(result.current.draft?.name).toBe('Следующая несохранённая правка')
+    expect(result.current.draftDirty).toBe(true)
+    expect(result.current.hasUnsavedChanges).toBe(true)
+
+    act(() => {
+      result.current.revertCurrentSchedule()
+    })
+    expect(result.current.draft?.name).toBe('Снимок в момент команды')
+    expect(result.current.draftDirty).toBe(false)
+  }, 20000)
+
+  it('валидирует снимок на момент клика, даже если ссылку исправили во время чтения', async () => {
+    const repo = createRepo()
+    await repo.saveMap(makeMap())
+    await repo.saveGroup(makeGroup())
+    const saved = makeSchedule({
+      id: 'schedule-save-invalid-snapshot',
+      destinationPointId: 'missing-room',
+    })
+    await repo.saveSchedule(saved)
+    const { result } = setup(repo)
+    await waitFor(() => expect(result.current.loading).toBe(false))
+    act(() => {
+      result.current.openStoredSchedule(saved)
+    })
+    await waitFor(() => expect(result.current.draft?.id).toBe(saved.id))
+
+    const originalReadMaps = repo.readMaps.bind(repo)
+    let releaseReads!: () => void
+    const gate = new Promise<void>((resolve) => {
+      releaseReads = resolve
+    })
+    vi.spyOn(repo, 'readMaps').mockImplementationOnce(async () => {
+      const value = await originalReadMaps()
+      await gate
+      return value
+    })
+
+    let savePromise!: Promise<boolean>
+    act(() => {
+      savePromise = result.current.saveCurrentSchedule()
+    })
+    await waitFor(() => expect(repo.readMaps).toHaveBeenCalled())
+    act(() => {
+      useEditorStore.getState().updateScheduleDraft((schedule) => ({
+        ...schedule,
+        records: schedule.records.map((record) => ({
+          ...record,
+          destinationPointId: ROOM_POINT_ID,
+        })),
+      }))
+    })
+    releaseReads()
+    await act(async () => {
+      expect(await savePromise).toBe(false)
+    })
+    expect(result.current.notice?.tone).toBe('error')
+    expect(result.current.notice?.message).toContain('заблокировано')
+    expect((await repo.getSchedule(saved.id))?.records[0]?.destinationPointId).toBe(
+      'missing-room',
+    )
+    expect(result.current.draft?.records[0]?.destinationPointId).toBe(
+      ROOM_POINT_ID,
+    )
+  }, 20000)
+
+  it('при поздней замене того же ID сохраняет живую правку и актуализирует базу отката', async () => {
+    const repo = createRepo()
+    await repo.saveMap(makeMap())
+    await repo.saveGroup(makeGroup())
+    const stored = makeSchedule({
+      id: 'schedule-late-same-id',
+      name: 'Оригинал',
+    })
+    await repo.saveSchedule(stored)
+    const { result } = setup(repo)
+    await waitFor(() => expect(result.current.loading).toBe(false))
+    act(() => {
+      result.current.openStoredSchedule(stored)
+    })
+    await waitFor(() => expect(result.current.draft?.id).toBe(stored.id))
+
+    const incoming = makeSchedule({
+      id: stored.id,
+      name: 'Новая сохранённая версия из файла',
+    })
+    const formatted = formatScheduleDocument(incoming)
+    expect(formatted.ok).toBe(true)
+    if (!formatted.ok) return
+    act(() => {
+      result.current.importScheduleJson(formatted.json, formatted.fileName)
+    })
+    await waitFor(() => expect(result.current.pendingImport?.reason).toBe('exists'))
+
+    const originalImport = repo.importDocument.bind(repo)
+    let releaseImport!: () => void
+    const gate = new Promise<void>((resolve) => {
+      releaseImport = resolve
+    })
+    vi.spyOn(repo, 'importDocument').mockImplementationOnce(
+      async (document, options) => {
+        const value = await originalImport(document, options)
+        await gate
+        return value
+      },
+    )
+
+    let resolvePromise!: Promise<void>
+    act(() => {
+      resolvePromise = result.current.resolveImportConflict('replace')
+    })
+    await waitFor(async () => {
+      expect((await repo.getSchedule(stored.id))?.name).toBe(
+        'Новая сохранённая версия из файла',
+      )
+    })
+    act(() => {
+      useEditorStore.getState().updateScheduleDraft((schedule) => ({
+        ...schedule,
+        name: 'Локальные правки после подтверждения',
+      }))
+    })
+    releaseImport()
+    await act(async () => {
+      await resolvePromise
+    })
+    await waitFor(() =>
+      expect(result.current.notice?.message).toContain(
+        'более новый черновик не заменён',
+      ),
+    )
+    expect(result.current.draft?.name).toBe(
+      'Локальные правки после подтверждения',
+    )
+    expect((await repo.getSchedule(stored.id))?.name).toBe(
+      'Новая сохранённая версия из файла',
+    )
+    expect(result.current.draftDirty).toBe(true)
+
+    act(() => {
+      result.current.revertCurrentSchedule()
+    })
+    expect(result.current.draft?.name).toBe('Новая сохранённая версия из файла')
+    expect(result.current.draftDirty).toBe(false)
+    expect(useEditorStore.getState().schedules.original?.name).toBe(
+      'Новая сохранённая версия из файла',
+    )
+  }, 20000)
+
+  it('не трогает другой открытый слот при позднем импорте', async () => {
+    const repo = createRepo()
+    await repo.saveMap(makeMap())
+    await repo.saveGroup(makeGroup())
+    const first = makeSchedule({ id: 'schedule-first-slot', name: 'Первый слот' })
+    const second = makeSchedule({ id: 'schedule-second-slot', name: 'Второй слот' })
+    await repo.saveSchedule(first)
+    await repo.saveSchedule(second)
+    const { result } = setup(repo)
+    await waitFor(() =>
+      expect(
+        result.current.storedSchedules.some((item) => item.id === first.id),
+      ).toBe(true),
+    )
+    act(() => {
+      result.current.openStoredSchedule(first)
+    })
+    await waitFor(() => expect(result.current.draft?.id).toBe(first.id))
+
+    const formatted = formatScheduleDocument({ ...first, name: 'Из файла' })
+    expect(formatted.ok).toBe(true)
+    if (!formatted.ok) return
+    act(() => {
+      result.current.importScheduleJson(formatted.json, formatted.fileName)
+    })
+    await waitFor(() => expect(result.current.pendingImport?.reason).toBe('exists'))
+
+    const originalImport = repo.importDocument.bind(repo)
+    let releaseImport!: () => void
+    const gate = new Promise<void>((resolve) => {
+      releaseImport = resolve
+    })
+    vi.spyOn(repo, 'importDocument').mockImplementationOnce(
+      async (document, options) => {
+        const value = await originalImport(document, options)
+        await gate
+        return value
+      },
+    )
+    let resolvePromise!: Promise<void>
+    act(() => {
+      resolvePromise = result.current.resolveImportConflict('replace')
+    })
+    await waitFor(async () => {
+      expect((await repo.getSchedule(first.id))?.name).toBe('Из файла')
+    })
+    act(() => {
+      result.current.openStoredSchedule(second)
+    })
+    await waitFor(() => expect(result.current.draft?.id).toBe(second.id))
+    releaseImport()
+    await act(async () => {
+      await resolvePromise
+    })
+    await waitFor(() => expect(result.current.busy).toBe(false))
+    expect(result.current.draft?.id).toBe(second.id)
+    expect(result.current.draft?.name).toBe('Второй слот')
+    expect(useEditorStore.getState().schedules.original?.name).toBe('Второй слот')
+    expect((await repo.getSchedule(first.id))?.name).toBe('Из файла')
+  }, 20000)
+
   it('блокирует сохранение, если точка карты исчезла после открытия', async () => {
     const repo = createRepo()
     const map = makeMap()

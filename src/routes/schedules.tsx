@@ -1,19 +1,29 @@
+import { useState } from 'react'
 import { createFileRoute } from '@tanstack/react-router'
 import {
   ScheduleDialogs,
   ScheduleEditorPanel,
+  ScheduleRouteGuard,
   ScheduleWorkspace,
   useScheduleDocuments,
+  type ScheduleDocumentsController,
 } from '@/features/schedule-editor'
 
 export const Route = createFileRoute('/schedules')({
-  component: SchedulesPage,
+  component: SchedulesRoutePage,
 })
 
-export function SchedulesPage() {
-  const documents = useScheduleDocuments()
+function SchedulesPageView({
+  documents,
+  withRouteGuard,
+}: {
+  documents: ScheduleDocumentsController
+  withRouteGuard: boolean
+}) {
+  const [routeBlocked, setRouteBlocked] = useState(false)
   const hasDialog = Boolean(
-    documents.pendingMapChange ||
+    routeBlocked ||
+      documents.pendingMapChange ||
       documents.pendingReplacement ||
       documents.pendingImport,
   )
@@ -34,6 +44,22 @@ export function SchedulesPage() {
       </div>
 
       <ScheduleDialogs documents={documents} />
+      {withRouteGuard && (
+        <ScheduleRouteGuard
+          documents={documents}
+          onBlockedChange={setRouteBlocked}
+        />
+      )}
     </div>
   )
+}
+
+function SchedulesRoutePage() {
+  const documents = useScheduleDocuments()
+  return <SchedulesPageView documents={documents} withRouteGuard />
+}
+
+export function SchedulesPage() {
+  const documents = useScheduleDocuments()
+  return <SchedulesPageView documents={documents} withRouteGuard={false} />
 }

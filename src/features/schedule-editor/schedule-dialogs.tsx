@@ -26,7 +26,7 @@ function conflictReasonText(reason: 'exists' | 'changed' | 'deleted'): string {
   }
 }
 
-function ModalShell({
+export function ScheduleModal({
   titleId,
   testId,
   children,
@@ -118,7 +118,7 @@ export function ScheduleDialogs({
   if (pendingMapChange) {
     const dialogTitleId = 'schedule-map-change-dialog-title'
     return (
-      <ModalShell
+      <ScheduleModal
         key="map-change"
         titleId={dialogTitleId}
         testId="map-change-dialog"
@@ -163,14 +163,14 @@ export function ScheduleDialogs({
             Перезаписать расписание
           </Button>
         </div>
-      </ModalShell>
+      </ScheduleModal>
     )
   }
 
   if (pendingReplacement) {
     const dialogTitleId = 'schedule-unsaved-dialog-title'
     return (
-      <ModalShell
+      <ScheduleModal
         key="unsaved"
         titleId={dialogTitleId}
         testId="unsaved-dialog"
@@ -203,7 +203,7 @@ export function ScheduleDialogs({
             Продолжить без сохранения
           </Button>
         </div>
-      </ModalShell>
+      </ScheduleModal>
     )
   }
 
@@ -217,7 +217,7 @@ export function ScheduleDialogs({
   const existing = pendingImport.existing
 
   return (
-    <ModalShell
+    <ScheduleModal
       key="import-conflict"
       titleId={dialogTitleId}
       testId="import-conflict-dialog"
@@ -263,6 +263,6 @@ export function ScheduleDialogs({
           {pendingImport.reason === 'deleted' ? 'Импортировать' : 'Заменить'}
         </Button>
       </div>
-    </ModalShell>
+    </ScheduleModal>
   )
 }
