@@ -1,3 +1,4 @@
+import type { ZoneAnalyticsConfig } from '@/engine/analytics'
 import type { Vec2 } from '@/models/common'
 import type { Diagnostic } from '@/models/diagnostics'
 import type { GroupEntity } from '@/models/group'
@@ -39,6 +40,13 @@ export interface SimulationLaunchInput {
   readonly settings?: SimulationSettingsInput
   /** Выключенный рендер не останавливает расчёт и не меняет модельные шаги. */
   readonly renderEnabled?: boolean
+  /** Начальные зоны аналитики; наблюдение начинается с периода запуска. */
+  readonly zones?: readonly ZoneAnalyticsConfig[]
+}
+
+export interface SimulationAnalyticsReportMetaInput {
+  readonly id?: string
+  readonly name?: string
 }
 
 export interface AppliedSimulationSettings {
@@ -66,6 +74,8 @@ export interface SimulationLaunchSnapshot {
   readonly period: ExperimentPeriod
   readonly appliedSettings: AppliedSimulationSettings
   readonly renderEnabled: boolean
+  /** Присутствует, если при запуске заданы начальные зоны аналитики. */
+  readonly zones?: readonly ZoneAnalyticsConfig[]
 }
 
 export interface SimulationLaunchIssue {

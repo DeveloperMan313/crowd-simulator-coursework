@@ -18,6 +18,7 @@ export interface SmallSceneOptions {
   readonly records?: ScheduleRecord[]
   readonly bindings?: ScheduleEntity['groupBindings']
   readonly startPointId?: string
+  readonly zones?: SimulationLaunchInput['zones']
 }
 
 export function makeStartMap(
@@ -129,6 +130,7 @@ export function makeSmallLaunchInput(
     ...(options.renderEnabled !== undefined
       ? { renderEnabled: options.renderEnabled }
       : {}),
+    ...(options.zones !== undefined ? { zones: options.zones } : {}),
   }
 }
 

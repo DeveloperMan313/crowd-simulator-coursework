@@ -5,6 +5,7 @@ export {
   type PointLoadState,
   type SelectedAgentDetails,
   type SimulationAgentDescriptor,
+  type SimulationAnalyticsReportMetaInput,
   type SimulationLaunchInput,
   type SimulationLaunchIssue,
   type SimulationLaunchResult,
@@ -40,3 +41,14 @@ export {
   SimulationRun,
   type SimulationRunOptions,
 } from './simulation-run'
+export {
+  SimulationZoneConfigSchema,
+  isValidSimulationZoneId,
+  parseSimulationAnalyticsReportMeta,
+  parseSimulationZoneConfig,
+  parseSimulationZones,
+  type ReportMetaParseResult,
+  type ZoneConfigListParseResult,
+  type ZoneConfigParseIssue,
+  type ZoneConfigParseResult,
+} from './zones'

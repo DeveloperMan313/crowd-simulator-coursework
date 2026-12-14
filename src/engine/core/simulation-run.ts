@@ -1,8 +1,16 @@
+import {
+  ZoneAnalyticsAccumulator,
+  type ZoneAnalyticsConfig,
+  type ZoneAnalyticsReportMeta,
+  type ZoneAnalyticsSummary,
+} from '@/engine/analytics'
+import type { AnalyticsEntity } from '@/models/analytics'
 import type {
   AppliedSimulationSettings,
   PointLoadState,
   SelectedAgentDetails,
   SimulationAgentDescriptor,
+  SimulationAnalyticsReportMetaInput,
   SimulationLaunchSnapshot,
   SimulationPreparationProgress,
   SimulationStateSnapshot,
@@ -15,6 +23,8 @@ import {
   type ScheduleAgent,
 } from '@/engine/schedules'
 import { tryParseLocalDateTime } from '@/models/time'
+import { IdSchema, NameSchema } from '@/models/common'
+import { parseSimulationAnalyticsReportMeta, parseSimulationZoneConfig } from './zones'
 import {
   createSimulationPhysics,
   prepareSimulationNavigation,
@@ -55,6 +65,7 @@ export class SimulationRun {
   private activeMask: Uint8Array = new Uint8Array(0)
   private goalPointIds: (string | null)[] = []
   private selectedAgentId: string | null = null
+  private analytics: ZoneAnalyticsAccumulator
 
   constructor(
     launch: SimulationLaunchSnapshot,
@@ -68,6 +79,10 @@ export class SimulationRun {
     if (this.periodEndMs <= this.periodStartMs) {
       throw new RangeError('Период запуска должен иметь конец позже начала')
     }
+    this.analytics = new ZoneAnalyticsAccumulator({
+      zones: launch.zones ?? [],
+      initialObserveFromMs: this.periodStartMs,
+    })
     this.totalSteps = Math.max(
       0,
       Math.floor(
@@ -204,6 +219,7 @@ export class SimulationRun {
     this.navigation = next.value
     yield { phase: 'runtime', completed: 0, total: 1, fraction: 0 }
     this.initializeRuntime()
+    this.seedAnalyticsAll()
     yield { phase: 'complete', completed: 1, total: 1, fraction: 1 }
   }
 
@@ -213,6 +229,97 @@ export class SimulationRun {
       throw new Error('Расчёт ещё не подготовлен')
     }
     this.initializeRuntime()
+    this.resetAnalyticsAll()
+    this.seedAnalyticsAll()
+  }
+
+  get analyticsModelTimeMs(): number | null {
+    return this.analytics.currentModelTimeMs
+  }
+
+  getAnalyticsSummaries(): readonly ZoneAnalyticsSummary[] {
+    return this.analytics.listZoneSummaries()
+  }
+
+  getAnalyticsSummary(zoneId: string): ZoneAnalyticsSummary | undefined {
+    return this.analytics.getZoneSummary(zoneId)
+  }
+
+  /**
+   * Создаёт или изменяет зону на текущем модельном времени запуска.
+   * Метрики сбрасываются только у этой зоны; остальные не затрагиваются.
+   */
+  upsertAnalyticsZone(config: ZoneAnalyticsConfig): void {
+    const parsed = parseSimulationZoneConfig(config)
+    if (!parsed.ok) {
+      throw new RangeError(
+        parsed.issues[0]?.message ?? 'Некорректная конфигурация зоны',
+      )
+    }
+    this.analytics.upsertZone(parsed.config, this.modelTimeMs)
+    this.seedAnalytics(parsed.config.id)
+  }
+
+  removeAnalyticsZone(zoneId: string): boolean {
+    return this.analytics.removeZone(zoneId)
+  }
+
+  /** Собирает совместимый с v1 отчёт текущих агрегатов без временных рядов. */
+  buildAnalyticsReport(
+    metaInput?: SimulationAnalyticsReportMetaInput,
+  ): AnalyticsEntity {
+    const parsedMeta = parseSimulationAnalyticsReportMeta(metaInput)
+    if (!parsedMeta.ok) {
+      throw new RangeError(parsedMeta.message)
+    }
+    const id =
+      parsedMeta.meta.id ??
+      IdSchema.parse(`analytics-${this.launch.schedule.id}`)
+    const name =
+      parsedMeta.meta.name ??
+      NameSchema.parse(
+        `Аналитика: ${this.launch.schedule.name}`.slice(0, 200),
+      )
+    const meta: ZoneAnalyticsReportMeta = {
+      id,
+      name,
+      mapId: this.launch.map.id,
+      period: this.launch.period,
+    }
+    return this.analytics.buildReport(meta)
+  }
+
+  private resetAnalyticsAll(): void {
+    const configs = this.analytics
+      .listZoneSummaries()
+      .map((summary) => summary.config)
+    this.analytics = new ZoneAnalyticsAccumulator({
+      zones: configs,
+      initialObserveFromMs: this.periodStartMs,
+    })
+  }
+
+  private seedAnalyticsAll(): void {
+    this.seedAnalytics()
+  }
+
+  private seedAnalytics(zoneId?: string): void {
+    const physics = this.physics
+    if (!physics) {
+      throw new Error('Расчёт ещё не подготовлен')
+    }
+    const state = physics.state
+    this.analytics.seedObservation(
+      {
+        modelTimeMs: this.modelTimeMs,
+        x: state.x,
+        y: state.y,
+        vx: state.vx,
+        vy: state.vy,
+        active: this.activeMask,
+      },
+      zoneId,
+    )
   }
 
   step(): SimulationStepObservation {
@@ -280,6 +387,7 @@ export class SimulationRun {
       roomEvents: scheduleResult.events,
       exitPlacements: scheduleResult.exitPlacements,
     }
+    this.analytics.observeStep(observation)
     this.hooks?.onStep?.(observation)
     return observation
   }

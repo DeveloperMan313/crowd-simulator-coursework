@@ -11,6 +11,7 @@ import {
 } from '@/models/schedule'
 import { ModelSettingsSchema, type ModelSettings } from '@/models/settings'
 import { validateExperimentContext } from '@/models/validation'
+import type { ZoneAnalyticsConfig } from '@/engine/analytics'
 import type {
   AppliedSimulationSettings,
   SimulationLaunchInput,
@@ -19,6 +20,7 @@ import type {
   SimulationLaunchSnapshot,
   SimulationLaunchValidation,
 } from './types'
+import { parseSimulationZones } from './zones'
 
 function cloneData<T>(value: T): T {
   return structuredClone(value)
@@ -83,6 +85,7 @@ function parseLaunch(input: SimulationLaunchInput): {
   period: ExperimentPeriod | null
   settings: ModelSettings | null
   appliedSettings: AppliedSimulationSettings | null
+  zones: ZoneAnalyticsConfig[] | null
   issueList: SimulationLaunchIssue[]
 } {
   const issueList: SimulationLaunchIssue[] = []
@@ -139,6 +142,20 @@ function parseLaunch(input: SimulationLaunchInput): {
     period = schedule.experiment
   }
 
+  let zones: ZoneAnalyticsConfig[] | null = null
+  const zonesResult = parseSimulationZones(input.zones)
+  if (!zonesResult.ok) {
+    issueList.push(
+      ...zonesResult.issues.map((issue) => ({
+        code: 'INVALID_DATA',
+        message: issue.message,
+        ...(issue.field !== undefined ? { field: issue.field } : {}),
+      })),
+    )
+  } else {
+    zones = [...zonesResult.zones]
+  }
+
   let settings: ModelSettings | null = null
   let appliedSettings: AppliedSimulationSettings | null = null
   const rawSettings: unknown =
@@ -185,6 +202,7 @@ function parseLaunch(input: SimulationLaunchInput): {
     period,
     settings,
     appliedSettings,
+    zones,
     issueList,
   }
 }
@@ -219,7 +237,8 @@ function analyzeLaunch(input: SimulationLaunchInput): AnalyzedLaunch {
     !parsed.groups ||
     !parsed.schedule ||
     !parsed.period ||
-    !parsed.appliedSettings
+    !parsed.appliedSettings ||
+    !parsed.zones
   ) {
     return { validation, snapshot: null }
   }
@@ -233,6 +252,7 @@ function analyzeLaunch(input: SimulationLaunchInput): AnalyzedLaunch {
     period: frozenPeriod,
     appliedSettings: frozenApplied,
     renderEnabled: input.renderEnabled !== false,
+    ...(parsed.zones.length > 0 ? { zones: parsed.zones } : {}),
   })
   return { validation, snapshot }
 }
