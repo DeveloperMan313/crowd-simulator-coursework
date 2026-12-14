@@ -41,6 +41,14 @@
   --canvas-speed: var(--destructive);
   --canvas-zone: oklch(0.6 0.14 155);
   --canvas-zone-fill: oklch(0.6 0.14 155 / 18%);
+  --canvas-flow-e: #b91c1cc7;
+  --canvas-flow-se: #c2410cc7;
+  --canvas-flow-s: #926900c7;
+  --canvas-flow-sw: #15803dc7;
+  --canvas-flow-w: #0e7490c7;
+  --canvas-flow-nw: #1d4ed8c7;
+  --canvas-flow-n: #6d28d9c7;
+  --canvas-flow-ne: #a21cafc7;
 }
 
 .dark {
@@ -70,6 +78,14 @@
   --canvas-route: oklch(0.75 0.15 295);
   --canvas-zone: oklch(0.72 0.13 155);
   --canvas-zone-fill: oklch(0.72 0.13 155 / 22%);
+  --canvas-flow-e: #f87171c7;
+  --canvas-flow-se: #fb923cc7;
+  --canvas-flow-s: #facc15c7;
+  --canvas-flow-sw: #4ade80c7;
+  --canvas-flow-w: #22d3eec7;
+  --canvas-flow-nw: #60a5fac7;
+  --canvas-flow-n: #a78bfac7;
+  --canvas-flow-ne: #e879f9c7;
 }
 
 @theme inline {
