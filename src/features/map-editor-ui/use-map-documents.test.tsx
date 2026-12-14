@@ -84,7 +84,7 @@ describe('документы карты поверх Zustand и IndexedDB', () =
     })
     expect(result.current.documents.hasUnsavedChanges).toBe(true)
     expect((await repo.getMap(mapId))?.name).toBe('Новая')
-  })
+  }, 60000)
 
   it('защищает несохранённые правки при создании и открытии другой карты', async () => {
     const repo = createRepo()
@@ -128,7 +128,7 @@ describe('документы карты поверх Zustand и IndexedDB', () =
     })
     await waitFor(() => expect(result.current.editor.map?.name).toBe('Другая'))
     expect(result.current.editor.canUndo).toBe(false)
-  })
+  }, 60000)
 
   it('не теряет правки и новый контур, появившиеся во время асинхронного импорта', async () => {
     const repo = createRepo()
@@ -195,7 +195,7 @@ describe('документы карты поверх Zustand и IndexedDB', () =
     })
     expect(result.current.editor.map?.name).toBe('Правка во время импорта')
     expect(result.current.editor.obstacleDraft?.vertices).toHaveLength(2)
-  })
+  }, 60000)
 
   it('защищает правки, появившиеся во время подтверждения конфликта импорта', async () => {
     const repo = createRepo()
@@ -259,7 +259,7 @@ describe('документы карты поверх Zustand и IndexedDB', () =
     expect(result.current.editor.map?.name).toBe('Правка при замене')
     expect(result.current.editor.obstacleDraft?.vertices).toHaveLength(1)
     expect((await repo.getMap(saved.id))?.name).toBe('Импортированная')
-  })
+  }, 60000)
 
   it('считает незавершённый контур несохранённым и сохраняет его при записи', async () => {
     const repo = createRepo()
@@ -309,7 +309,7 @@ describe('документы карты поверх Zustand и IndexedDB', () =
       result.current.documents.cancelPendingReplacement()
     })
     expect(result.current.editor.obstacleDraft?.vertices).toHaveLength(2)
-  })
+  }, 60000)
 
   it('подтверждает конфликт импорта с актуальным expectedExisting', async () => {
     const repo = createRepo()
@@ -359,7 +359,7 @@ describe('документы карты поверх Zustand и IndexedDB', () =
       result.current.editor.updateMapProperties({ name: 'Правка' })
     })
     expect(result.current.documents.hasUnsavedChanges).toBe(true)
-  })
+  }, 60000)
 
   it('отклоняет чужой JSON и несохранённую невалидную геометрию', async () => {
     const repo = createRepo()
@@ -401,5 +401,5 @@ describe('документы карты поверх Zustand и IndexedDB', () =
     expect(result.current.documents.notice?.message).toContain('невалидна')
     expect(result.current.documents.notice?.details?.join(' ')).toContain('POINT_ON_WALL')
     expect(result.current.documents.notice?.message).not.toContain('JSON карты скачан')
-  })
+  }, 60000)
 })

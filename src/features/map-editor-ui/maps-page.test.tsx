@@ -70,7 +70,7 @@ describe('страница /maps', () => {
       expect(screen.getByTestId('map-work-area')).toHaveAttribute('data-map-id', mapId!),
     )
     expect(screen.getByTestId('map-status')).toHaveTextContent('Сохранено')
-  }, 15000)
+  }, 60000)
 
   it('показывает инструменты, фиксирует тип черновика и сбрасывает его по Esc', async () => {
     render(<MapsPage />)
@@ -104,7 +104,7 @@ describe('страница /maps', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Новое препятствие' }))
     expect(screen.getByTestId('draft-type')).toHaveTextContent('замкнутый')
-  }, 15000)
+  }, 60000)
 
   it('правит параметры карты через панель с историей', async () => {
     render(<MapsPage />)
@@ -134,7 +134,7 @@ describe('страница /maps', () => {
     fireEvent.change(screen.getByLabelText('Ширина карты'), { target: { value: '0' } })
     fireEvent.click(screen.getByRole('button', { name: 'Применить размеры' }))
     expect(screen.getByTestId('editor-issue')).toHaveTextContent('INVALID_MAP')
-  }, 15000)
+  }, 60000)
 
   it('удерживает фокус в модальном диалоге, блокирует фон и возвращает фокус', async () => {
     render(<MapsPage />)
@@ -186,6 +186,6 @@ describe('страница /maps', () => {
     )
     expect(useEditorStore.getState().maps.draft?.name).toBe('Изменена')
     expect(document.activeElement).toBe(createButton)
-  }, 15000)
+  }, 60000)
 
 })

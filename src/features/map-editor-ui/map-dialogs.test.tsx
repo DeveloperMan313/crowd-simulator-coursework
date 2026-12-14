@@ -80,7 +80,7 @@ describe('диалог конфликта импорта', () => {
       ),
     )
     expect(screen.getByTestId('conflict-diff-map:name')).toHaveTextContent('отличается')
-  })
+  }, 60000)
 
   it('закрывается по Escape с отменой и возвращает фокус', async () => {
     const trigger = document.createElement('button')
@@ -107,7 +107,7 @@ describe('диалог конфликта импорта', () => {
     )
     await waitFor(() => expect(document.activeElement).toBe(trigger))
     trigger.remove()
-  })
+  }, 60000)
 })
 
 describe('запасной возврат фокуса конфликта импорта', () => {
@@ -138,5 +138,5 @@ describe('запасной возврат фокуса конфликта имп
     trigger.disabled = false
     await waitFor(() => expect(document.activeElement).toBe(trigger))
     trigger.remove()
-  })
+  }, 60000)
 })

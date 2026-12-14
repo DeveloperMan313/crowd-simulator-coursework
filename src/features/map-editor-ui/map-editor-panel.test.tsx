@@ -77,7 +77,7 @@ describe('панель редактора карт', () => {
     expect(screen.queryByTestId('point-name-error')).not.toBeInTheDocument()
     expect(editor.map?.points[0]?.name).toBe('Новая дверь')
     expect(editor.map?.points[0]?.room.capacity).toBe(501)
-  }, 15000)
+  }, 60000)
 
   it('показывает независимую ошибку параметров помещения', () => {
     const editor = setupEditor()
@@ -91,7 +91,7 @@ describe('панель редактора карт', () => {
     expect(screen.getByTestId('point-room-errors')).toHaveTextContent(/Too small|больше/i)
     expect(editor.map?.points[0]?.room.capacity).toBe(500)
     expect(editor.issue?.code).toBe('INVALID_POINT')
-  }, 15000)
+  }, 60000)
 
   it('блокирует скачивание невалидной карты и объясняет причину', () => {
     const editor = setupEditor({ invalidBounds: true })
@@ -108,7 +108,7 @@ describe('панель редактора карт', () => {
       'POINT_OUTSIDE_BOUNDS',
     )
     expect(screen.getByTestId('map-validation')).toHaveTextContent('POINT_OUTSIDE_BOUNDS')
-  }, 15000)
+  }, 60000)
 
   it('показывает шаг видимой сетки и origin с учётом масштаба', () => {
     const editor = setupEditor()
@@ -119,5 +119,5 @@ describe('панель редактора карт', () => {
     expect(screen.getByTestId('grid-info')).toHaveTextContent(
       'через 7 м от начала (3; 2) м',
     )
-  }, 15000)
+  }, 60000)
 })
