@@ -158,6 +158,100 @@ describe('ссылки и предметные ограничения', () => {
     expect(duplicates[0]?.code).toBe('DUPLICATE_AGENT_ID')
     expect(duplicates[0]?.details).toEqual({ groupIds: [GROUP_ID, SECOND_GROUP_ID] })
   })
+
+  it('выявляет точки на стене, границе и внутри заполненного препятствия с путём и ID', () => {
+    const onWall = makeMap()
+    onWall.points[0]!.position = { x: 35, y: 30 }
+    const wallDiagnostics = validateMapContext(onWall)
+    expect(wallDiagnostics).toEqual([
+      expect.objectContaining({
+        code: 'POINT_ON_WALL',
+        severity: 'error',
+        entityKind: 'map',
+        entityId: MAP_ID,
+        field: 'points.0.position',
+        referenceId: START_POINT_ID,
+        details: { obstacleId: 'wall-1' },
+      }),
+    ])
+
+    const onBoundary = makeMap()
+    onBoundary.points[0]!.position = { x: 0, y: 5 }
+    const boundaryDiagnostics = validateMapContext(onBoundary)
+    expect(boundaryDiagnostics).toEqual([
+      expect.objectContaining({
+        code: 'POINT_ON_BOUNDARY',
+        field: 'points.0.position',
+        referenceId: START_POINT_ID,
+      }),
+    ])
+
+    const inObstacle = makeMap()
+    inObstacle.points[0]!.position = { x: 62.5, y: 61.5 }
+    const obstacleDiagnostics = validateMapContext(inObstacle)
+    expect(obstacleDiagnostics).toEqual([
+      expect.objectContaining({
+        code: 'POINT_IN_OBSTACLE',
+        field: 'points.0.position',
+        referenceId: START_POINT_ID,
+        details: { obstacleId: 'obstacle-1' },
+      }),
+    ])
+
+    const readiness = validateExperimentContext({
+      map: onWall,
+      schedule: makeSchedule(),
+      groups: [makeGroup()],
+    })
+    expect(readiness.ready).toBe(false)
+    expect(
+      readiness.diagnostics.find((item) => item.code === 'POINT_ON_WALL')?.referenceId,
+    ).toBe(START_POINT_ID)
+  })
+
+  it('не отклоняет корректную карту с пересечениями и самопересечением контура', () => {
+    const map = makeMap()
+    map.obstacles = [
+      {
+        id: 'wall-a',
+        name: 'Стена A',
+        closed: false,
+        vertices: [
+          { x: 30, y: 30 },
+          { x: 40, y: 40 },
+        ],
+      },
+      {
+        id: 'wall-b',
+        name: 'Стена B',
+        closed: false,
+        vertices: [
+          { x: 30, y: 40 },
+          { x: 40, y: 30 },
+        ],
+      },
+      {
+        id: 'bowtie',
+        name: 'Самопересечение',
+        closed: true,
+        vertices: [
+          { x: 60, y: 60 },
+          { x: 70, y: 70 },
+          { x: 60, y: 70 },
+          { x: 70, y: 60 },
+        ],
+      },
+    ]
+
+    expect(validateMapContext(map)).toEqual([])
+    const readiness = validateExperimentContext({
+      map,
+      schedule: makeSchedule(),
+      groups: [makeGroup()],
+    })
+    expect(readiness.diagnostics).toEqual([])
+    expect(readiness.ready).toBe(true)
+  })
 })
 
 describe('конфликты интервалов расписания', () => {

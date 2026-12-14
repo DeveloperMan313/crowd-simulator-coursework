@@ -1,3 +1,4 @@
+import { validateMapGeometry } from '@/engine/geometry'
 import type { GroupEntity } from './group'
 import type { MapEntity } from './map'
 import type { Diagnostic } from './diagnostics'
@@ -46,28 +47,21 @@ export interface ScheduleOccurrence {
 }
 
 export function validateMapContext(map: MapEntity): Diagnostic[] {
-  const diagnostics: Diagnostic[] = []
-  const minX = map.bounds.x
-  const minY = map.bounds.y
-  const maxX = map.bounds.x + map.bounds.width
-  const maxY = map.bounds.y + map.bounds.height
-
-  map.points.forEach((point, index) => {
-    const { x, y } = point.position
-    if (x < minX || x > maxX || y < minY || y > maxY) {
-      diagnostics.push({
-        code: 'POINT_OUTSIDE_BOUNDS',
-        severity: 'error',
-        message: `Точка «${point.name}» (${point.id}) находится вне границ карты`,
-        entityKind: 'map',
-        entityId: map.id,
-        field: `points.${index}.position`,
-        referenceId: point.id,
-      })
+  return validateMapGeometry(map).issues.map((issue) => {
+    const referenceId = issue.pointId ?? issue.obstacleId
+    return {
+      code: issue.code,
+      severity: 'error',
+      message: issue.message,
+      entityKind: 'map',
+      entityId: map.id,
+      field: issue.field,
+      ...(referenceId !== undefined ? { referenceId } : {}),
+      ...(issue.pointId !== undefined && issue.obstacleId !== undefined
+        ? { details: { obstacleId: issue.obstacleId } }
+        : {}),
     }
   })
-
-  return diagnostics
 }
 
 export function validateGroupMembership(groups: readonly GroupEntity[]): Diagnostic[] {

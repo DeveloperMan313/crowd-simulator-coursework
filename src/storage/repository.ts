@@ -1,5 +1,6 @@
 import type { ZodType } from 'zod'
 import type { Table } from 'dexie'
+import { validateMapGeometry } from '@/engine/geometry'
 import {
   AnalyticsSchema,
   type AnalyticsEntity,
@@ -276,6 +277,14 @@ export class LocalRepository {
 
   async saveMap(map: MapEntity): Promise<MapEntity> {
     const parsed = MapSchema.parse(map)
+    const geometry = validateMapGeometry(parsed)
+    if (!geometry.valid) {
+      throw new Error(
+        `Карта не прошла геометрическую проверку: ${geometry.issues
+          .map((issue) => `${issue.field}: ${issue.message}`)
+          .join('; ')}`,
+      )
+    }
     await this.db.maps.put(parsed)
     return parsed
   }
@@ -415,6 +424,26 @@ export class LocalRepository {
     const table = this.tableFor(document.kind)
     const entity = document.data as StoredEntity
     const snapshotKey = this.conflictSnapshotKey(document)
+
+    if (document.kind === 'map') {
+      const geometry = validateMapGeometry(document.data)
+      if (!geometry.valid) {
+        return {
+          status: 'rejected',
+          error: {
+            code: 'INVALID_FORMAT',
+            message: 'Документ карты не прошёл геометрическую проверку',
+            issues: geometry.issues.map((issue) => ({
+              path: issue.field,
+              message:
+                issue.obstacleId !== undefined && !issue.message.includes(issue.obstacleId)
+                  ? `${issue.message} (${issue.obstacleId})`
+                  : issue.message,
+            })),
+          },
+        }
+      }
+    }
 
     if (options.conflict === 'cancel') {
       return {

@@ -194,6 +194,88 @@ describe('IndexedDB через Dexie', () => {
     expect(await repo.getSchedule(SCHEDULE_ID)).toEqual(schedule)
   })
 
+  it('отклоняет карту с недопустимой точкой при явном сохранении и импорте без потери данных', async () => {
+    const { repo } = newRepository()
+    const original = makeMap()
+    await repo.saveMap(original)
+
+    const positions = [
+      { x: 35, y: 30 },
+      { x: 0, y: 5 },
+      { x: 62.5, y: 61.5 },
+    ]
+
+    for (const position of positions) {
+      const invalid = makeMap()
+      invalid.points[0]!.position = position
+
+      await expect(repo.saveMap(invalid)).rejects.toThrow('геометрическую проверку')
+      expect(await repo.getMap(MAP_ID)).toEqual(original)
+
+      const imported = await repo.importJson(makeDocumentJson(invalid), {
+        conflict: 'replace',
+        expectedExisting: original,
+      })
+      expect(imported.status).toBe('rejected')
+      if (imported.status === 'rejected') {
+        expect(imported.error.code).toBe('INVALID_FORMAT')
+        expect(imported.error.issues?.[0]?.path).toBe('points.0.position')
+        expect(imported.error.issues?.[0]?.message).toContain(START_POINT_ID)
+      }
+      expect(await repo.getMap(MAP_ID)).toEqual(original)
+      expect(await repo.listMaps()).toHaveLength(1)
+    }
+  })
+
+  it('сохраняет и импортирует корректную карту с пересечениями и самопересечением', async () => {
+    const { repo } = newRepository()
+    const map = makeMap()
+    map.obstacles = [
+      {
+        id: 'wall-a',
+        name: 'Стена A',
+        closed: false,
+        vertices: [
+          { x: 30, y: 30 },
+          { x: 40, y: 40 },
+        ],
+      },
+      {
+        id: 'wall-b',
+        name: 'Стена B',
+        closed: false,
+        vertices: [
+          { x: 30, y: 40 },
+          { x: 40, y: 30 },
+        ],
+      },
+      {
+        id: 'bowtie',
+        name: 'Самопересечение',
+        closed: true,
+        vertices: [
+          { x: 60, y: 60 },
+          { x: 70, y: 70 },
+          { x: 60, y: 70 },
+          { x: 70, y: 60 },
+        ],
+      },
+    ]
+
+    await expect(repo.saveMap(map)).resolves.toEqual(map)
+    expect(await repo.getMap(MAP_ID)).toEqual(map)
+
+    const imported = await repo.importJson(makeDocumentJson(map), { conflict: 'cancel' })
+    expect(imported.status).toBe('cancelled')
+    expect(await repo.getMap(MAP_ID)).toEqual(map)
+
+    const replaced = await repo.importJson(makeDocumentJson(map), {
+      conflict: 'replace',
+      expectedExisting: map,
+    })
+    expect(replaced.status).toBe('imported')
+  })
+
   it('после замены группы с меньшим составом сохраняет расписание и сообщает о нехватке участников', async () => {
     const { repo } = newRepository()
     await repo.saveGroup(makeGroup())
