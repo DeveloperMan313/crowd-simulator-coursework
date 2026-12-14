@@ -109,6 +109,7 @@ export class CameraController {
   private element: HTMLElement | null = null
   private pressedDirections = new Set<PanDirection>()
   private spaceHeld = false
+  private spaceCaptured = false
   private panPointerId: number | null = null
   private lastPanClient: Vec2 | null = null
   private suppressedPointerIds = new Set<number>()
@@ -334,6 +335,7 @@ export class CameraController {
   private clearKeyboardState(): void {
     this.pressedDirections.clear()
     this.spaceHeld = false
+    this.spaceCaptured = false
   }
 
   private canUseKeyboard(): boolean {
@@ -363,14 +365,22 @@ export class CameraController {
   }
 
   private handleKeyDown = (event: KeyboardEvent): void => {
-    if (!this.shouldHandleKeyboard(event)) return
+    if (this.disposed || event.defaultPrevented) return
+    if (isEditableTarget(event.target)) return
+    if (typeof document !== 'undefined' && isEditableElement(document.activeElement)) return
 
     if (event.code === 'Space') {
+      const handled = this.shouldHandleKeyboard(event)
+      // Space мог быть зажат над внешней кнопкой до наведения на холст.
+      // Запоминаем физическое удержание, но не отменяем действие кнопки,
+      // пока панорама на canvas реально не начнётся.
       this.spaceHeld = true
-      event.preventDefault()
+      this.spaceCaptured = handled
+      if (handled) event.preventDefault()
       return
     }
 
+    if (!this.shouldHandleKeyboard(event)) return
     const direction = KEY_DIRECTIONS[event.code]
     if (!direction) return
     this.pressedDirections.add(direction)
@@ -380,8 +390,10 @@ export class CameraController {
   private handleKeyUp = (event: KeyboardEvent): void => {
     if (event.code === 'Space') {
       if (this.spaceHeld) {
+        const captured = this.spaceCaptured
         this.spaceHeld = false
-        event.preventDefault()
+        this.spaceCaptured = false
+        if (captured) event.preventDefault()
       }
       return
     }
@@ -471,8 +483,10 @@ export class CameraController {
 
   private handlePointerDown = (event: PointerEvent): void => {
     if (this.disposed) return
-    const isPanGesture = event.button === 1 || (event.button === 0 && this.spaceHeld)
+    const spacePan = event.button === 0 && this.spaceHeld
+    const isPanGesture = event.button === 1 || spacePan
     if (isPanGesture) {
+      if (spacePan) this.spaceCaptured = true
       this.startPan(event)
       return
     }

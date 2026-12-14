@@ -209,6 +209,118 @@ describe('управление общей камерой', () => {
     controller.dispose()
   })
 
+  it('перехватывает Space, зажатый над кнопкой инструмента до наведения на canvas', () => {
+    const tool = {
+      onPointerDown: vi.fn(),
+      onPointerMove: vi.fn(),
+      onPointerUp: vi.fn(),
+      onPointerCancel: vi.fn(),
+    }
+    const { host, controller } = createController({ toolHandlers: tool })
+    const button = document.createElement('button')
+    document.body.appendChild(button)
+    button.focus()
+
+    const before = controller.camera
+    const spaceDown = keyEvent('keydown', 'Space', ' ')
+    window.dispatchEvent(spaceDown)
+    // Пока canvas не участвует в жесте, обычная активация кнопки не подавляется.
+    expect(spaceDown.defaultPrevented).toBe(false)
+
+    host.dispatchEvent(new Event('pointerenter'))
+    const pointerDown = pointerEvent('pointerdown', {
+      pointerId: 21,
+      button: 0,
+      buttons: 1,
+      clientX: 300,
+      clientY: 250,
+    })
+    host.dispatchEvent(pointerDown)
+    expect(pointerDown.defaultPrevented).toBe(true)
+    expect(controller.isPanning).toBe(true)
+    expect(tool.onPointerDown).not.toHaveBeenCalled()
+
+    host.dispatchEvent(
+      pointerEvent('pointermove', { pointerId: 21, buttons: 1, clientX: 360, clientY: 290 }),
+    )
+    host.dispatchEvent(
+      pointerEvent('pointerup', { pointerId: 21, button: 0, buttons: 0, clientX: 360, clientY: 290 }),
+    )
+    const spaceUp = keyEvent('keyup', 'Space', ' ')
+    window.dispatchEvent(spaceUp)
+
+    expect(spaceUp.defaultPrevented).toBe(true)
+    expect(tool.onPointerMove).not.toHaveBeenCalled()
+    expect(tool.onPointerUp).not.toHaveBeenCalled()
+    expect(controller.camera.center.x).toBeCloseTo(before.center.x - 60 / before.zoom, 9)
+    expect(controller.camera.center.y).toBeCloseTo(before.center.y - 40 / before.zoom, 9)
+    expect(document.activeElement).toBe(host)
+    controller.dispose()
+  })
+
+  it('сохраняет клавиатурную активацию внешней кнопки и ввод Space в поле', () => {
+    const tool = { onPointerDown: vi.fn() }
+    const { host, controller } = createController({ toolHandlers: tool })
+    const button = document.createElement('button')
+    document.body.appendChild(button)
+    button.focus()
+
+    const buttonSpaceDown = keyEvent('keydown', 'Space', ' ')
+    const buttonSpaceUp = keyEvent('keyup', 'Space', ' ')
+    window.dispatchEvent(buttonSpaceDown)
+    window.dispatchEvent(buttonSpaceUp)
+    expect(buttonSpaceDown.defaultPrevented).toBe(false)
+    expect(buttonSpaceUp.defaultPrevented).toBe(false)
+    expect(controller.isPanning).toBe(false)
+    expect(tool.onPointerDown).not.toHaveBeenCalled()
+
+    // Наведение без начала панорамы не должно отменять обычное действие кнопки.
+    const pendingDown = keyEvent('keydown', 'Space', ' ')
+    window.dispatchEvent(pendingDown)
+    host.dispatchEvent(new Event('pointerenter'))
+    const pendingUp = keyEvent('keyup', 'Space', ' ')
+    window.dispatchEvent(pendingUp)
+    expect(pendingDown.defaultPrevented).toBe(false)
+    expect(pendingUp.defaultPrevented).toBe(false)
+    host.dispatchEvent(new Event('pointerleave'))
+
+    const input = document.createElement('input')
+    document.body.appendChild(input)
+    input.focus()
+    host.dispatchEvent(new Event('pointerenter'))
+    const inputDown = keyEvent('keydown', 'Space', ' ')
+    const inputUp = keyEvent('keyup', 'Space', ' ')
+    input.dispatchEvent(inputDown)
+    input.dispatchEvent(inputUp)
+    expect(inputDown.defaultPrevented).toBe(false)
+    expect(inputUp.defaultPrevented).toBe(false)
+
+    host.dispatchEvent(
+      pointerEvent('pointerdown', { pointerId: 31, button: 0, clientX: 300, clientY: 250 }),
+    )
+    expect(controller.isPanning).toBe(false)
+    expect(tool.onPointerDown).toHaveBeenCalledTimes(1)
+    controller.dispose()
+  })
+
+  it('сбрасывает зажатый над кнопкой Space при потере фокуса до входа на canvas', () => {
+    const tool = { onPointerDown: vi.fn() }
+    const { host, controller } = createController({ toolHandlers: tool })
+    const button = document.createElement('button')
+    document.body.appendChild(button)
+    button.focus()
+
+    window.dispatchEvent(keyEvent('keydown', 'Space', ' '))
+    window.dispatchEvent(new Event('blur'))
+    host.dispatchEvent(new Event('pointerenter'))
+    host.dispatchEvent(
+      pointerEvent('pointerdown', { pointerId: 41, button: 0, clientX: 300, clientY: 250 }),
+    )
+    expect(controller.isPanning).toBe(false)
+    expect(tool.onPointerDown).toHaveBeenCalledTimes(1)
+    controller.dispose()
+  })
+
   it('сбрасывает удержание клавиш при скрытии вкладки', () => {
     const { host, controller } = createController({ keyboardPanSpeed: 100 })
     host.focus()
