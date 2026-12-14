@@ -4,6 +4,7 @@ import {
   GEOMETRY_EPSILON,
   checkPath,
   checkPosition,
+  distancePointToSegment,
   getNormalizedPolygonSegments,
   isSupportedNumber,
   isSupportedPoint,
@@ -86,22 +87,175 @@ interface PlacedAgent {
   readonly radiusM: number
 }
 
+function pointsWithinEpsilon(first: Vec2, second: Vec2): boolean {
+  const dx = first.x - second.x
+  const dy = first.y - second.y
+  return dx * dx + dy * dy <= GEOMETRY_EPSILON * GEOMETRY_EPSILON
+}
+
+function simplifyOpenVertices(vertices: readonly Vec2[]): Vec2[] {
+  const result: Vec2[] = []
+  for (const vertex of vertices) {
+    const last = result[result.length - 1]
+    if (last && pointsWithinEpsilon(last, vertex)) continue
+    while (result.length >= 2) {
+      const previous = result[result.length - 2]!
+      const current = result[result.length - 1]!
+      if (distancePointToSegment(current, previous, vertex) <= GEOMETRY_EPSILON) {
+        result.pop()
+      } else {
+        break
+      }
+    }
+    result.push({ x: vertex.x, y: vertex.y })
+  }
+  return result
+}
+
+function simplifyClosedVertices(vertices: readonly Vec2[]): Vec2[] {
+  const unique: Vec2[] = []
+  for (const vertex of vertices) {
+    const last = unique[unique.length - 1]
+    if (last && pointsWithinEpsilon(last, vertex)) continue
+    unique.push({ x: vertex.x, y: vertex.y })
+  }
+  if (unique.length > 1 && pointsWithinEpsilon(unique[0]!, unique[unique.length - 1]!)) {
+    unique.pop()
+  }
+  let changed = true
+  while (changed && unique.length > 3) {
+    changed = false
+    const count = unique.length
+    for (let index = 0; index < count; index += 1) {
+      const previous = unique[(index - 1 + count) % count]!
+      const current = unique[index]!
+      const next = unique[(index + 1) % count]!
+      if (distancePointToSegment(current, previous, next) <= GEOMETRY_EPSILON) {
+        unique.splice(index, 1)
+        changed = true
+        break
+      }
+    }
+  }
+  return unique
+}
+
+function pointToInfiniteLineDistance(
+  point: Vec2,
+  start: Vec2,
+  end: Vec2,
+): number {
+  const dx = end.x - start.x
+  const dy = end.y - start.y
+  const length = Math.hypot(dx, dy)
+  if (!(length > 0) || !Number.isFinite(length)) {
+    return Math.hypot(point.x - start.x, point.y - start.y)
+  }
+  const cross = (point.x - start.x) * dy - (point.y - start.y) * dx
+  return Math.abs(cross) / length
+}
+
+function mergeCollinearTouching(
+  first: GeometrySegment,
+  second: GeometrySegment,
+): GeometrySegment | null {
+  const dx = first.end.x - first.start.x
+  const dy = first.end.y - first.start.y
+  const length = Math.hypot(dx, dy)
+  if (!(length > GEOMETRY_EPSILON) || !Number.isFinite(length)) return null
+  if (
+    pointToInfiniteLineDistance(second.start, first.start, first.end) >
+      GEOMETRY_EPSILON ||
+    pointToInfiniteLineDistance(second.end, first.start, first.end) >
+      GEOMETRY_EPSILON
+  ) {
+    return null
+  }
+  const ux = dx / length
+  const uy = dy / length
+  const project = (point: Vec2): number =>
+    (point.x - first.start.x) * ux + (point.y - first.start.y) * uy
+  const secondStart = project(second.start)
+  const secondEnd = project(second.end)
+  const secondLow = Math.min(secondStart, secondEnd)
+  const secondHigh = Math.max(secondStart, secondEnd)
+  if (
+    secondHigh < -GEOMETRY_EPSILON ||
+    secondLow > length + GEOMETRY_EPSILON
+  ) {
+    return null
+  }
+  let minPoint = first.start
+  let maxPoint = first.end
+  let minProjection = 0
+  let maxProjection = length
+  for (const point of [second.start, second.end]) {
+    const projection = project(point)
+    if (projection < minProjection) {
+      minProjection = projection
+      minPoint = point
+    }
+    if (projection > maxProjection) {
+      maxProjection = projection
+      maxPoint = point
+    }
+  }
+  return {
+    start: { x: minPoint.x, y: minPoint.y },
+    end: { x: maxPoint.x, y: maxPoint.y },
+  }
+}
+
+function mergeCollinearSegments(segments: readonly GeometrySegment[]): GeometrySegment[] {
+  const merged: GeometrySegment[] = []
+  for (const segment of segments) {
+    const dx = segment.end.x - segment.start.x
+    const dy = segment.end.y - segment.start.y
+    if (!(Math.hypot(dx, dy) > GEOMETRY_EPSILON)) continue
+    merged.push({
+      start: { x: segment.start.x, y: segment.start.y },
+      end: { x: segment.end.x, y: segment.end.y },
+    })
+  }
+  let changed = true
+  while (changed) {
+    changed = false
+    outer: for (let firstIndex = 0; firstIndex < merged.length; firstIndex += 1) {
+      for (let secondIndex = firstIndex + 1; secondIndex < merged.length; secondIndex += 1) {
+        const combined = mergeCollinearTouching(
+          merged[firstIndex]!,
+          merged[secondIndex]!,
+        )
+        if (!combined) continue
+        merged[firstIndex] = combined
+        merged.splice(secondIndex, 1)
+        changed = true
+        break outer
+      }
+    }
+  }
+  return merged
+}
+
 function collectObstacleSegments(map: MapEntity): GeometrySegment[] {
   const segments: GeometrySegment[] = []
   for (const obstacle of map.obstacles) {
     if (!obstacle.vertices.every(isSupportedPoint)) continue
     if (obstacle.closed) {
       if (obstacle.vertices.length < 3) continue
-      for (const segment of getNormalizedPolygonSegments(obstacle.vertices)) {
+      const simplified = simplifyClosedVertices(obstacle.vertices)
+      if (simplified.length < 3) continue
+      for (const segment of getNormalizedPolygonSegments(simplified)) {
         segments.push({
           start: { x: segment.start.x, y: segment.start.y },
           end: { x: segment.end.x, y: segment.end.y },
         })
       }
     } else {
-      for (let index = 0; index < obstacle.vertices.length - 1; index += 1) {
-        const start = obstacle.vertices[index]!
-        const end = obstacle.vertices[index + 1]!
+      const simplified = simplifyOpenVertices(obstacle.vertices)
+      for (let index = 0; index < simplified.length - 1; index += 1) {
+        const start = simplified[index]!
+        const end = simplified[index + 1]!
         segments.push({
           start: { x: start.x, y: start.y },
           end: { x: end.x, y: end.y },
@@ -109,7 +263,7 @@ function collectObstacleSegments(map: MapEntity): GeometrySegment[] {
       }
     }
   }
-  return segments
+  return mergeCollinearSegments(segments)
 }
 
 function pushNormalizedAngle(angles: number[], angle: number): void {
@@ -406,9 +560,24 @@ export class ExitPlacementWorkspace {
     const gapCuts: number[] = []
     let criticalRadiiReady = false
     let refinementBudget = MAX_RADIAL_REFINEMENT_PROBES
+    const gapStride = Math.max(
+      1,
+      Math.ceil(ringCount / MAX_RADIAL_REFINEMENT_PROBES),
+    )
+    const refinableGapCount = Math.ceil(ringCount / gapStride)
+    const gapProbeQuota = Math.max(
+      1,
+      Math.floor(MAX_RADIAL_REFINEMENT_PROBES / refinableGapCount),
+    )
 
-    const refineGap = (gapStart: number, gapEnd: number): Vec2 | null => {
+    const refineGap = (
+      gapOrdinal: number,
+      gapStart: number,
+      gapEnd: number,
+    ): Vec2 | null => {
+      if (gapOrdinal % gapStride !== 0) return null
       if (!(gapEnd - gapStart > RADIUS_EPSILON)) return null
+      if (refinementBudget <= 0) return null
       if (!criticalRadiiReady) {
         this.collectCriticalRadii(
           agentIndex,
@@ -431,10 +600,33 @@ export class ExitPlacementWorkspace {
         }
       }
       gapCuts.push(gapEnd)
-      for (let index = 0; index < gapCuts.length - 1; index += 1) {
-        if (refinementBudget <= 0) break
-        const startRadius = gapCuts[index]!
-        const endRadius = gapCuts[index + 1]!
+      const subIntervalCount = gapCuts.length - 1
+      const probesForGap = Math.min(
+        gapProbeQuota,
+        refinementBudget,
+        subIntervalCount,
+      )
+      if (probesForGap <= 0) return null
+      for (let probeIndex = 0; probeIndex < probesForGap; probeIndex += 1) {
+        let subIntervalIndex: number
+        if (probesForGap === subIntervalCount) {
+          subIntervalIndex = probeIndex
+        } else if (probesForGap === 1) {
+          const target = (gapStart + gapEnd) / 2
+          subIntervalIndex = 0
+          while (
+            subIntervalIndex < subIntervalCount - 1 &&
+            gapCuts[subIntervalIndex + 1]! < target
+          ) {
+            subIntervalIndex += 1
+          }
+        } else {
+          subIntervalIndex = Math.floor(
+            (probeIndex * (subIntervalCount - 1)) / (probesForGap - 1),
+          )
+        }
+        const startRadius = gapCuts[subIntervalIndex]!
+        const endRadius = gapCuts[subIntervalIndex + 1]!
         if (!(endRadius - startRadius > RADIUS_EPSILON)) continue
         const probeRadius = (startRadius + endRadius) / 2
         refinementBudget -= 1
@@ -463,12 +655,12 @@ export class ExitPlacementWorkspace {
       )
       if (found) return found
       if (ring === 1) {
-        const inner = refineGap(0, distance)
+        const inner = refineGap(0, 0, distance)
         if (inner) return inner
       }
       if (ring < ringCount) {
         const nextDistance = Math.min((ring + 1) * step, maxRadius)
-        const refined = refineGap(distance, nextDistance)
+        const refined = refineGap(ring, distance, nextDistance)
         if (refined) return refined
       }
     }

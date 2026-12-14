@@ -348,3 +348,136 @@ describe('ExitPlacementWorkspace: уточнение промежутков ме
     expectSafeExit(shiftedLateral)
   })
 })
+
+describe('ExitPlacementWorkspace: устойчивость к разбиению прямой стены', () => {
+  const runSegmentedAisle = (spec: {
+    vertexCount?: number
+    separateObstacleCount?: number
+    offsetX?: number
+    offsetY?: number
+  }) => {
+    const radius = 0.25
+    const width = 1.25
+    const height = 0.51
+    const offsetX = spec.offsetX ?? 0
+    const offsetY = spec.offsetY ?? 0
+    const centerY = offsetY + height / 2
+    const door = makePoint('a', offsetX + 0.3, centerY, 1)
+    const waiting = { x: offsetX + 0.4, y: centerY }
+    const slot = { x: offsetX + 0.95, y: centerY }
+    const startX = offsetX + 0.3
+    const endX = offsetX + 0.65
+    let obstacles: MapEntity['obstacles']
+    if (spec.separateObstacleCount !== undefined) {
+      const count = spec.separateObstacleCount
+      const vertices = Array.from({ length: count + 1 }, (_, index) => ({
+        x: startX + ((endX - startX) * index) / count,
+        y: offsetY,
+      }))
+      obstacles = vertices.slice(0, count).map((start, index) =>
+        makeWall(`wall-${index}`, start, vertices[index + 1]!),
+      )
+    } else {
+      const count = spec.vertexCount ?? 2
+      const vertices = Array.from({ length: count }, (_, index) => ({
+        x: startX + ((endX - startX) * index) / (count - 1),
+        y: offsetY,
+      }))
+      obstacles = [{
+        id: 'wall',
+        name: 'wall',
+        closed: false,
+        vertices,
+      }]
+    }
+    const map = makeMap([door], width, height, obstacles)
+    map.bounds.x = offsetX
+    map.bounds.y = offsetY
+    const originalGeometry = JSON.stringify(map.obstacles.map((obstacle) => obstacle.vertices))
+    expect(validateMapGeometry(map).valid).toBe(true)
+    expect(checkPosition(map, waiting, radius).allowed).toBe(true)
+    expect(checkPosition(map, slot, radius).allowed).toBe(true)
+    expect(checkPath(map, door.position, slot, radius).allowed).toBe(true)
+
+    const positions = [door.position, waiting]
+    const snapshotAtEntry = snapshot(
+      positions.map((point) => ({ ...point, radius })),
+      [1, 0],
+    )
+    const snapshotAtExit = snapshot(
+      positions.map((point) => ({ ...point, radius })),
+      [0, 1],
+    )
+    const service = new RoomService({ map })
+    expect(
+      service.requestEntry({
+        agentIndex: 0,
+        pointId: 'a',
+        timeMs: 0,
+        x: door.position.x,
+        y: door.position.y,
+        radiusM: radius,
+      }),
+    ).toBe('queued')
+    expect(service.advance(0, snapshotAtEntry).events.map((event) => event.kind)).toEqual(['entry'])
+    expect(
+      service.requestEntry({
+        agentIndex: 1,
+        pointId: 'a',
+        timeMs: 500,
+        x: waiting.x,
+        y: waiting.y,
+        radiusM: radius,
+      }),
+    ).toBe('queued')
+    expect(service.requestExit(0, 500)).toBe('queued')
+    const events = [500, 3000, 10000].flatMap((timeMs) =>
+      service.advance(timeMs, snapshotAtExit).events,
+    )
+    expect(JSON.stringify(map.obstacles.map((obstacle) => obstacle.vertices))).toBe(originalGeometry)
+    return { map, door, waiting, radius, events, service }
+  }
+
+  const expectSegmentedExit = (run: ReturnType<typeof runSegmentedAisle>): void => {
+    expect(run.events.map((event) => event.kind)).toEqual(['exit', 'entry'])
+    const exit = run.events[0]!
+    expect(exit.kind).toBe('exit')
+    if (exit.kind !== 'exit') return
+    const placement = { x: exit.x, y: exit.y }
+    expect(checkPosition(run.map, placement, run.radius).allowed).toBe(true)
+    expect(checkPath(run.map, run.door.position, placement, run.radius).allowed).toBe(true)
+    expect(Math.hypot(placement.x - run.waiting.x, placement.y - run.waiting.y)).toBeGreaterThanOrEqual(
+      2 * run.radius - 1e-12,
+    )
+    expect(run.service.getQueuedExitAgentIds('a')).toEqual([])
+    expect(run.service.getQueuedEntryAgentIds('a')).toEqual([])
+  }
+
+  it.each([2, 3, 17, 145])(
+    'даёт одинаковый выход при разбиении стены на %i вершин',
+    (vertexCount) => {
+      const simple = runSegmentedAisle({ vertexCount: 2 })
+      const segmented = runSegmentedAisle({ vertexCount })
+      expectSegmentedExit(segmented)
+      expect(segmented.events).toEqual(simple.events)
+    },
+  )
+
+  it('схлопывает коллинеарную цепочку из отдельных препятствий и сохраняет сдвиг', () => {
+    const separate = runSegmentedAisle({ separateObstacleCount: 144 })
+    expectSegmentedExit(separate)
+    const shifted = runSegmentedAisle({
+      vertexCount: 145,
+      offsetX: 2.25,
+      offsetY: 4.4,
+    })
+    expectSegmentedExit(shifted)
+    const summary = (events: typeof shifted.events) => events.map((event) => [
+      event.kind,
+      event.pointId,
+      event.agentIndex,
+      event.timeMs,
+    ])
+    expect(summary(shifted.events)).toEqual(summary(separate.events))
+  })
+})
