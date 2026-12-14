@@ -1,0 +1,456 @@
+import 'fake-indexeddb/auto'
+import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import {
+  GROUP_ID,
+  MAP_ID,
+  ROOM_POINT_ID,
+  START_POINT_ID,
+  makeGroup,
+  makeMap,
+  makeSchedule,
+} from '@/test/fixtures'
+import { useEditorStore } from '@/state/editorStore'
+import { createDatabase } from '@/storage/db'
+import { LocalRepository } from '@/storage/repository'
+import { formatScheduleDocument } from './schedule-document-adapter'
+import {
+  addBindingForGroup,
+  addRecord,
+  relinkGroup,
+  setBindingStartPoint,
+  setRecordDestinationPoint,
+  updateRecord,
+} from './schedule-operations'
+import { useScheduleDocuments } from './use-schedule-documents'
+
+let counter = 0
+const databases: ReturnType<typeof createDatabase>[] = []
+
+function createRepo(): LocalRepository {
+  counter += 1
+  const db = createDatabase(
+    `schedule-documents-test-${Date.now()}-${counter}-${Math.random().toString(36).slice(2)}`,
+  )
+  databases.push(db)
+  return new LocalRepository(db)
+}
+
+function setup(repository: LocalRepository) {
+  return renderHook(() => useScheduleDocuments({ repository }))
+}
+
+beforeEach(() => {
+  useEditorStore.getState().clearScheduleDraft()
+  useEditorStore.getState().clearImportConflict()
+})
+
+afterEach(async () => {
+  cleanup()
+  while (databases.length > 0) {
+    const db = databases.pop()!
+    try {
+      await db.delete()
+    } catch {
+      db.close()
+    }
+  }
+})
+
+describe('документы расписания поверх Zustand и IndexedDB', () => {
+  it('создаёт, явно сохраняет и не пишет в базу до команды сохранения', async () => {
+    const repo = createRepo()
+    await repo.saveMap(makeMap())
+    await repo.saveGroup(makeGroup())
+    const { result } = setup(repo)
+    await waitFor(() => expect(result.current.loading).toBe(false))
+
+    act(() => {
+      result.current.createSchedule({ name: 'Утро', mapId: MAP_ID })
+    })
+    await waitFor(() => expect(result.current.draft?.name).toBe('Утро'))
+    const scheduleId = result.current.draft!.id
+    expect(result.current.hasUnsavedChanges).toBe(true)
+    expect(result.current.draftDirty).toBe(false)
+    expect(await repo.getSchedule(scheduleId)).toBeUndefined()
+
+    act(() => {
+      useEditorStore.getState().updateScheduleDraft((schedule) => {
+        let next = addBindingForGroup(schedule, GROUP_ID, 2)
+        next = setBindingStartPoint(next, GROUP_ID, START_POINT_ID)
+        next = addRecord(next, 'record-new')
+        next = setRecordDestinationPoint(next, 'record-new', ROOM_POINT_ID)
+        return next
+      })
+    })
+    await act(async () => {
+      await result.current.saveCurrentSchedule()
+    })
+    await waitFor(() =>
+      expect(result.current.notice?.message).toContain('сохранено'),
+    )
+    const stored = await repo.getSchedule(scheduleId)
+    expect(stored?.mapId).toBe(MAP_ID)
+    expect(stored?.groupBindings[0]).toMatchObject({
+      groupId: GROUP_ID,
+      startPointId: START_POINT_ID,
+      count: 2,
+    })
+    expect(stored?.records[0]?.destinationPointId).toBe(ROOM_POINT_ID)
+    expect(result.current.hasUnsavedChanges).toBe(false)
+
+    act(() => {
+      useEditorStore.getState().updateScheduleDraft((schedule) => ({
+        ...schedule,
+        name: 'Изменённое',
+      }))
+    })
+    expect(result.current.hasUnsavedChanges).toBe(true)
+    expect((await repo.getSchedule(scheduleId))?.name).toBe('Утро')
+
+    act(() => {
+      result.current.revertCurrentSchedule()
+    })
+    await waitFor(() => expect(result.current.draft?.name).toBe('Утро'))
+    expect(result.current.hasUnsavedChanges).toBe(false)
+  })
+
+  it('защищает несохранённые правки и проходит конфликт импорта с актуальным снимком', async () => {
+    const repo = createRepo()
+    const saved = makeSchedule({ id: 'schedule-existing', name: 'Сохранённая' })
+    await repo.saveMap(makeMap())
+    await repo.saveSchedule(saved)
+    const { result } = setup(repo)
+    await waitFor(() =>
+      expect(
+        result.current.storedSchedules.some((item) => item.id === saved.id),
+      ).toBe(true),
+    )
+
+    act(() => {
+      result.current.openStoredSchedule(saved)
+    })
+    await waitFor(() => expect(result.current.draft?.id).toBe(saved.id))
+    act(() => {
+      useEditorStore.getState().updateScheduleDraft((schedule) => ({
+        ...schedule,
+        name: 'Черновик',
+      }))
+    })
+    act(() => {
+      result.current.createSchedule({ name: 'Новое', mapId: MAP_ID })
+    })
+    expect(result.current.pendingReplacement?.kind).toBe('create')
+    act(() => {
+      result.current.cancelPendingReplacement()
+    })
+    expect(result.current.draft?.name).toBe('Черновик')
+
+    const incoming = makeSchedule({ id: saved.id, name: 'Из файла' })
+    const formatted = formatScheduleDocument(incoming)
+    expect(formatted.ok).toBe(true)
+    if (!formatted.ok) return
+
+    act(() => {
+      useEditorStore.getState().clearScheduleDraft()
+    })
+    act(() => {
+      result.current.importScheduleJson(formatted.json, formatted.fileName)
+    })
+    await waitFor(() => expect(result.current.pendingImport?.reason).toBe('exists'))
+    expect(result.current.pendingImport?.existing?.name).toBe('Сохранённая')
+    expect((await repo.getSchedule(saved.id))?.name).toBe('Сохранённая')
+
+    await repo.saveSchedule({ ...saved, name: 'Актуальная версия' })
+    await act(async () => {
+      await result.current.resolveImportConflict('replace')
+    })
+    await waitFor(() => expect(result.current.pendingImport?.reason).toBe('changed'))
+    expect(result.current.pendingImport?.existing?.name).toBe('Актуальная версия')
+    expect((await repo.getSchedule(saved.id))?.name).toBe('Актуальная версия')
+
+    await act(async () => {
+      await result.current.resolveImportConflict('replace')
+    })
+    await waitFor(() =>
+      expect(result.current.notice?.message).toContain('импортировано'),
+    )
+    expect(result.current.pendingImport).toBeNull()
+    expect(result.current.draft?.name).toBe('Из файла')
+    expect((await repo.getSchedule(saved.id))?.name).toBe('Из файла')
+
+    const cancelTarget = makeSchedule({ id: 'schedule-cancel', name: 'Исходная' })
+    await repo.saveSchedule(cancelTarget)
+    const cancelIncoming = formatScheduleDocument({
+      ...cancelTarget,
+      name: 'Новая',
+    })
+    if (!cancelIncoming.ok) return
+    act(() => {
+      useEditorStore.getState().clearScheduleDraft()
+      result.current.importScheduleJson(cancelIncoming.json, cancelIncoming.fileName)
+    })
+    await waitFor(() => expect(result.current.pendingImport?.reason).toBe('exists'))
+    await act(async () => {
+      await result.current.resolveImportConflict('cancel')
+    })
+    expect(result.current.pendingImport).toBeNull()
+    expect((await repo.getSchedule(cancelTarget.id))?.name).toBe('Исходная')
+
+    act(() => {
+      result.current.importScheduleJson(
+        JSON.stringify({ kind: 'map', version: 1, data: makeMap() }),
+        'map.json',
+      )
+    })
+    expect(result.current.notice?.tone).toBe('error')
+    expect(result.current.pendingImport).toBeNull()
+  })
+
+  it('при смене карты перезаписывает или копирует с новым ID и не пишет до сохранения', async () => {
+    const repo = createRepo()
+    const map1 = makeMap()
+    const map2 = makeMap({ id: 'map-2' })
+    await repo.saveMap(map1)
+    await repo.saveMap(map2)
+    await repo.saveGroup(makeGroup())
+    const original = makeSchedule({ id: 'schedule-original' })
+    await repo.saveSchedule(original)
+    const { result } = setup(repo)
+    await waitFor(() =>
+      expect(
+        result.current.storedSchedules.some((item) => item.id === original.id),
+      ).toBe(true),
+    )
+
+    act(() => {
+      result.current.openStoredSchedule(original)
+    })
+    await waitFor(() => expect(result.current.draft?.id).toBe(original.id))
+
+    act(() => {
+      result.current.requestMapChange(map2.id)
+    })
+    expect(result.current.pendingMapChange?.mapId).toBe(map2.id)
+    act(() => {
+      result.current.cancelMapChange()
+    })
+    expect(result.current.draft?.mapId).toBe(MAP_ID)
+    expect(result.current.draft?.records[0]?.destinationPointId).toBe(ROOM_POINT_ID)
+    expect((await repo.getSchedule(original.id))?.mapId).toBe(MAP_ID)
+
+    act(() => {
+      result.current.requestMapChange(map2.id)
+    })
+    act(() => {
+      result.current.resolveMapChange('overwrite')
+    })
+    expect(result.current.draft?.id).toBe(original.id)
+    expect(result.current.draft?.mapId).toBe(map2.id)
+    expect(result.current.draft?.groupBindings[0]?.startPointId).toBe('')
+    expect(result.current.draft?.records[0]?.destinationPointId).toBe('')
+    expect((await repo.getSchedule(original.id))?.mapId).toBe(MAP_ID)
+    expect((await repo.getSchedule(original.id))?.records[0]?.destinationPointId).toBe(
+      ROOM_POINT_ID,
+    )
+
+    await act(async () => {
+      await result.current.saveCurrentSchedule()
+    })
+    expect(result.current.notice?.tone).toBe('error')
+    expect(result.current.notice?.message).toContain('заблокировано')
+    expect((await repo.getSchedule(original.id))?.mapId).toBe(MAP_ID)
+
+    act(() => {
+      useEditorStore.getState().updateScheduleDraft((schedule) => {
+        let next = setBindingStartPoint(schedule, GROUP_ID, START_POINT_ID)
+        next = setRecordDestinationPoint(next, 'record-1', ROOM_POINT_ID)
+        return next
+      })
+    })
+    await act(async () => {
+      await result.current.saveCurrentSchedule()
+    })
+    expect((await repo.getSchedule(original.id))?.mapId).toBe(map2.id)
+
+    const copySource = makeSchedule({ id: 'schedule-copy-source' })
+    await repo.saveSchedule(copySource)
+    await act(async () => {
+      await result.current.refreshData()
+    })
+    act(() => {
+      result.current.openStoredSchedule(copySource)
+    })
+    await waitFor(() => expect(result.current.draft?.id).toBe(copySource.id))
+    act(() => {
+      result.current.requestMapChange(map2.id)
+    })
+    act(() => {
+      result.current.resolveMapChange('copy')
+    })
+    const copyId = result.current.draft!.id
+    expect(copyId).not.toBe(copySource.id)
+    expect(result.current.draft?.mapId).toBe(map2.id)
+    expect(result.current.draft?.groupBindings[0]?.startPointId).toBe('')
+    expect(result.current.draft?.records[0]?.destinationPointId).toBe('')
+    expect(result.current.hasUnsavedChanges).toBe(true)
+    expect(await repo.getSchedule(copyId)).toBeUndefined()
+    const sourceAfter = await repo.getSchedule(copySource.id)
+    expect(sourceAfter?.mapId).toBe(MAP_ID)
+    expect(sourceAfter?.records[0]?.destinationPointId).toBe(ROOM_POINT_ID)
+
+    await act(async () => {
+      await result.current.saveCurrentSchedule()
+    })
+    expect(result.current.notice?.tone).toBe('error')
+    act(() => {
+      useEditorStore.getState().updateScheduleDraft((schedule) => {
+        let next = setBindingStartPoint(schedule, GROUP_ID, START_POINT_ID)
+        next = setRecordDestinationPoint(next, 'record-1', ROOM_POINT_ID)
+        return next
+      })
+    })
+    await act(async () => {
+      await result.current.saveCurrentSchedule()
+    })
+    if (result.current.notice?.tone === 'error') {
+      // copySource has id schedule-copy-source, its record id still record-1
+      throw new Error(result.current.notice.message)
+    }
+    expect((await repo.getSchedule(copyId))?.mapId).toBe(map2.id)
+    expect((await repo.getSchedule(copySource.id))?.mapId).toBe(MAP_ID)
+  })
+
+  it('импортирует структурно корректное расписание с неразрешимыми ссылками и позволяет их исправить', async () => {
+    const repo = createRepo()
+    await repo.saveMap(makeMap())
+    await repo.saveGroup(makeGroup())
+    const incoming = makeSchedule({
+      id: 'schedule-unresolved',
+      groupId: 'missing-group',
+      startPointId: 'missing-start',
+      destinationPointId: 'missing-room',
+    })
+    const formatted = formatScheduleDocument(incoming)
+    expect(formatted.ok).toBe(true)
+    if (!formatted.ok) return
+
+    const { result } = setup(repo)
+    await waitFor(() => expect(result.current.loading).toBe(false))
+    act(() => {
+      result.current.importScheduleJson(formatted.json, formatted.fileName)
+    })
+    await waitFor(() =>
+      expect(result.current.draft?.id).toBe('schedule-unresolved'),
+    )
+    expect(result.current.notice?.tone).toBe('warning')
+    expect(result.current.notice?.diagnostics?.length).toBeGreaterThan(0)
+    expect(await repo.getSchedule('schedule-unresolved')).toBeDefined()
+
+    await act(async () => {
+      await result.current.saveCurrentSchedule()
+    })
+    expect(result.current.notice?.tone).toBe('error')
+    expect(result.current.notice?.message).toContain('заблокировано')
+
+    act(() => {
+      useEditorStore.getState().updateScheduleDraft((schedule) => {
+        let next = relinkGroup(schedule, 'missing-group', GROUP_ID)
+        next = setBindingStartPoint(next, GROUP_ID, START_POINT_ID)
+        next = updateRecord(next, 'record-1', (record) => ({
+          ...record,
+          destinationPointId: ROOM_POINT_ID,
+        }))
+        return next
+      })
+    })
+    await act(async () => {
+      await result.current.saveCurrentSchedule()
+    })
+    expect(result.current.notice?.message).toContain('сохранено')
+    const stored = await repo.getSchedule('schedule-unresolved')
+    expect(stored?.groupBindings[0]?.groupId).toBe(GROUP_ID)
+    expect(stored?.records[0]?.destinationPointId).toBe(ROOM_POINT_ID)
+  })
+
+  it('не заменяет более новый черновик запоздалым результатом импорта', async () => {
+    const repo = createRepo()
+    const incoming = makeSchedule({ id: 'schedule-late', name: 'Из файла' })
+    const formatted = formatScheduleDocument(incoming)
+    expect(formatted.ok).toBe(true)
+    if (!formatted.ok) return
+
+    const originalImport = repo.importDocument.bind(repo)
+    let releaseImport!: () => void
+    const gate = new Promise<void>((resolve) => {
+      releaseImport = resolve
+    })
+    vi.spyOn(repo, 'importDocument').mockImplementationOnce(
+      async (document, options) => {
+        const result = await originalImport(document, options)
+        await gate
+        return result
+      },
+    )
+
+    const { result } = setup(repo)
+    await waitFor(() => expect(result.current.loading).toBe(false))
+    act(() => {
+      result.current.importScheduleJson(formatted.json, formatted.fileName)
+    })
+    await waitFor(async () => {
+      expect(await repo.getSchedule('schedule-late')).toBeDefined()
+    })
+
+    act(() => {
+      result.current.createSchedule({ name: 'Новый черновик', mapId: MAP_ID })
+    })
+    await waitFor(() => expect(result.current.draft?.name).toBe('Новый черновик'))
+    const newerId = result.current.draft!.id
+
+    await act(async () => {
+      releaseImport()
+      await Promise.resolve()
+    })
+    await waitFor(() => expect(result.current.busy).toBe(false))
+    expect(result.current.draft?.id).toBe(newerId)
+    expect(result.current.draft?.name).toBe('Новый черновик')
+    expect(result.current.notice?.message).toContain('не заменён')
+    expect(await repo.getSchedule('schedule-late')).toBeDefined()
+  })
+
+  it('блокирует сохранение, если точка карты исчезла после открытия', async () => {
+    const repo = createRepo()
+    const map = makeMap()
+    await repo.saveMap(map)
+    await repo.saveGroup(makeGroup())
+    const saved = makeSchedule({ id: 'schedule-point-removed' })
+    await repo.saveSchedule(saved)
+    const { result } = setup(repo)
+    await waitFor(() =>
+      expect(
+        result.current.storedSchedules.some((item) => item.id === saved.id),
+      ).toBe(true),
+    )
+    act(() => {
+      result.current.openStoredSchedule(saved)
+    })
+    await waitFor(() => expect(result.current.draft?.id).toBe(saved.id))
+
+    await repo.saveMap({
+      ...map,
+      points: map.points.filter((point) => point.id !== ROOM_POINT_ID),
+    })
+    await act(async () => {
+      await result.current.saveCurrentSchedule()
+    })
+    expect(result.current.notice?.tone).toBe('error')
+    expect(result.current.notice?.message).toContain('заблокировано')
+    expect(result.current.notice?.diagnostics?.some(
+      (diagnostic) => diagnostic.code === 'MISSING_DESTINATION_POINT',
+    )).toBe(true)
+    expect((await repo.getSchedule(saved.id))?.records[0]?.destinationPointId).toBe(
+      ROOM_POINT_ID,
+    )
+  })
+})
