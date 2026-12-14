@@ -8,7 +8,11 @@ import type { GroupEntity } from '@/models/group'
 import type { MapEntity } from '@/models/map'
 import type { ScheduleEntity } from '@/models/schedule'
 import { createDatabase, type CrowdSimulatorDatabase } from '@/storage/db'
-import { LocalRepository } from '@/storage/repository'
+import {
+  LocalRepository,
+  type ImportConflict,
+  type ImportResult,
+} from '@/storage/repository'
 import { useEditorStore } from './editorStore'
 import {
   GROUP_ID,
@@ -51,6 +55,28 @@ function controlledRepository<T>(persist: (entity: T) => Promise<T>) {
       })
       return promise
     },
+  }
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((done, fail) => {
+    resolve = done
+    reject = fail
+  })
+  return { promise, resolve, reject }
+}
+
+function makeConflict(id: string, version: string): ImportConflict {
+  const existing = { ...makeMap({ id }), name: version }
+  return {
+    status: 'conflict',
+    id,
+    kind: 'map',
+    document: createMapDocument({ ...existing, name: `Входящая ${id}` }),
+    existing,
+    reason: 'exists',
   }
 }
 
@@ -370,7 +396,193 @@ describe('Zustand-состояние редакторов', () => {
     expect((await repo.getSchedule(SCHEDULE_ID))?.name).toBe('Расписание A')
   })
 
-  it('перекрывающиеся сохранения сохраняют последнюю завершённую запись как базу', async () => {
+  it('поздний ответ A после фиксации B не откатывает базу и revert', async () => {
+    const { repo } = createTestRepository()
+    const initial = await repo.saveMap(makeMap())
+    const committedA = deferred<MapEntity>()
+    const ackA = deferred<void>()
+    const delayedAck = {
+      saveMap: async (map: MapEntity) => {
+        if (map.name === 'Карта A') {
+          const saved = await repo.saveMap(map)
+          committedA.resolve(saved)
+          await ackA.promise
+          return saved
+        }
+        return repo.saveMap(map)
+      },
+    }
+
+    useEditorStore.getState().openMapDraft(initial)
+    useEditorStore.getState().updateMapDraft((draft) => ({ ...draft, name: 'Карта A' }))
+    const savingA = useEditorStore.getState().saveMapDraft(delayedAck)
+    await committedA.promise
+    expect((await repo.getMap(MAP_ID))?.name).toBe('Карта A')
+
+    useEditorStore.getState().updateMapDraft((draft) => ({ ...draft, name: 'Карта B' }))
+    const savingB = await useEditorStore.getState().saveMapDraft(delayedAck)
+    expect(savingB.status).toBe('saved')
+    let slot = useEditorStore.getState().maps
+    expect(slot.original?.name).toBe('Карта B')
+    expect(slot.draft?.name).toBe('Карта B')
+    expect(slot.dirty).toBe(false)
+    expect((await repo.getMap(MAP_ID))?.name).toBe('Карта B')
+
+    ackA.resolve()
+    await savingA
+    expect((await repo.getMap(MAP_ID))?.name).toBe('Карта B')
+    slot = useEditorStore.getState().maps
+    expect(slot.original?.name).toBe('Карта B')
+    expect(slot.draft?.name).toBe('Карта B')
+    expect(slot.dirty).toBe(false)
+
+    useEditorStore.getState().revertMapDraft()
+    slot = useEditorStore.getState().maps
+    expect(slot.original?.name).toBe('Карта B')
+    expect(slot.draft?.name).toBe('Карта B')
+    expect(slot.dirty).toBe(false)
+  })
+
+  it('ошибка второго сохранения не мешает позднему ответу первого обновить базу', async () => {
+    const { repo } = createTestRepository()
+    const initial = await repo.saveMap(makeMap())
+    const committedA = deferred<MapEntity>()
+    const ackA = deferred<void>()
+    const failingSecondSave = {
+      saveMap: (map: MapEntity) => {
+        if (map.name === 'Карта A') {
+          return (async () => {
+            const saved = await repo.saveMap(map)
+            committedA.resolve(saved)
+            await ackA.promise
+            return saved
+          })()
+        }
+        if (map.name === 'Карта B') {
+          return Promise.reject(new Error('Вторая запись не удалась'))
+        }
+        return repo.saveMap(map)
+      },
+    }
+
+    useEditorStore.getState().openMapDraft(initial)
+    useEditorStore.getState().updateMapDraft((draft) => ({ ...draft, name: 'Карта A' }))
+    const savingA = useEditorStore.getState().saveMapDraft(failingSecondSave)
+    await committedA.promise
+
+    useEditorStore.getState().updateMapDraft((draft) => ({ ...draft, name: 'Карта B' }))
+    const savingB = useEditorStore.getState().saveMapDraft(failingSecondSave)
+    await expect(savingB).rejects.toThrow('Вторая запись не удалась')
+
+    ackA.resolve()
+    await savingA
+    expect((await repo.getMap(MAP_ID))?.name).toBe('Карта A')
+    const slot = useEditorStore.getState().maps
+    expect(slot.original?.name).toBe('Карта A')
+    expect(slot.draft?.name).toBe('Карта B')
+    expect(slot.dirty).toBe(true)
+
+    useEditorStore.getState().revertMapDraft()
+    expect(useEditorStore.getState().maps.draft?.name).toBe('Карта A')
+    expect(useEditorStore.getState().maps.dirty).toBe(false)
+  })
+
+  it('поздний ответ A не откатывает базу группы и расписания после B', async () => {
+    const group = makeGroup()
+    const schedule = makeSchedule()
+    const groupA = deferred<GroupEntity>()
+    const groupB = deferred<GroupEntity>()
+    const scheduleA = deferred<ScheduleEntity>()
+    const scheduleB = deferred<ScheduleEntity>()
+
+    useEditorStore.getState().openGroupDraft(group)
+    useEditorStore.getState().openScheduleDraft(schedule)
+    useEditorStore.getState().updateGroupDraft((draft) => ({ ...draft, name: 'Группа A' }))
+    useEditorStore
+      .getState()
+      .updateScheduleDraft((draft) => ({ ...draft, name: 'Расписание A' }))
+    const savingGroupA = useEditorStore
+      .getState()
+      .saveGroupDraft({ saveGroup: () => groupA.promise })
+    const savingScheduleA = useEditorStore
+      .getState()
+      .saveScheduleDraft({ saveSchedule: () => scheduleA.promise })
+
+    useEditorStore.getState().updateGroupDraft((draft) => ({ ...draft, name: 'Группа B' }))
+    useEditorStore
+      .getState()
+      .updateScheduleDraft((draft) => ({ ...draft, name: 'Расписание B' }))
+    const savingGroupB = useEditorStore
+      .getState()
+      .saveGroupDraft({ saveGroup: () => groupB.promise })
+    const savingScheduleB = useEditorStore
+      .getState()
+      .saveScheduleDraft({ saveSchedule: () => scheduleB.promise })
+
+    groupB.resolve({ ...group, name: 'Группа B' })
+    scheduleB.resolve({ ...schedule, name: 'Расписание B' })
+    await savingGroupB
+    await savingScheduleB
+    groupA.resolve({ ...group, name: 'Группа A' })
+    scheduleA.resolve({ ...schedule, name: 'Расписание A' })
+    await savingGroupA
+    await savingScheduleA
+
+    expect(useEditorStore.getState().groups).toMatchObject({
+      original: { name: 'Группа B' },
+      draft: { name: 'Группа B' },
+      dirty: false,
+    })
+    expect(useEditorStore.getState().schedules).toMatchObject({
+      original: { name: 'Расписание B' },
+      draft: { name: 'Расписание B' },
+      dirty: false,
+    })
+  })
+
+  it('принимает нормализованное имя после записи без поздних правок', async () => {
+    const { repo } = createTestRepository()
+    const initial = makeMap()
+    const group = makeGroup()
+    const schedule = makeSchedule()
+    await repo.saveMap(initial)
+    await repo.saveGroup(group)
+    await repo.saveSchedule(schedule)
+
+    useEditorStore.getState().openMapDraft(initial)
+    useEditorStore.getState().openGroupDraft(group)
+    useEditorStore.getState().openScheduleDraft(schedule)
+    useEditorStore.getState().updateMapDraft((draft) => ({ ...draft, name: '  Карта A  ' }))
+    useEditorStore.getState().updateGroupDraft((draft) => ({ ...draft, name: '  Группа A  ' }))
+    useEditorStore
+      .getState()
+      .updateScheduleDraft((draft) => ({ ...draft, name: '  Расписание A  ' }))
+
+    expect((await useEditorStore.getState().saveMapDraft(repo)).status).toBe('saved')
+    expect((await useEditorStore.getState().saveGroupDraft(repo)).status).toBe('saved')
+    expect((await useEditorStore.getState().saveScheduleDraft(repo)).status).toBe('saved')
+
+    expect(useEditorStore.getState().maps).toMatchObject({
+      original: { name: 'Карта A' },
+      draft: { name: 'Карта A' },
+      dirty: false,
+    })
+    expect(useEditorStore.getState().groups).toMatchObject({
+      original: { name: 'Группа A' },
+      draft: { name: 'Группа A' },
+      dirty: false,
+    })
+    expect(useEditorStore.getState().schedules).toMatchObject({
+      original: { name: 'Расписание A' },
+      draft: { name: 'Расписание A' },
+      dirty: false,
+    })
+    expect((await repo.getMap(MAP_ID))?.name).toBe('Карта A')
+    expect((await repo.getGroup(GROUP_ID))?.name).toBe('Группа A')
+    expect((await repo.getSchedule(SCHEDULE_ID))?.name).toBe('Расписание A')
+  })
+
+  it('пробелы, введённые после начала записи, остаются несохранённой правкой', async () => {
     const { repo } = createTestRepository()
     const initial = makeMap()
     await repo.saveMap(initial)
@@ -378,26 +590,18 @@ describe('Zustand-состояние редакторов', () => {
 
     useEditorStore.getState().openMapDraft(initial)
     useEditorStore.getState().updateMapDraft((draft) => ({ ...draft, name: 'Карта A' }))
-    const savingA = useEditorStore.getState().saveMapDraft({ saveMap: controlled.save })
-    useEditorStore.getState().updateMapDraft((draft) => ({ ...draft, name: 'Карта B' }))
-    const savingB = useEditorStore.getState().saveMapDraft({ saveMap: controlled.save })
-    expect(controlled.calls.map((call) => call.entity.name)).toEqual(['Карта A', 'Карта B'])
-
-    await controlled.calls[1]!.complete()
-    await savingB
-    let slot = useEditorStore.getState().maps
-    expect(slot.original?.name).toBe('Карта B')
-    expect(slot.draft?.name).toBe('Карта B')
-    expect(slot.dirty).toBe(false)
-    expect((await repo.getMap(MAP_ID))?.name).toBe('Карта B')
+    const saving = useEditorStore.getState().saveMapDraft({ saveMap: controlled.save })
+    useEditorStore.getState().updateMapDraft((draft) => ({ ...draft, name: '  Карта A  ' }))
 
     await controlled.calls[0]!.complete()
-    await savingA
-    slot = useEditorStore.getState().maps
-    expect(slot.original?.name).toBe('Карта A')
-    expect(slot.draft?.name).toBe('Карта B')
-    expect(slot.dirty).toBe(true)
+    await saving
+
     expect((await repo.getMap(MAP_ID))?.name).toBe('Карта A')
+    expect(useEditorStore.getState().maps).toMatchObject({
+      original: { name: 'Карта A' },
+      draft: { name: '  Карта A  ' },
+      dirty: true,
+    })
   })
 
   it('перекрывающиеся сохранения в порядке запуска не теряют правку до B', async () => {
@@ -483,5 +687,109 @@ describe('Zustand-состояние редакторов', () => {
     const retried = await useEditorStore.getState().resolveImportConflict(repo, 'replace')
     expect(retried?.status).toBe('imported')
     expect((await repo.getMap(MAP_ID))?.name).toBe('Входящая карта')
+  })
+
+  it('передаёт явный null при подтверждении отсутствующей записи', async () => {
+    const x = makeConflict('map-x', 'before')
+    const deleted: ImportConflict = { ...x, existing: null, reason: 'deleted' }
+    const received: unknown[] = []
+    const adapter: Pick<LocalRepository, 'importDocument'> = {
+      importDocument: async (_document, options = {}) => {
+        received.push({ ...options })
+        if (received.length === 1) return deleted
+        return {
+          status: 'imported',
+          document: x.document,
+          entity: makeMap({ id: x.id }),
+          diagnostics: [],
+        }
+      },
+    }
+
+    useEditorStore.getState().holdImportConflict(x)
+    expect(await useEditorStore.getState().resolveImportConflict(adapter, 'replace')).toBe(
+      deleted,
+    )
+    expect(received[0]).toEqual({ conflict: 'replace', expectedExisting: x.existing })
+    expect(useEditorStore.getState().pendingImport).toBe(deleted)
+
+    expect(
+      (await useEditorStore.getState().resolveImportConflict(adapter, 'replace'))?.status,
+    ).toBe('imported')
+    expect(received[1]).toEqual({ conflict: 'replace', expectedExisting: null })
+    expect(useEditorStore.getState().pendingImport).toBeNull()
+  })
+
+  it.each(['hold-Y', 'clear'] as const)(
+    'поздний конфликт X не отменяет действие %s',
+    async (action) => {
+      const x = makeConflict('map-1', 'old')
+      const y = makeConflict('later-map', 'new')
+      const response = deferred<ImportResult>()
+      useEditorStore.getState().holdImportConflict(x)
+      const resolving = useEditorStore.getState().resolveImportConflict(
+        { importDocument: () => response.promise },
+        'replace',
+      )
+      if (action === 'hold-Y') useEditorStore.getState().holdImportConflict(y)
+      else useEditorStore.getState().clearImportConflict()
+
+      const late: ImportConflict = {
+        ...x,
+        reason: 'changed',
+        existing: { ...makeMap({ id: x.id }), name: 'changed' },
+      }
+      response.resolve(late)
+      expect(await resolving).toBe(late)
+      expect(useEditorStore.getState().pendingImport).toBe(action === 'hold-Y' ? y : null)
+    },
+  )
+
+  it('поздний conflict/changed map-1 не заменяет уже показанный later-map', async () => {
+    const { repo } = createTestRepository()
+    await repo.saveMap({ ...makeMap(), name: 'A shown' })
+    await repo.saveMap({ ...makeMap({ id: 'later-map' }), name: 'Q shown' })
+
+    const earlierIncoming = serializeExchangeDocument(
+      createMapDocument({ ...makeMap(), name: 'X incoming' }),
+    )
+    const earlier = await repo.importJson(earlierIncoming)
+    expect(earlier.status).toBe('conflict')
+    if (earlier.status !== 'conflict') return
+    useEditorStore.getState().holdImportConflict(earlier)
+
+    await repo.saveMap({ ...makeMap(), name: 'B elsewhere' })
+    const later = await repo.importJson(
+      serializeExchangeDocument(
+        createMapDocument({ ...makeMap({ id: 'later-map' }), name: 'R coming' }),
+      ),
+    )
+    expect(later.status).toBe('conflict')
+    if (later.status !== 'conflict') return
+
+    const release = deferred<void>()
+    const adapter: Pick<LocalRepository, 'importDocument'> = {
+      importDocument: async (document, options = {}) => {
+        const result = await repo.importDocument(document, options)
+        await release.promise
+        return result
+      },
+    }
+    const resolving = useEditorStore
+      .getState()
+      .resolveImportConflict(adapter, 'replace')
+    useEditorStore.getState().holdImportConflict(later)
+    expect(useEditorStore.getState().pendingImport?.id).toBe('later-map')
+
+    release.resolve()
+    const resolved = await resolving
+    expect(resolved?.status).toBe('conflict')
+    if (resolved?.status === 'conflict') {
+      expect(resolved.id).toBe(MAP_ID)
+      expect(resolved.reason).toBe('changed')
+    }
+    expect(useEditorStore.getState().pendingImport?.id).toBe('later-map')
+    expect((await repo.getMap(MAP_ID))?.name).toBe('B elsewhere')
+    expect((await repo.getMap('later-map'))?.name).toBe('Q shown')
   })
 })

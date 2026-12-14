@@ -60,17 +60,41 @@ export interface EditorState {
 
 type DraftKey = 'maps' | 'groups' | 'schedules'
 
-// Поколение меняется при открытии, сбросе и закрытии слота. Завершение записи
-// применяется только к тому же поколению, чтобы не откатить более новое состояние.
-const draftGenerations: Record<DraftKey, number> = {
-  maps: 0,
-  groups: 0,
-  schedules: 0,
+interface DraftTracker {
+  generation: number
+  nextSaveSeq: number
+  lastAppliedSeq: number
 }
 
+// Поколение меняется при открытии, сбросе и закрытии слота. Завершение записи
+// применяется только к тому же поколению, чтобы не откатить более новое состояние.
+// Номер сохранения фиксирует порядок команд пользователя независимо от порядка
+// доставки асинхронных ответов.
+const draftTrackers: Record<DraftKey, DraftTracker> = {
+  maps: { generation: 0, nextSaveSeq: 0, lastAppliedSeq: 0 },
+  groups: { generation: 0, nextSaveSeq: 0, lastAppliedSeq: 0 },
+  schedules: { generation: 0, nextSaveSeq: 0, lastAppliedSeq: 0 },
+}
+
+let importConflictGeneration = 0
+
 function startDraftGeneration(key: DraftKey): number {
-  draftGenerations[key] += 1
-  return draftGenerations[key]
+  const tracker = draftTrackers[key]
+  tracker.generation += 1
+  tracker.nextSaveSeq = 0
+  tracker.lastAppliedSeq = 0
+  return tracker.generation
+}
+
+function beginDraftSave(key: DraftKey): { generation: number; seq: number } {
+  const tracker = draftTrackers[key]
+  tracker.nextSaveSeq += 1
+  return { generation: tracker.generation, seq: tracker.nextSaveSeq }
+}
+
+function startImportConflictGeneration(): number {
+  importConflictGeneration += 1
+  return importConflictGeneration
 }
 
 function cloneValue<T>(value: T): T {
@@ -99,13 +123,13 @@ function updateSlot<T>(slot: DraftSlot<T>, updater: (draft: T) => T): DraftSlot<
 function applySavedSlot<T>(
   slot: DraftSlot<T>,
   saved: T,
-  submittedJson: string,
+  submittedDraftJson: string,
 ): DraftSlot<T> {
   const savedCopy = cloneValue(saved)
   if (slot.draft === null) {
     return { original: savedCopy, draft: null, dirty: false }
   }
-  if (JSON.stringify(slot.draft) === submittedJson) {
+  if (JSON.stringify(slot.draft) === submittedDraftJson) {
     return { original: savedCopy, draft: cloneValue(savedCopy), dirty: false }
   }
   return {
@@ -113,6 +137,21 @@ function applySavedSlot<T>(
     draft: slot.draft,
     dirty: JSON.stringify(slot.draft) !== JSON.stringify(savedCopy),
   }
+}
+
+function applySaveResult<T>(
+  tracker: DraftTracker,
+  generation: number,
+  seq: number,
+  saved: T,
+  submittedDraftJson: string,
+  current: DraftSlot<T>,
+): DraftSlot<T> | null {
+  if (tracker.generation !== generation || seq <= tracker.lastAppliedSeq) {
+    return null
+  }
+  tracker.lastAppliedSeq = seq
+  return applySavedSlot(current, saved, submittedDraftJson)
 }
 
 export const useEditorStore = create<EditorState>()((set, get) => ({
@@ -141,21 +180,29 @@ export const useEditorStore = create<EditorState>()((set, get) => ({
     set({ maps: emptySlot<MapEntity>() })
   },
   saveMapDraft: async (repository) => {
-    const generation = draftGenerations.maps
     const { draft } = get().maps
     if (draft === null) return { status: 'empty' }
     const parsed = MapSchema.safeParse(draft)
     if (!parsed.success) {
       return { status: 'invalid', issues: formatZodIssues(parsed.error) }
     }
-    const submittedJson = JSON.stringify(parsed.data)
+    const submittedDraftJson = JSON.stringify(draft)
+    const tracker = draftTrackers.maps
+    const { generation, seq } = beginDraftSave('maps')
     const saved = await repository.saveMap(cloneValue(parsed.data))
-    if (draftGenerations.maps !== generation) {
+    if (tracker.generation !== generation || seq <= tracker.lastAppliedSeq) {
       return { status: 'saved', entity: saved }
     }
     set((state) => {
-      if (draftGenerations.maps !== generation) return state
-      return { maps: applySavedSlot(state.maps, saved, submittedJson) }
+      const maps = applySaveResult(
+        tracker,
+        generation,
+        seq,
+        saved,
+        submittedDraftJson,
+        state.maps,
+      )
+      return maps === null ? state : { maps }
     })
     return { status: 'saved', entity: saved }
   },
@@ -180,21 +227,29 @@ export const useEditorStore = create<EditorState>()((set, get) => ({
     set({ groups: emptySlot<GroupEntity>() })
   },
   saveGroupDraft: async (repository) => {
-    const generation = draftGenerations.groups
     const { draft } = get().groups
     if (draft === null) return { status: 'empty' }
     const parsed = GroupSchema.safeParse(draft)
     if (!parsed.success) {
       return { status: 'invalid', issues: formatZodIssues(parsed.error) }
     }
-    const submittedJson = JSON.stringify(parsed.data)
+    const submittedDraftJson = JSON.stringify(draft)
+    const tracker = draftTrackers.groups
+    const { generation, seq } = beginDraftSave('groups')
     const saved = await repository.saveGroup(cloneValue(parsed.data))
-    if (draftGenerations.groups !== generation) {
+    if (tracker.generation !== generation || seq <= tracker.lastAppliedSeq) {
       return { status: 'saved', entity: saved }
     }
     set((state) => {
-      if (draftGenerations.groups !== generation) return state
-      return { groups: applySavedSlot(state.groups, saved, submittedJson) }
+      const groups = applySaveResult(
+        tracker,
+        generation,
+        seq,
+        saved,
+        submittedDraftJson,
+        state.groups,
+      )
+      return groups === null ? state : { groups }
     })
     return { status: 'saved', entity: saved }
   },
@@ -219,30 +274,45 @@ export const useEditorStore = create<EditorState>()((set, get) => ({
     set({ schedules: emptySlot<ScheduleEntity>() })
   },
   saveScheduleDraft: async (repository) => {
-    const generation = draftGenerations.schedules
     const { draft } = get().schedules
     if (draft === null) return { status: 'empty' }
     const parsed = ScheduleSchema.safeParse(draft)
     if (!parsed.success) {
       return { status: 'invalid', issues: formatZodIssues(parsed.error) }
     }
-    const submittedJson = JSON.stringify(parsed.data)
+    const submittedDraftJson = JSON.stringify(draft)
+    const tracker = draftTrackers.schedules
+    const { generation, seq } = beginDraftSave('schedules')
     const saved = await repository.saveSchedule(cloneValue(parsed.data))
-    if (draftGenerations.schedules !== generation) {
+    if (tracker.generation !== generation || seq <= tracker.lastAppliedSeq) {
       return { status: 'saved', entity: saved }
     }
     set((state) => {
-      if (draftGenerations.schedules !== generation) return state
-      return { schedules: applySavedSlot(state.schedules, saved, submittedJson) }
+      const schedules = applySaveResult(
+        tracker,
+        generation,
+        seq,
+        saved,
+        submittedDraftJson,
+        state.schedules,
+      )
+      return schedules === null ? state : { schedules }
     })
     return { status: 'saved', entity: saved }
   },
 
-  holdImportConflict: (conflict) => set({ pendingImport: conflict }),
-  clearImportConflict: () => set({ pendingImport: null }),
+  holdImportConflict: (conflict) => {
+    startImportConflictGeneration()
+    set({ pendingImport: conflict })
+  },
+  clearImportConflict: () => {
+    startImportConflictGeneration()
+    set({ pendingImport: null })
+  },
   resolveImportConflict: async (repository, decision) => {
     const pending = get().pendingImport
     if (pending === null) return null
+    const generation = startImportConflictGeneration()
     set({ pendingImport: null })
     if (decision === 'cancel') {
       return {
@@ -256,7 +326,10 @@ export const useEditorStore = create<EditorState>()((set, get) => ({
       conflict: 'replace',
       expectedExisting: pending.existing,
     })
-    if (result.status === 'conflict') {
+    if (
+      result.status === 'conflict' &&
+      importConflictGeneration === generation
+    ) {
       set({ pendingImport: result })
     }
     return result
