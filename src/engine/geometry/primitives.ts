@@ -8,21 +8,164 @@ export function isFinitePoint(point: Vec2): boolean {
   return Number.isFinite(point.x) && Number.isFinite(point.y)
 }
 
+const exactDoubleBuffer = new ArrayBuffer(8)
+const exactDoubleView = new DataView(exactDoubleBuffer)
+
+interface ExactDouble {
+  mantissa: bigint
+  exponent: number
+}
+
+function decomposeDouble(value: number): ExactDouble {
+  exactDoubleView.setFloat64(0, value, false)
+  const bits = exactDoubleView.getBigUint64(0, false)
+  const sign = bits >> 63n ? -1n : 1n
+  const exponentBits = Number((bits >> 52n) & 0x7ffn)
+  const fraction = bits & ((1n << 52n) - 1n)
+  if (exponentBits === 0) {
+    return { mantissa: sign * fraction, exponent: -1074 }
+  }
+  return {
+    mantissa: sign * (fraction | (1n << 52n)),
+    exponent: exponentBits - 1023 - 52,
+  }
+}
+
+function exactOrientationSign(a: Vec2, b: Vec2, c: Vec2): number {
+  const values = [a.x, a.y, b.x, b.y, c.x, c.y].map(decomposeDouble)
+  let minimumExponent = values[0]!.exponent
+  for (const value of values) {
+    if (value.exponent < minimumExponent) minimumExponent = value.exponent
+  }
+  const scaled = values.map(
+    (value) => value.mantissa << BigInt(value.exponent - minimumExponent),
+  )
+  const [ax, ay, bx, by, cx, cy] = scaled as [
+    bigint,
+    bigint,
+    bigint,
+    bigint,
+    bigint,
+    bigint,
+  ]
+  const determinant = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+  if (determinant > 0n) return 1
+  if (determinant < 0n) return -1
+  return 0
+}
+
+/** Знак ориентира (b − a) × (c − a); при близкой к нулю величине уточняется точно. */
+export function orientationSign(a: Vec2, b: Vec2, c: Vec2): number {
+  if (!isFinitePoint(a) || !isFinitePoint(b) || !isFinitePoint(c)) {
+    return Number.NaN
+  }
+  const dx1 = b.x - a.x
+  const dy1 = b.y - a.y
+  const dx2 = c.x - a.x
+  const dy2 = c.y - a.y
+  const first = dx1 * dy2
+  const second = dy1 * dx2
+  const determinant = first - second
+  const magnitude =
+    (Math.abs(b.x) + Math.abs(a.x)) * (Math.abs(c.y) + Math.abs(a.y)) +
+    (Math.abs(b.y) + Math.abs(a.y)) * (Math.abs(c.x) + Math.abs(a.x))
+  if (
+    Number.isFinite(determinant) &&
+    Number.isFinite(magnitude) &&
+    Math.abs(determinant) > 1e-14 * magnitude
+  ) {
+    return determinant > 0 ? 1 : -1
+  }
+  return exactOrientationSign(a, b, c)
+}
+
 export function distanceBetweenPoints(a: Vec2, b: Vec2): number {
   return Math.hypot(a.x - b.x, a.y - b.y)
 }
 
 export function distancePointToSegment(point: Vec2, start: Vec2, end: Vec2): number {
+  if (!isFinitePoint(point) || !isFinitePoint(start) || !isFinitePoint(end)) {
+    return Number.NaN
+  }
   const dx = end.x - start.x
   const dy = end.y - start.y
-  const lengthSquared = dx * dx + dy * dy
-  if (lengthSquared === 0) return distanceBetweenPoints(point, start)
+  const length = Math.hypot(dx, dy)
+  if (length === 0) {
+    return distanceBetweenPoints(point, start)
+  }
 
-  const projection = ((point.x - start.x) * dx + (point.y - start.y) * dy) / lengthSquared
-  const t = Math.max(0, Math.min(1, projection))
-  const closestX = start.x + dx * t
-  const closestY = start.y + dy * t
-  return Math.hypot(point.x - closestX, point.y - closestY)
+  const ux = dx / length
+  const uy = dy / length
+  const projection = (point.x - start.x) * ux + (point.y - start.y) * uy
+  if (!Number.isFinite(projection)) return Number.NaN
+  const distanceAlong = Math.max(0, Math.min(length, projection))
+  const closestX = start.x + ux * distanceAlong
+  const closestY = start.y + uy * distanceAlong
+  if (!Number.isFinite(closestX) || !Number.isFinite(closestY)) return Number.NaN
+  const result = Math.hypot(point.x - closestX, point.y - closestY)
+  return Number.isFinite(result) ? result : Number.NaN
+}
+
+function pointInSegmentBounds(point: Vec2, start: Vec2, end: Vec2): boolean {
+  return (
+    point.x >= Math.min(start.x, end.x) &&
+    point.x <= Math.max(start.x, end.x) &&
+    point.y >= Math.min(start.y, end.y) &&
+    point.y <= Math.max(start.y, end.y)
+  )
+}
+
+export function segmentsIntersectExactly(
+  aStart: Vec2,
+  aEnd: Vec2,
+  bStart: Vec2,
+  bEnd: Vec2,
+): boolean {
+  if (
+    !isFinitePoint(aStart) ||
+    !isFinitePoint(aEnd) ||
+    !isFinitePoint(bStart) ||
+    !isFinitePoint(bEnd)
+  ) {
+    return false
+  }
+  if (
+    Math.max(aStart.x, aEnd.x) < Math.min(bStart.x, bEnd.x) ||
+    Math.max(bStart.x, bEnd.x) < Math.min(aStart.x, aEnd.x) ||
+    Math.max(aStart.y, aEnd.y) < Math.min(bStart.y, bEnd.y) ||
+    Math.max(bStart.y, bEnd.y) < Math.min(aStart.y, aEnd.y)
+  ) {
+    return false
+  }
+
+  const firstC = orientationSign(aStart, aEnd, bStart)
+  const firstD = orientationSign(aStart, aEnd, bEnd)
+  const secondA = orientationSign(bStart, bEnd, aStart)
+  const secondB = orientationSign(bStart, bEnd, aEnd)
+
+  if (firstC === 0 && pointInSegmentBounds(bStart, aStart, aEnd)) return true
+  if (firstD === 0 && pointInSegmentBounds(bEnd, aStart, aEnd)) return true
+  if (secondA === 0 && pointInSegmentBounds(aStart, bStart, bEnd)) return true
+  if (secondB === 0 && pointInSegmentBounds(aEnd, bStart, bEnd)) return true
+
+  return (
+    ((firstC > 0 && firstD < 0) || (firstC < 0 && firstD > 0)) &&
+    ((secondA > 0 && secondB < 0) || (secondA < 0 && secondB > 0))
+  )
+}
+
+function endpointDistanceBetweenNonIntersectingSegments(
+  aStart: Vec2,
+  aEnd: Vec2,
+  bStart: Vec2,
+  bEnd: Vec2,
+): number {
+  return Math.min(
+    distancePointToSegment(aStart, bStart, bEnd),
+    distancePointToSegment(aEnd, bStart, bEnd),
+    distancePointToSegment(bStart, aStart, aEnd),
+    distancePointToSegment(bEnd, aStart, aEnd),
+  )
 }
 
 export function distanceBetweenSegments(
@@ -31,91 +174,17 @@ export function distanceBetweenSegments(
   bStart: Vec2,
   bEnd: Vec2,
 ): number {
-  const ux = aEnd.x - aStart.x
-  const uy = aEnd.y - aStart.y
-  const vx = bEnd.x - bStart.x
-  const vy = bEnd.y - bStart.y
-  const wx = aStart.x - bStart.x
-  const wy = aStart.y - bStart.y
-
-  const aLengthSquared = ux * ux + uy * uy
-  const bLengthSquared = vx * vx + vy * vy
-
-  if (aLengthSquared === 0 && bLengthSquared === 0) {
-    return distanceBetweenPoints(aStart, bStart)
+  if (
+    !isFinitePoint(aStart) ||
+    !isFinitePoint(aEnd) ||
+    !isFinitePoint(bStart) ||
+    !isFinitePoint(bEnd)
+  ) {
+    return Number.NaN
   }
-  if (aLengthSquared === 0) {
-    return distancePointToSegment(aStart, bStart, bEnd)
-  }
-  if (bLengthSquared === 0) {
-    return distancePointToSegment(bStart, aStart, aEnd)
-  }
-
-  const uDotV = ux * vx + uy * vy
-  const uDotW = ux * wx + uy * wy
-  const vDotW = vx * wx + vy * wy
-  const denominator = aLengthSquared * bLengthSquared - uDotV * uDotV
-
-  let sNumerator: number
-  let sDenominator: number
-  let tNumerator: number
-  let tDenominator: number
-
-  if (denominator <= 1e-12 * aLengthSquared * bLengthSquared) {
-    sNumerator = 0
-    sDenominator = 1
-    tNumerator = vDotW
-    tDenominator = bLengthSquared
-  } else {
-    sNumerator = uDotV * vDotW - bLengthSquared * uDotW
-    tNumerator = aLengthSquared * vDotW - uDotV * uDotW
-    sDenominator = denominator
-    tDenominator = denominator
-
-    if (sNumerator < 0) {
-      sNumerator = 0
-      tNumerator = vDotW
-      tDenominator = bLengthSquared
-    } else if (sNumerator > sDenominator) {
-      sNumerator = sDenominator
-      tNumerator = vDotW + uDotV
-      tDenominator = bLengthSquared
-    }
-  }
-
-  if (tNumerator < 0) {
-    tNumerator = 0
-    if (-uDotW < 0) {
-      sNumerator = 0
-    } else if (-uDotW > aLengthSquared) {
-      sNumerator = sDenominator
-    } else {
-      sNumerator = -uDotW
-      sDenominator = aLengthSquared
-    }
-  } else if (tNumerator > tDenominator) {
-    tNumerator = tDenominator
-    const shifted = -uDotW + uDotV
-    if (shifted < 0) {
-      sNumerator = 0
-    } else if (shifted > aLengthSquared) {
-      sNumerator = sDenominator
-    } else {
-      sNumerator = shifted
-      sDenominator = aLengthSquared
-    }
-  }
-
-  const s =
-    sDenominator === 0 ? 0 : Math.max(0, Math.min(1, sNumerator / sDenominator))
-  const t =
-    tDenominator === 0 ? 0 : Math.max(0, Math.min(1, tNumerator / tDenominator))
-
-  const aX = aStart.x + s * ux
-  const aY = aStart.y + s * uy
-  const bX = bStart.x + t * vx
-  const bY = bStart.y + t * vy
-  return Math.hypot(aX - bX, aY - bY)
+  if (segmentsIntersectExactly(aStart, aEnd, bStart, bEnd)) return 0
+  const result = endpointDistanceBetweenNonIntersectingSegments(aStart, aEnd, bStart, bEnd)
+  return Number.isFinite(result) ? result : Number.NaN
 }
 
 export function pointOnSegment(
@@ -124,7 +193,8 @@ export function pointOnSegment(
   end: Vec2,
   tolerance = GEOMETRY_EPSILON,
 ): boolean {
-  return distancePointToSegment(point, start, end) <= tolerance
+  const distance = distancePointToSegment(point, start, end)
+  return Number.isFinite(distance) && distance <= tolerance
 }
 
 export function segmentsIntersect(
@@ -134,7 +204,22 @@ export function segmentsIntersect(
   bEnd: Vec2,
   tolerance = GEOMETRY_EPSILON,
 ): boolean {
-  return distanceBetweenSegments(aStart, aEnd, bStart, bEnd) <= tolerance
+  if (segmentsIntersectExactly(aStart, aEnd, bStart, bEnd)) return true
+  if (
+    !isFinitePoint(aStart) ||
+    !isFinitePoint(aEnd) ||
+    !isFinitePoint(bStart) ||
+    !isFinitePoint(bEnd)
+  ) {
+    return false
+  }
+  const distance = endpointDistanceBetweenNonIntersectingSegments(
+    aStart,
+    aEnd,
+    bStart,
+    bEnd,
+  )
+  return Number.isFinite(distance) && distance <= tolerance
 }
 
 export function isPointOnPolygonBoundary(

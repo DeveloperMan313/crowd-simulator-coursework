@@ -77,6 +77,32 @@ describe('геометрические примитивы', () => {
     ).toBe(true)
   })
 
+  it('устойчиво находит почти параллельное пересечение и симметричное расстояние', () => {
+    const d = 2 ** -20
+    const a = { x: 4, y: 10 + 6 * d }
+    const b = { x: 24, y: 10 - 2 * d }
+    const c = { x: 3, y: 10 }
+    const e = { x: 25, y: 10 }
+
+    expect(segmentsIntersect(a, b, c, e)).toBe(true)
+    expect(segmentsIntersect(b, a, c, e)).toBe(true)
+    expect(segmentsIntersect(a, b, e, c)).toBe(true)
+    expect(distanceBetweenSegments(a, b, c, e)).toBe(0)
+    expect(distanceBetweenSegments(b, a, c, e)).toBe(0)
+    expect(distanceBetweenSegments(c, e, a, b)).toBe(0)
+
+    const wallStart = { x: 6, y: 10 - 18 * 2 ** -21 }
+    const wallEnd = { x: 24, y: 10 }
+    const from = { x: 5, y: 10.25 }
+    const to = { x: 25, y: 10.25 }
+    const forward = distanceBetweenSegments(from, to, wallStart, wallEnd)
+    const reverse = distanceBetweenSegments(to, from, wallStart, wallEnd)
+    const swapped = distanceBetweenSegments(from, to, wallEnd, wallStart)
+    expect(forward).toBeCloseTo(0.25, 12)
+    expect(reverse).toBe(forward)
+    expect(swapped).toBe(forward)
+  })
+
   it('применяет правило even-odd к самопересекающемуся контуру', () => {
     const bowTie = [
       { x: 10, y: 10 },
@@ -431,6 +457,64 @@ describe('радиус диска, границы и траектория', () =
     expect(checkPath(map, { x: 10, y: 5 }, { x: 10, y: 15 }).reason).toBe('WALL')
     expect(checkPath(map, { x: 2, y: 9 }, { x: 18, y: 9 }, 1).reason).toBe('WALL')
     expect(isPathAllowed(map, { x: 2, y: 9 }, { x: 18, y: 9 }, 0.9)).toBe(true)
+  })
+
+  it('блокирует почти параллельное пересечение и касание диском в обоих направлениях', () => {
+    const d = 2 ** -20
+    const crossing = makeMap({
+      obstacles: [
+        {
+          id: 'wall',
+          closed: false,
+          vertices: [
+            { x: 3, y: 10 },
+            { x: 25, y: 10 },
+          ],
+        },
+      ],
+    })
+    const a = { x: 4, y: 10 + 6 * d }
+    const b = { x: 24, y: 10 - 2 * d }
+    expect(checkPath(crossing, a, b).reason).toBe('WALL')
+    expect(checkPath(crossing, b, a).reason).toBe('WALL')
+
+    const tangentMap = makeMap({
+      obstacles: [
+        {
+          id: 'tip',
+          name: 'Стена',
+          closed: false,
+          vertices: [
+            { x: 6, y: 10 - 18 * 2 ** -21 },
+            { x: 24, y: 10 },
+          ],
+        },
+      ],
+    })
+    const from = { x: 5, y: 10.25 }
+    const to = { x: 25, y: 10.25 }
+    expect(isPathAllowed(tangentMap, from, to)).toBe(true)
+    expect(checkPath(tangentMap, from, to, 0.25)).toMatchObject({
+      allowed: false,
+      reason: 'WALL',
+      obstacleId: 'tip',
+    })
+    expect(checkPath(tangentMap, to, from, 0.25)).toMatchObject({
+      allowed: false,
+      reason: 'WALL',
+      obstacleId: 'tip',
+    })
+
+    const overlapFrom = { x: 5, y: 10.25 - d }
+    const overlapTo = { x: 25, y: 10.25 - d }
+    expect(isPathAllowed(tangentMap, overlapFrom, overlapTo)).toBe(true)
+    expect(isPositionAllowed(tangentMap, overlapFrom, 0.25)).toBe(true)
+    expect(isPositionAllowed(tangentMap, overlapTo, 0.25)).toBe(true)
+    expect(checkPath(tangentMap, overlapFrom, overlapTo, 0.25).reason).toBe('WALL')
+
+    const clearFrom = { x: 5, y: 10.25001 }
+    const clearTo = { x: 25, y: 10.25001 }
+    expect(isPathAllowed(tangentMap, clearFrom, clearTo, 0.25)).toBe(true)
   })
 
   it('учитывает радиус диска у заполненного препятствия', () => {
