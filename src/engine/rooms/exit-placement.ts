@@ -41,7 +41,9 @@ export const DEFAULT_EXIT_SEARCH_DIRECTIONS = 16
 
 const FULL_TURN = Math.PI * 2
 const ANGLE_EPSILON = 1e-12
+const RADIUS_EPSILON = 1e-12
 const START_RING_FRACTIONS = [1, 0.875, 0.75, 0.625, 0.5, 0.375, 0.25, 0.125] as const
+const MAX_RADIAL_REFINEMENT_PROBES = 128
 
 function normalizeOptions(
   options: ExitPlacementOptions = {},
@@ -273,6 +275,22 @@ function sortAndDedupeAngles(angles: number[]): number {
   return uniqueCount
 }
 
+function sortAndDedupeRadii(radii: number[]): number {
+  radii.sort((left, right) => left - right)
+  let uniqueCount = 0
+  for (let index = 0; index < radii.length; index += 1) {
+    const radius = radii[index]!
+    if (
+      uniqueCount === 0 ||
+      radius - radii[uniqueCount - 1]! > RADIUS_EPSILON
+    ) {
+      radii[uniqueCount] = radius
+      uniqueCount += 1
+    }
+  }
+  return uniqueCount
+}
+
 /**
  * Рабочее пространство одного шага обслуживания помещений.
  *
@@ -383,58 +401,136 @@ export class ExitPlacementWorkspace {
     const maxRadius = this.options.maxSearchRadiusM
     if (maxRadius <= 0) return null
     const ringCount = Math.ceil(maxRadius / step)
-    const directions = this.options.directionsPerRing
     const criticalAngles: number[] = []
-    for (let ring = 1; ring <= ringCount; ring += 1) {
-      const distance = Math.min(ring * step, maxRadius)
-      for (let direction = 0; direction < directions; direction += 1) {
-        const x = doorPosition.x + this.directionsX[direction]! * distance
-        const y = doorPosition.y + this.directionsY[direction]! * distance
+    const criticalRadii: number[] = []
+    const gapCuts: number[] = []
+    let criticalRadiiReady = false
+    let refinementBudget = MAX_RADIAL_REFINEMENT_PROBES
+
+    const refineGap = (gapStart: number, gapEnd: number): Vec2 | null => {
+      if (!(gapEnd - gapStart > RADIUS_EPSILON)) return null
+      if (!criticalRadiiReady) {
+        this.collectCriticalRadii(
+          agentIndex,
+          doorPosition,
+          agentRadiusM,
+          maxRadius,
+          criticalRadii,
+        )
+        sortAndDedupeRadii(criticalRadii)
+        criticalRadiiReady = true
+      }
+      gapCuts.length = 0
+      gapCuts.push(gapStart)
+      for (const radius of criticalRadii) {
         if (
-          this.isCandidateAllowed(
-            agentIndex,
-            x,
-            y,
-            agentRadiusM,
-            startPoints,
-          )
+          radius > gapStart + RADIUS_EPSILON &&
+          radius < gapEnd - RADIUS_EPSILON
         ) {
-          return { x, y }
+          gapCuts.push(radius)
         }
       }
+      gapCuts.push(gapEnd)
+      for (let index = 0; index < gapCuts.length - 1; index += 1) {
+        if (refinementBudget <= 0) break
+        const startRadius = gapCuts[index]!
+        const endRadius = gapCuts[index + 1]!
+        if (!(endRadius - startRadius > RADIUS_EPSILON)) continue
+        const probeRadius = (startRadius + endRadius) / 2
+        refinementBudget -= 1
+        const found = this.tryPositionAtRadius(
+          agentIndex,
+          doorPosition,
+          probeRadius,
+          agentRadiusM,
+          startPoints,
+          criticalAngles,
+        )
+        if (found) return found
+      }
+      return null
+    }
 
-      criticalAngles.length = 0
-      this.collectCriticalAngles(
-        doorPosition.x,
-        doorPosition.y,
+    for (let ring = 1; ring <= ringCount; ring += 1) {
+      const distance = Math.min(ring * step, maxRadius)
+      const found = this.tryPositionAtRadius(
+        agentIndex,
+        doorPosition,
         distance,
         agentRadiusM,
-        agentIndex,
-        true,
+        startPoints,
         criticalAngles,
       )
-      const uniqueCount = sortAndDedupeAngles(criticalAngles)
-      for (let index = 0; index < uniqueCount; index += 1) {
-        const startAngle = criticalAngles[index]!
-        const endAngle =
-          index + 1 < uniqueCount
-            ? criticalAngles[index + 1]!
-            : criticalAngles[0]! + FULL_TURN
-        if (endAngle - startAngle <= ANGLE_EPSILON) continue
-        const angle = ((startAngle + endAngle) / 2) % FULL_TURN
-        const x = doorPosition.x + Math.cos(angle) * distance
-        const y = doorPosition.y + Math.sin(angle) * distance
-        if (
-          this.isCandidateAllowed(
-            agentIndex,
-            x,
-            y,
-            agentRadiusM,
-            startPoints,
-          )
-        ) {
-          return { x, y }
-        }
+      if (found) return found
+      if (ring === 1) {
+        const inner = refineGap(0, distance)
+        if (inner) return inner
+      }
+      if (ring < ringCount) {
+        const nextDistance = Math.min((ring + 1) * step, maxRadius)
+        const refined = refineGap(distance, nextDistance)
+        if (refined) return refined
+      }
+    }
+    return null
+  }
+
+  private tryPositionAtRadius(
+    agentIndex: number,
+    doorPosition: Vec2,
+    distance: number,
+    agentRadiusM: number,
+    startPoints: readonly Vec2[],
+    criticalAngles: number[],
+  ): Vec2 | null {
+    const directions = this.options.directionsPerRing
+    for (let direction = 0; direction < directions; direction += 1) {
+      const x = doorPosition.x + this.directionsX[direction]! * distance
+      const y = doorPosition.y + this.directionsY[direction]! * distance
+      if (
+        this.isCandidateAllowed(
+          agentIndex,
+          x,
+          y,
+          agentRadiusM,
+          startPoints,
+        )
+      ) {
+        return { x, y }
+      }
+    }
+
+    criticalAngles.length = 0
+    this.collectCriticalAngles(
+      doorPosition.x,
+      doorPosition.y,
+      distance,
+      agentRadiusM,
+      agentIndex,
+      true,
+      criticalAngles,
+    )
+    const uniqueCount = sortAndDedupeAngles(criticalAngles)
+    for (let index = 0; index < uniqueCount; index += 1) {
+      const startAngle = criticalAngles[index]!
+      const endAngle =
+        index + 1 < uniqueCount
+          ? criticalAngles[index + 1]!
+          : criticalAngles[0]! + FULL_TURN
+      if (endAngle - startAngle <= ANGLE_EPSILON) continue
+      const angle = ((startAngle + endAngle) / 2) % FULL_TURN
+      const x = doorPosition.x + Math.cos(angle) * distance
+      const y = doorPosition.y + Math.sin(angle) * distance
+      if (
+        this.isCandidateAllowed(
+          agentIndex,
+          x,
+          y,
+          agentRadiusM,
+          startPoints,
+        )
+      ) {
+        return { x, y }
       }
     }
     return null
@@ -540,6 +636,104 @@ export class ExitPlacementWorkspace {
         required,
         angles,
       )
+    }
+  }
+
+  private collectCriticalRadii(
+    agentIndex: number,
+    doorPosition: Vec2,
+    agentRadiusM: number,
+    maxSearchRadiusM: number,
+    radii: number[],
+  ): void {
+    const blockRadius = agentRadiusM + GEOMETRY_EPSILON
+    const centerX = doorPosition.x
+    const centerY = doorPosition.y
+    const pushRadius = (value: number): void => {
+      if (!Number.isFinite(value)) return
+      if (value <= RADIUS_EPSILON) return
+      if (value > maxSearchRadiusM + RADIUS_EPSILON) return
+      radii.push(value)
+    }
+    const pushCircleRadii = (
+      pointX: number,
+      pointY: number,
+      circleRadius: number,
+    ): void => {
+      const distance = Math.hypot(pointX - centerX, pointY - centerY)
+      if (!Number.isFinite(distance)) return
+      if (circleRadius > 0) {
+        pushRadius(Math.abs(distance - circleRadius))
+        pushRadius(distance + circleRadius)
+      } else {
+        pushRadius(distance)
+      }
+    }
+
+    const { bounds } = this.map
+    const left = bounds.x + blockRadius
+    const right = bounds.x + bounds.width - blockRadius
+    const bottom = bounds.y + blockRadius
+    const top = bounds.y + bounds.height - blockRadius
+    if (
+      Number.isFinite(left) &&
+      Number.isFinite(right) &&
+      Number.isFinite(bottom) &&
+      Number.isFinite(top)
+    ) {
+      pushRadius(Math.abs(left - centerX))
+      pushRadius(Math.abs(right - centerX))
+      pushRadius(Math.abs(bottom - centerY))
+      pushRadius(Math.abs(top - centerY))
+      for (const cornerX of [left, right]) {
+        for (const cornerY of [bottom, top]) {
+          pushRadius(
+            Math.hypot(cornerX - centerX, cornerY - centerY),
+          )
+        }
+      }
+    }
+
+    for (const segment of this.obstacleSegments) {
+      const { start, end } = segment
+      pushCircleRadii(start.x, start.y, blockRadius)
+      pushCircleRadii(end.x, end.y, blockRadius)
+      const dx = end.x - start.x
+      const dy = end.y - start.y
+      const length = Math.hypot(dx, dy)
+      if (!(length > 0) || !Number.isFinite(length)) continue
+      const normalX = -dy / length
+      const normalY = dx / length
+      const offset = normalX * (centerX - start.x) + normalY * (centerY - start.y)
+      for (const sign of [-1, 1]) {
+        pushRadius(Math.abs(offset - sign * blockRadius))
+        const shiftX = normalX * sign * blockRadius
+        const shiftY = normalY * sign * blockRadius
+        pushCircleRadii(start.x + shiftX, start.y + shiftY, 0)
+        pushCircleRadii(end.x + shiftX, end.y + shiftY, 0)
+      }
+    }
+
+    const grid = this.grid!
+    const queryRadius =
+      maxSearchRadiusM + agentRadiusM + this.maxNeighborRadiusM + GEOMETRY_EPSILON
+    grid.forEachInCircle(centerX, centerY, queryRadius, (neighborIndex, _deltaX, _deltaY, distanceSquared) => {
+      if (neighborIndex === agentIndex) return true
+      if (this.removed.has(neighborIndex)) return true
+      const required = agentRadiusM + this.snapshot.radiusM[neighborIndex]!
+      if (required <= 0) return true
+      const distance = Math.sqrt(distanceSquared)
+      pushRadius(Math.abs(distance - required))
+      pushRadius(distance + required)
+      return true
+    })
+
+    for (const [placedIndex, placed] of this.placed) {
+      if (placedIndex === agentIndex) continue
+      if (this.removed.has(placedIndex)) continue
+      const required = agentRadiusM + placed.radiusM
+      if (required <= 0) continue
+      pushCircleRadii(placed.x, placed.y, required)
     }
   }
 

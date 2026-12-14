@@ -48,11 +48,13 @@ function makeWall(
 
 function snapshot(
   agents: readonly { x: number; y: number; radius: number }[],
-): { x: number[]; y: number[]; radiusM: number[] } {
+  active?: readonly number[],
+): { x: number[]; y: number[]; radiusM: number[]; active?: Uint8Array } {
   return {
     x: agents.map((agent) => agent.x),
     y: agents.map((agent) => agent.y),
     radiusM: agents.map((agent) => agent.radius),
+    ...(active ? { active: Uint8Array.from(active) } : {}),
   }
 }
 
@@ -227,5 +229,122 @@ describe('ExitPlacementWorkspace: поиск без привязки к фикс
     const second = runRotatedCorridor((37 * Math.PI) / 180, { directionsPerRing: 4 })
     expect(first.events.map((event) => event.kind)).toEqual(['exit', 'entry'])
     expect(second.events).toEqual(first.events)
+  })
+})
+
+describe('ExitPlacementWorkspace: уточнение промежутков между кольцами', () => {
+  const runRadialAisle = (spec: {
+    offsetX: number
+    offsetY: number
+    doorX: number
+    waitingX: number
+    waitingY?: number
+  }) => {
+    const radius = 0.25
+    const width = 1.25
+    const height = 0.51
+    const centerY = spec.offsetY + height / 2
+    const door = makePoint('a', spec.offsetX + spec.doorX, centerY, 1)
+    const waiting = {
+      x: spec.offsetX + spec.waitingX,
+      y: spec.waitingY ?? centerY,
+    }
+    const map = makeMap([door], width, height)
+    map.bounds.x = spec.offsetX
+    map.bounds.y = spec.offsetY
+    expect(validateMapGeometry(map).valid).toBe(true)
+    expect(checkPosition(map, waiting, radius).allowed).toBe(true)
+
+    const positions = [door.position, waiting]
+    const snapshotAtEntry = snapshot(
+      positions.map((point) => ({ ...point, radius })),
+      [1, 0],
+    )
+    const snapshotAtExit = snapshot(
+      positions.map((point) => ({ ...point, radius })),
+      [0, 1],
+    )
+    const service = new RoomService({ map })
+    expect(
+      service.requestEntry({
+        agentIndex: 0,
+        pointId: 'a',
+        timeMs: 0,
+        x: door.position.x,
+        y: door.position.y,
+        radiusM: radius,
+      }),
+    ).toBe('queued')
+    expect(service.advance(0, snapshotAtEntry).events.map((event) => event.kind)).toEqual(['entry'])
+    expect(
+      service.requestEntry({
+        agentIndex: 1,
+        pointId: 'a',
+        timeMs: 500,
+        x: waiting.x,
+        y: waiting.y,
+        radiusM: radius,
+      }),
+    ).toBe('queued')
+    expect(service.requestExit(0, 500)).toBe('queued')
+    const events = [500, 3000, 10000].flatMap((timeMs) =>
+      service.advance(timeMs, snapshotAtExit).events,
+    )
+    return { map, door, waiting, radius, events, service }
+  }
+
+  const expectSafeExit = (run: ReturnType<typeof runRadialAisle>): void => {
+    expect(run.events.map((event) => event.kind)).toEqual(['exit', 'entry'])
+    const exit = run.events[0]!
+    expect(exit.kind).toBe('exit')
+    if (exit.kind !== 'exit') return
+    const door = run.door.position
+    const placement = { x: exit.x, y: exit.y }
+    expect(checkPosition(run.map, placement, run.radius).allowed).toBe(true)
+    expect(checkPath(run.map, door, placement, run.radius).allowed).toBe(true)
+    expect(Math.hypot(placement.x - run.waiting.x, placement.y - run.waiting.y)).toBeGreaterThanOrEqual(
+      2 * run.radius - 1e-12,
+    )
+    const radialDistance = Math.hypot(placement.x - door.x, placement.y - door.y)
+    // Свободная позиция лежит между базовыми кольцами 0,50 и 0,75 м.
+    expect(radialDistance).toBeGreaterThan(0.5)
+    expect(radialDistance).toBeLessThan(0.75)
+    expect(run.service.getOccupancy('a')).toBe(1)
+    expect(run.service.getQueuedExitAgentIds('a')).toEqual([])
+    expect(run.service.getQueuedEntryAgentIds('a')).toEqual([])
+  }
+
+  it('находит свободный выход на 0,65 м между базовыми кольцами 0,50 и 0,75 м', () => {
+    expectSafeExit(runRadialAisle({
+      offsetX: 0,
+      offsetY: 0,
+      doorX: 0.3,
+      waitingX: 0.4,
+    }))
+  })
+
+  it('сохраняет уточнение для сдвинутой карты и другой свободной радиальной зоны', () => {
+    const translated = runRadialAisle({
+      offsetX: 2.25,
+      offsetY: 4.4,
+      doorX: 0.3,
+      waitingX: 0.4,
+    })
+    expectSafeExit(translated)
+    const narrowed = runRadialAisle({
+      offsetX: 1.5,
+      offsetY: 0.75,
+      doorX: 0.26,
+      waitingX: 0.4,
+    })
+    expectSafeExit(narrowed)
+    const shiftedLateral = runRadialAisle({
+      offsetX: 0.4,
+      offsetY: 2.1,
+      doorX: 0.3,
+      waitingX: 0.4,
+      waitingY: 2.1 + 0.51 / 2 - 0.004,
+    })
+    expectSafeExit(shiftedLateral)
   })
 })
