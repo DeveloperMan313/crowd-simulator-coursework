@@ -381,6 +381,30 @@ export class CameraController {
     return this.canUseKeyboard()
   }
 
+  /**
+   * Фокус находится на внешнем элементе (кнопка, чекбокс и т. п.), а не на
+   * canvas и не в нейтральном месте документа. Панорама Space+ЛКМ может
+   * перехватить такое нажатие только в момент фактического pointerdown,
+   * но одиночный Space должен сохранить нативную активацию контрола.
+   */
+  private hasExternalKeyboardFocus(event: KeyboardEvent): boolean {
+    const isOutsideCanvas = (element: Element): boolean => {
+      if (typeof document !== 'undefined') {
+        if (element === document.body || element === document.documentElement) return false
+      }
+      if (!this.element) return true
+      return element !== this.element && !this.element.contains(element)
+    }
+
+    if (typeof document !== 'undefined') {
+      const active = document.activeElement
+      if (active instanceof Element && isOutsideCanvas(active)) return true
+    }
+    const target = event.target
+    if (target instanceof Element && isOutsideCanvas(target)) return true
+    return false
+  }
+
   private focusCanvas(): void {
     if (!this.element || typeof document === 'undefined') return
     if (isTextEntryElement(document.activeElement)) return
@@ -395,10 +419,12 @@ export class CameraController {
     if (typeof document !== 'undefined' && isTextEntryElement(document.activeElement)) return
 
     if (event.code === 'Space') {
-      const handled = this.shouldHandleKeyboard(event)
-      // Space мог быть зажат над внешней кнопкой до наведения на холст.
-      // Запоминаем физическое удержание, но не отменяем действие кнопки,
-      // пока панорама на canvas реально не начнётся.
+      const externalFocus = this.hasExternalKeyboardFocus(event)
+      const handled = !externalFocus && this.shouldHandleKeyboard(event)
+      // spaceHeld отслеживает физическое удержание клавиши, а spaceCaptured —
+      // только фактический захват панорамой (canvas/нейтральный фокус или
+      // уже начавшийся жест Space+ЛКМ). Внешний контрол не подавляется
+      // из-за одного наведения указателя на canvas.
       this.spaceHeld = true
       this.spaceCaptured = handled
       if (handled) event.preventDefault()

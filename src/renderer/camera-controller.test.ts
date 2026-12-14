@@ -46,8 +46,13 @@ function pointerEvent(
   })
 }
 
-function keyEvent(type: 'keydown' | 'keyup', code: string, key = code): KeyboardEvent {
-  return new KeyboardEvent(type, { code, key, bubbles: true, cancelable: true })
+function keyEvent(
+  type: 'keydown' | 'keyup',
+  code: string,
+  key = code,
+  repeat = false,
+): KeyboardEvent {
+  return new KeyboardEvent(type, { code, key, repeat, bubbles: true, cancelable: true })
 }
 
 function createController(
@@ -346,6 +351,7 @@ describe('управление общей камерой', () => {
     const beforePan = controller.camera
     const spaceDown = keyEvent('keydown', 'Space', ' ')
     checkbox.dispatchEvent(spaceDown)
+    expect(spaceDown.defaultPrevented).toBe(false)
     const pointerDown = pointerEvent('pointerdown', {
       pointerId: 51,
       button: 0,
@@ -374,6 +380,77 @@ describe('управление общей камерой', () => {
     expect(controller.camera.center.x).toBeCloseTo(beforePan.center.x - 55 / beforePan.zoom, 9)
     expect(controller.camera.center.y).toBeCloseTo(beforePan.center.y - 30 / beforePan.zoom, 9)
     expect(document.activeElement).toBe(host)
+    controller.dispose()
+  })
+
+  it('не подавляет одиночный Space фокусного чекбокса при курсоре над canvas', () => {
+    const tool = { onPointerDown: vi.fn() }
+    const { host, controller } = createController({ toolHandlers: tool })
+    const checkbox = document.createElement('input')
+    checkbox.type = 'checkbox'
+    document.body.appendChild(checkbox)
+    checkbox.focus()
+    host.dispatchEvent(new Event('pointerenter'))
+
+    const down = keyEvent('keydown', 'Space', ' ')
+    checkbox.dispatchEvent(down)
+    expect(down.defaultPrevented).toBe(false)
+
+    const repeat = keyEvent('keydown', 'Space', ' ', true)
+    checkbox.dispatchEvent(repeat)
+    expect(repeat.defaultPrevented).toBe(false)
+
+    const up = keyEvent('keyup', 'Space', ' ')
+    checkbox.dispatchEvent(up)
+    expect(up.defaultPrevented).toBe(false)
+    expect(controller.isPanning).toBe(false)
+    expect(tool.onPointerDown).not.toHaveBeenCalled()
+    expect(controller.camera).toEqual({ center: { x: 0, y: 0 }, zoom: 1 })
+    controller.dispose()
+  })
+
+  it('сохраняет Space при пересечении границы canvas без ЛКМ и autorepeat', () => {
+    const tool = { onPointerDown: vi.fn() }
+    const { host, controller } = createController({ toolHandlers: tool })
+    const checkbox = document.createElement('input')
+    checkbox.type = 'checkbox'
+    document.body.appendChild(checkbox)
+    checkbox.focus()
+
+    const down = keyEvent('keydown', 'Space', ' ')
+    checkbox.dispatchEvent(down)
+    expect(down.defaultPrevented).toBe(false)
+
+    host.dispatchEvent(new Event('pointerenter'))
+    const repeat = keyEvent('keydown', 'Space', ' ', true)
+    checkbox.dispatchEvent(repeat)
+    expect(repeat.defaultPrevented).toBe(false)
+    host.dispatchEvent(new Event('pointerleave'))
+
+    const up = keyEvent('keyup', 'Space', ' ')
+    checkbox.dispatchEvent(up)
+    expect(up.defaultPrevented).toBe(false)
+    expect(controller.isPanning).toBe(false)
+    expect(tool.onPointerDown).not.toHaveBeenCalled()
+    controller.dispose()
+  })
+
+  it('не подавляет одиночный Space обычной кнопки при курсоре над canvas', () => {
+    const tool = { onPointerDown: vi.fn() }
+    const { host, controller } = createController({ toolHandlers: tool })
+    const button = document.createElement('button')
+    document.body.appendChild(button)
+    button.focus()
+    host.dispatchEvent(new Event('pointerenter'))
+
+    const down = keyEvent('keydown', 'Space', ' ')
+    const up = keyEvent('keyup', 'Space', ' ')
+    button.dispatchEvent(down)
+    button.dispatchEvent(up)
+    expect(down.defaultPrevented).toBe(false)
+    expect(up.defaultPrevented).toBe(false)
+    expect(controller.isPanning).toBe(false)
+    expect(tool.onPointerDown).not.toHaveBeenCalled()
     controller.dispose()
   })
 
