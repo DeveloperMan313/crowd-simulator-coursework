@@ -58,6 +58,25 @@ function makeObservation(
   }
 }
 
+function seedAgents(
+  accumulator: ZoneAnalyticsAccumulator,
+  modelTimeMs: number,
+  agents: readonly SyntheticAgent[],
+  zoneId?: string,
+): void {
+  accumulator.seedObservation(
+    {
+      modelTimeMs,
+      x: agents.map((agent) => agent.x),
+      y: agents.map((agent) => agent.y),
+      vx: agents.map((agent) => agent.vx ?? 0),
+      vy: agents.map((agent) => agent.vy ?? 0),
+      active: agents.map((agent) => (agent.active === false ? 0 : 1)),
+    },
+    zoneId,
+  )
+}
+
 function makeZone(
   overrides: Partial<ZoneAnalyticsConfig> = {},
 ): ZoneAnalyticsConfig {
@@ -148,14 +167,13 @@ describe('аналитический накопитель зон', () => {
       zones: [makeZone()],
     })
     const inside = { x: 1, y: 1, vx: 2 }
-    const outside = { x: 10, y: 10 }
+    const outside = { x: 10, y: 10, vx: 2 }
+    seedAgents(accumulator, BASE_MS, [inside, { ...inside, vx: 4 }])
     for (let step = 0; step < 10; step += 1) {
-      const agent = step < 5 ? inside : outside
+      // Состояние на конце шага: t=1..4 внутри, t=5..10 снаружи.
+      const agent = step < 4 ? inside : outside
       accumulator.observeStep(
-        makeObservation(step, 1, [
-          agent,
-          { ...agent, vx: 4 },
-        ]),
+        makeObservation(step, 1, [agent, { ...agent, vx: 4 }]),
       )
     }
 
@@ -164,7 +182,7 @@ describe('аналитический накопитель зон', () => {
     expect(summary.metrics.averageDensity).toBeCloseTo(0.1, 12)
     expect(summary.metrics.peakDensity).toBeCloseTo(0.2, 12)
     expect(summary.metrics.averageSpeedMps).toBeCloseTo(3, 12)
-    // Агенты уже внутри на старте наблюдения — незавершённый левый визит.
+    // Агенты уже внутри на seed-снимке — незавершённый левый визит.
     expect(summary.metrics.entrances).toBe(0)
     expect(summary.metrics.exits).toBe(2)
     expect(summary.metrics.completedVisits).toBe(0)
@@ -174,22 +192,96 @@ describe('аналитический накопитель зон', () => {
     expect(report.zones[0]!.metrics.peakDensity).toBeCloseTo(0.2, 12)
   })
 
+  it('вне→внутри→вне за 2 шага даёт 1/1/1 и 0,5 с', () => {
+    const accumulator = new ZoneAnalyticsAccumulator({
+      zones: [makeZone()],
+    })
+    seedAgents(accumulator, BASE_MS, [{ x: 10, y: 10, vx: 2 }])
+    accumulator.observeStep(
+      makeObservation(0, 0.5, [{ x: 1, y: 1, vx: 2 }]),
+    )
+    accumulator.observeStep(
+      makeObservation(1, 0.5, [{ x: 10, y: 10, vx: 2 }]),
+    )
+    const summary = accumulator.getZoneSummary('zone-1')!
+    expect(summary.metrics.entrances).toBe(1)
+    expect(summary.metrics.exits).toBe(1)
+    expect(summary.metrics.completedVisits).toBe(1)
+    expect(summary.metrics.completedVisitDurationsS).toEqual([0.5])
+    expect(summary.averageVisitDurationS).toBe(0.5)
+    expect(summary.observedDurationS).toBe(1)
+    expect(summary.metrics.averageDensity).toBeCloseTo(0.05, 12)
+    expect(summary.metrics.peakDensity).toBeCloseTo(0.1, 12)
+    expect(summary.metrics.averageSpeedMps).toBe(2)
+  })
+
+  it('на первом шаге интегрирует предыдущую занятость до конца шага и не выдумывает вход', () => {
+    const accumulator = new ZoneAnalyticsAccumulator({
+      zones: [makeZone()],
+    })
+    seedAgents(accumulator, BASE_MS, [{ x: 1, y: 1, vx: 2 }])
+    accumulator.observeStep(
+      makeObservation(0, 0.5, [{ x: 10, y: 10, vx: 2 }]),
+    )
+    const summary = accumulator.getZoneSummary('zone-1')!
+    expect(summary.observedDurationS).toBe(0.5)
+    expect(summary.metrics.averageDensity).toBeCloseTo(0.1, 12)
+    expect(summary.metrics.averageSpeedMps).toBe(2)
+    expect(summary.metrics.entrances).toBe(0)
+    expect(summary.metrics.exits).toBe(1)
+    expect(summary.metrics.completedVisits).toBe(0)
+  })
+
+  it('копирует seed-буферы и не хранит ссылки на изменяемые массивы', () => {
+    const accumulator = new ZoneAnalyticsAccumulator({
+      zones: [makeZone()],
+    })
+    const x = [1]
+    const y = [1]
+    const vx = [2]
+    const vy = [0]
+    const active = [1]
+    accumulator.seedObservation({
+      modelTimeMs: BASE_MS,
+      x,
+      y,
+      vx,
+      vy,
+      active,
+    })
+    x[0] = 10
+    y[0] = 10
+    vx[0] = 100
+    vy[0] = 100
+    active[0] = 0
+    accumulator.observeStep(
+      makeObservation(0, 0.5, [{ x: 1, y: 1, vx: 2 }]),
+    )
+    const summary = accumulator.getZoneSummary('zone-1')!
+    expect(summary.metrics.entrances).toBe(0)
+    expect(summary.metrics.exits).toBe(0)
+    expect(summary.metrics.averageSpeedMps).toBe(2)
+    expect(summary.metrics.averageDensity).toBeCloseTo(0.1, 12)
+  })
+
   it('считает повторные посещения, отдельные входы/выходы, длительности и среднее', () => {
     const accumulator = new ZoneAnalyticsAccumulator({
       zones: [makeZone()],
     })
     const inside = { x: 1, y: 1, vx: 1.5 }
     const outside = { x: 10, y: 10, vx: 1.5 }
+    seedAgents(accumulator, BASE_MS, [outside])
+    // Состояния на концах шагов t=1..9.
     const path = [
-      outside, // [0,1)
-      inside, // вход в 1 с
       inside,
-      outside, // выход в 3 с, длительность 2 с
+      inside,
       outside,
-      inside, // вход в 5 с
+      outside,
       inside,
       inside,
-      outside, // выход в 8 с, длительность 3 с
+      inside,
+      outside,
+      outside,
     ]
     path.forEach((agent, step) => {
       accumulator.observeStep(makeObservation(step, 1, [agent]))
@@ -213,9 +305,10 @@ describe('аналитический накопитель зон', () => {
     })
     const inside = { x: 1, y: 1 }
     const outside = { x: 10, y: 10 }
+    seedAgents(accumulator, BASE_MS, [inside, outside])
     for (let step = 0; step < 9; step += 1) {
-      const leftIncomplete = step < 3 ? inside : outside
-      const rightIncomplete = step < 3 ? outside : inside
+      const leftIncomplete = step < 2 ? inside : outside
+      const rightIncomplete = step < 2 ? outside : inside
       accumulator.observeStep(
         makeObservation(step, 1, [leftIncomplete, rightIncomplete]),
       )
@@ -240,16 +333,69 @@ describe('аналитический накопитель зон', () => {
         }),
       ],
     })
+    const inside = { x: 1, y: 1, vx: 1 }
+    seedAgents(accumulator, BASE_MS, [inside])
     // Шаг 7 с: 9 шагов покрывают 63 с, но окно заканчивается на 60 с.
     for (let step = 0; step < 9; step += 1) {
-      accumulator.observeStep(
-        makeObservation(step, 7, [{ x: 1, y: 1, vx: 1 }]),
-      )
+      accumulator.observeStep(makeObservation(step, 7, [inside]))
     }
     const summary = accumulator.getZoneSummary('zone-1')!
     expect(summary.observedDurationS).toBe(60)
     expect(summary.metrics.averageDensity).toBeCloseTo(1 / 10, 12)
     expect(summary.metrics.peakDensity).toBeCloseTo(0.1, 12)
+  })
+
+  it('включает переход ровно на левой границе полуоткрытого окна', () => {
+    const accumulator = new ZoneAnalyticsAccumulator({
+      zones: [
+        makeZone({
+          observationWindow: {
+            from: '2026-05-01T09:01',
+            to: '2026-05-01T09:02',
+          },
+        }),
+      ],
+    })
+    const inside = { x: 1, y: 1 }
+    const outside = { x: 10, y: 10 }
+    seedAgents(accumulator, BASE_MS, [outside])
+    const states = [outside, outside, inside, outside]
+    states.forEach((agent, step) => {
+      accumulator.observeStep(makeObservation(step, 20, [agent]))
+    })
+    const summary = accumulator.getZoneSummary('zone-1')!
+    expect(summary.observedDurationS).toBe(20)
+    expect(summary.metrics.entrances).toBe(1)
+    expect(summary.metrics.exits).toBe(1)
+    expect(summary.metrics.completedVisits).toBe(1)
+    expect(summary.metrics.completedVisitDurationsS).toEqual([20])
+    expect(summary.metrics.averageDensity).toBeCloseTo(1 / 10, 12)
+  })
+
+  it('исключает переход ровно на правой границе полуоткрытого окна', () => {
+    const accumulator = new ZoneAnalyticsAccumulator({
+      zones: [
+        makeZone({
+          observationWindow: {
+            from: '2026-05-01T09:00',
+            to: '2026-05-01T09:01',
+          },
+        }),
+      ],
+    })
+    const inside = { x: 1, y: 1 }
+    const outside = { x: 10, y: 10 }
+    seedAgents(accumulator, BASE_MS, [outside])
+    const states = [inside, inside, outside]
+    states.forEach((agent, step) => {
+      accumulator.observeStep(makeObservation(step, 20, [agent]))
+    })
+    const summary = accumulator.getZoneSummary('zone-1')!
+    expect(summary.observedDurationS).toBe(60)
+    expect(summary.metrics.entrances).toBe(1)
+    expect(summary.metrics.exits).toBe(0)
+    expect(summary.metrics.completedVisits).toBe(0)
+    expect(summary.metrics.averageDensity).toBeCloseTo(40 / (10 * 60), 12)
   })
 
   it('учитывает переход до окна: агент уже внутри на левой границе окна', () => {
@@ -265,17 +411,30 @@ describe('аналитический накопитель зон', () => {
     })
     const inside = { x: 1, y: 1 }
     const outside = { x: 10, y: 10 }
-    for (let step = 0; step < 12; step += 1) {
-      // Шаги по 7 с: шаг 8 [56,63) входит, шаг 11 [77,84) выходит.
-      const agent = step >= 8 && step <= 10 ? inside : outside
+    seedAgents(accumulator, BASE_MS, [outside])
+    const states = [
+      outside,
+      outside,
+      outside,
+      outside,
+      outside,
+      outside,
+      outside,
+      inside, // конец шага t=56 с, до окна
+      inside,
+      inside,
+      outside, // выход в t=77 с внутри окна
+      outside,
+    ]
+    states.forEach((agent, step) => {
       accumulator.observeStep(makeObservation(step, 7, [agent]))
-    }
+    })
     const summary = accumulator.getZoneSummary('zone-1')!
     // Пересечение окна [60,120) с шагами 8..11: [60,63)+[63,70)+[70,77)+[77,84).
     expect(summary.observedDurationS).toBe(24)
     // Внутри [60,77): 17 с.
     expect(summary.metrics.averageDensity).toBeCloseTo(17 / (10 * 24), 12)
-    // Вход был до окна (в 56 с), Exit в 77 с засчитан, но проход не завершён.
+    // Вход был до окна (в 56 с), выход в 77 с засчитан, но проход не завершён.
     expect(summary.metrics.entrances).toBe(0)
     expect(summary.metrics.exits).toBe(1)
     expect(summary.metrics.completedVisits).toBe(0)
@@ -285,15 +444,17 @@ describe('аналитический накопитель зон', () => {
     const accumulator = new ZoneAnalyticsAccumulator({
       zones: [makeZone()],
     })
+    const outside = { x: 10, y: 10 }
     const steps: SyntheticAgent[] = [
-      { x: 10, y: 10 },
-      { x: 1, y: 1, vx: 2, active: true }, // вход в 1 с
-      { x: 1, y: 1, vx: 0, active: false }, // в помещении: выход в 2 с
-      { x: 1, y: 1, vx: 0, active: false },
-      { x: 1, y: 1, vx: 2, active: true }, // возврат на карту: вход в 4 с
+      outside, // t=1: вход в 2 с
       { x: 1, y: 1, vx: 2, active: true },
-      { x: 10, y: 10, active: true }, // выход в 6 с
+      { x: 1, y: 1, vx: 0, active: false }, // t=3: в помещении, выход в 3 с
+      { x: 1, y: 1, vx: 0, active: false },
+      { x: 1, y: 1, vx: 2, active: true }, // t=5: возврат, вход в 5 с
+      { x: 1, y: 1, vx: 2, active: true },
+      { x: 10, y: 10, active: true }, // t=7: выход в 7 с
     ]
+    seedAgents(accumulator, BASE_MS, [outside, { x: 1, y: 1, vx: 100, active: false }])
     steps.forEach((agent, step) => {
       accumulator.observeStep(
         makeObservation(step, 1, [
@@ -319,21 +480,21 @@ describe('аналитический накопитель зон', () => {
         }),
       ],
     })
-    accumulator.observeStep(
-      makeObservation(0, 1, [
-        { x: 0, y: 0 }, // левая/нижняя границы включены
-        { x: 5, y: 5 }, // внутри
-        { x: 10, y: 5 }, // правая граница исключена
-        { x: 5, y: 10 }, // верхняя граница исключена
-        { x: -0.2, y: 5 }, // центр снаружи, хотя диск радиуса 1 пересёк бы край
-      ]),
-    )
+    const agents = [
+      { x: 0, y: 0 }, // левая/нижняя границы включены
+      { x: 5, y: 5 }, // внутри
+      { x: 10, y: 5 }, // правая граница исключена
+      { x: 5, y: 10 }, // верхняя граница исключена
+      { x: -0.2, y: 5 }, // центр снаружи, хотя диск радиуса 1 пересёк бы край
+    ]
+    seedAgents(accumulator, BASE_MS, agents)
+    accumulator.observeStep(makeObservation(0, 1, agents))
     const summary = accumulator.getZoneSummary('zone-1')!
     expect(summary.metrics.peakDensity).toBeCloseTo(2 / 100, 12)
     expect(summary.metrics.averageDensity).toBeCloseTo(2 / 100, 12)
   })
 
-  it('новая и изменённая зоны наблюдают с текущего времени, не сбрасывая другие', () => {
+  it('новая и изменённая зоны на паузе стартуют с seed без прошлых проходов, не сбрасывая другие', () => {
     const accumulator = new ZoneAnalyticsAccumulator({
       zones: [
         makeZone({ id: 'a', name: 'A' }),
@@ -342,7 +503,8 @@ describe('аналитический накопитель зон', () => {
     })
     const inside = { x: 1, y: 1 }
     const outside = { x: 10, y: 10 }
-    const before = [outside, inside, inside, outside, outside]
+    seedAgents(accumulator, BASE_MS, [outside])
+    const before = [inside, inside, outside, outside, outside]
     before.forEach((agent, step) => {
       accumulator.observeStep(makeObservation(step, 1, [agent]))
     })
@@ -356,6 +518,13 @@ describe('аналитический накопитель зон', () => {
       makeZone({ id: 'c', name: 'C новая' }),
       BASE_MS + 5_000,
     )
+    // После создания/сброса на паузе агенту воркера передают актуальный снимок.
+    seedAgents(accumulator, BASE_MS + 5_000, [outside], 'b')
+    seedAgents(accumulator, BASE_MS + 5_000, [outside], 'c')
+    expect(accumulator.getZoneSummary('a')!.metrics).toEqual(
+      aBefore.metrics,
+    )
+
     const after = [outside, inside, inside, outside]
     after.forEach((agent, index) => {
       accumulator.observeStep(makeObservation(index + 5, 1, [agent]))
@@ -381,29 +550,55 @@ describe('аналитический накопитель зон', () => {
     expect(c.observedDurationS).toBe(4)
   })
 
-  it('новая зона при агенте внутри не выдумывает вход и даёт незавершённый визит', () => {
+  it('новая зона на паузе с агентом внутри не создаёт ложный вход', () => {
     const accumulator = new ZoneAnalyticsAccumulator()
-    accumulator.observeStep(
-      makeObservation(0, 1, [{ x: 1, y: 1 }]),
-    )
+    const inside = { x: 1, y: 1 }
+    const outside = { x: 10, y: 10 }
+    seedAgents(accumulator, BASE_MS, [inside])
+    accumulator.observeStep(makeObservation(0, 1, [inside]))
     accumulator.upsertZone(makeZone({ id: 'new-zone' }), BASE_MS + 1_000)
-    accumulator.observeStep(
-      makeObservation(1, 1, [{ x: 1, y: 1 }]),
-    )
-    accumulator.observeStep(
-      makeObservation(2, 1, [{ x: 10, y: 10 }]),
-    )
+    seedAgents(accumulator, BASE_MS + 1_000, [inside], 'new-zone')
+    accumulator.observeStep(makeObservation(1, 1, [inside]))
+    accumulator.observeStep(makeObservation(2, 1, [outside]))
     const summary = accumulator.getZoneSummary('new-zone')!
     expect(summary.metrics.entrances).toBe(0)
     expect(summary.metrics.exits).toBe(1)
     expect(summary.metrics.completedVisits).toBe(0)
     expect(summary.observedDurationS).toBe(2)
+    expect(summary.metrics.averageDensity).toBeCloseTo(0.1, 12)
+  })
+
+  it('сброс зоны на паузе с агентом внутри начинает наблюдение без ложного входа', () => {
+    const accumulator = new ZoneAnalyticsAccumulator({
+      zones: [makeZone({ id: 'a', name: 'A' })],
+    })
+    const inside = { x: 1, y: 1 }
+    const outside = { x: 10, y: 10 }
+    seedAgents(accumulator, BASE_MS, [outside])
+    accumulator.observeStep(makeObservation(0, 1, [inside]))
+    const aBefore = accumulator.getZoneSummary('a')!
+    expect(aBefore.metrics.entrances).toBe(1)
+
+    accumulator.upsertZone(
+      makeZone({ id: 'a', name: 'A изменена' }),
+      BASE_MS + 1_000,
+    )
+    seedAgents(accumulator, BASE_MS + 1_000, [inside], 'a')
+    accumulator.observeStep(makeObservation(1, 1, [outside]))
+
+    const summary = accumulator.getZoneSummary('a')!
+    expect(summary.config.name).toBe('A изменена')
+    expect(summary.metrics.entrances).toBe(0)
+    expect(summary.metrics.exits).toBe(1)
+    expect(summary.metrics.completedVisits).toBe(0)
+    expect(summary.observedDurationS).toBe(1)
   })
 
   it('отдаёт отчёт схемы Analytics без временных рядов и без общих ссылок', () => {
     const accumulator = new ZoneAnalyticsAccumulator({
       zones: [makeZone()],
     })
+    seedAgents(accumulator, BASE_MS, [{ x: 1, y: 1, vx: 2 }])
     accumulator.observeStep(
       makeObservation(0, 1, [{ x: 1, y: 1, vx: 2 }]),
     )
@@ -448,7 +643,7 @@ describe('аналитический накопитель зон', () => {
     expect(fresh.zones[0]!.metrics.completedVisitDurationsS).toEqual([])
   })
 
-  it('детерминированно повторяет одинаковые наблюдения и отклоняет ретроспективную правку', () => {
+  it('детерминированно повторяет одинаковые наблюдения и отклоняет ретроспективные правки', () => {
     const build = () => {
       const accumulator = new ZoneAnalyticsAccumulator({
         zones: [makeZone()],
@@ -459,7 +654,8 @@ describe('аналитический накопитель зон', () => {
         { x: 1, y: 1, vx: 0.7 },
         { x: 10, y: 10 },
       ]
-      agents.forEach((agent, step) => {
+      seedAgents(accumulator, BASE_MS, [agents[0]!])
+      agents.slice(1).forEach((agent, step) => {
         accumulator.observeStep(makeObservation(step, 1, [agent]))
       })
       return accumulator.buildReport(reportMeta())
@@ -472,24 +668,58 @@ describe('аналитический накопитель зон', () => {
       accumulator.upsertZone(makeZone({ id: 'late' }), BASE_MS + 500),
     ).toThrowError(/раньше последнего/)
     expect(accumulator.getZoneSummary('late')).toBeUndefined()
+    expect(() =>
+      accumulator.seedObservation({
+        modelTimeMs: BASE_MS + 500,
+        x: [1],
+        y: [1],
+        vx: [0],
+        vy: [0],
+        active: [1],
+      }),
+    ).toThrowError(/раньше последнего/)
+    expect(() =>
+      accumulator.seedObservation(
+        {
+          modelTimeMs: BASE_MS + 2_000,
+          x: [1],
+          y: [1],
+          vx: [0],
+          vy: [0],
+          active: [1],
+        },
+        'missing-zone',
+      ),
+    ).toThrowError(/не найдена/)
   })
 })
 
 describe('подключение аналитики к одному воркеру без рендера', () => {
-  it('собирает метрики через onStep и отдаёт корректный отчёт', () => {
-    const accumulator = new ZoneAnalyticsAccumulator({
-      zones: [
-        makeZone({
-          id: 'start-zone',
-          name: 'Старт',
-          rect: { x: 0, y: 0, width: 2, height: 4 },
-        }),
-      ],
+  it('ловит переходы первого шага по реальному начальному снимку и собирает отчёт', () => {
+    const startZone = makeZone({
+      id: 'start-zone',
+      name: 'Старт',
+      rect: { x: 0.5, y: 1.5, width: 1, height: 1 },
     })
-    let hookSteps = 0
-    const hooks = accumulator.createStepHook()
+    const destinationZone = makeZone({
+      id: 'destination-zone',
+      name: 'Переход',
+      rect: { x: 1.75, y: 1.5, width: 0.5, height: 1 },
+    })
+    const accumulator = new ZoneAnalyticsAccumulator({
+      zones: [startZone, destinationZone],
+    })
     const timer = new ManualTimer()
-    const messages: Array<{ readonly kind: string }> = []
+    const messages: Array<{
+      readonly kind: string
+      readonly step?: number
+      readonly modelTimeMs?: number
+      readonly x?: Float64Array
+      readonly y?: Float64Array
+      readonly vx?: Float64Array
+      readonly vy?: Float64Array
+      readonly active?: Uint8Array
+    }> = []
     const runtime = new SimulationWorkerRuntime({
       postMessage: (message) => {
         messages.push(message)
@@ -499,12 +729,7 @@ describe('подключение аналитики к одному воркер
         maxInFlightSnapshots: 100,
         snapshotIntervalMs: 0,
       },
-      hooks: {
-        onStep(observation) {
-          hookSteps += 1
-          hooks.onStep?.(observation)
-        },
-      },
+      hooks: accumulator.createStepHook(),
     })
 
     runtime.handleMessage({
@@ -514,7 +739,16 @@ describe('подключение аналитики к одному воркер
       requestId: 'launch-1',
       input: makeSmallLaunchInput({
         renderEnabled: false,
-        settings: { stepFrequencyHz: 1 },
+        members: [
+          {
+            id: 'agent-1',
+            fullName: 'Иванов Иван Иванович',
+            radiusM: 0.25,
+            maxSpeedMps: 2,
+            accelerationMps2: 10,
+          },
+        ],
+        settings: { seed: 77, stepFrequencyHz: 2 },
         period: {
           start: '2026-05-01T09:00',
           end: '2026-05-01T09:01',
@@ -523,7 +757,20 @@ describe('подключение аналитики к одному воркер
     })
     timer.advance(0)
     expect(messages.some((message) => message.kind === 'prepared')).toBe(true)
-    timer.advance(3_000)
+    const initial = messages.find(
+      (message) => message.kind === 'snapshot' && message.step === 0,
+    )
+    expect(initial).toBeDefined()
+    accumulator.seedObservation({
+      modelTimeMs: initial!.modelTimeMs!,
+      x: initial!.x!,
+      y: initial!.y!,
+      vx: initial!.vx!,
+      vy: initial!.vy!,
+      active: initial!.active!,
+    })
+    timer.advance(500)
+    timer.advance(500)
     runtime.handleMessage({
       protocolVersion: SIMULATION_PROTOCOL_VERSION,
       kind: 'pause',
@@ -532,12 +779,21 @@ describe('подключение аналитики к одному воркер
     })
     runtime.dispose()
 
-    expect(hookSteps).toBe(3)
+    const startSummary = accumulator.getZoneSummary('start-zone')!
+    expect(startSummary.metrics.entrances).toBe(0)
+    expect(startSummary.metrics.exits).toBe(1)
+    expect(startSummary.metrics.completedVisits).toBe(0)
+
+    const destination = accumulator.getZoneSummary('destination-zone')!
+    expect(destination.metrics.entrances).toBe(1)
+    expect(destination.metrics.exits).toBe(1)
+    expect(destination.metrics.completedVisits).toBe(1)
+    expect(destination.metrics.completedVisitDurationsS).toEqual([0.5])
+    expect(destination.averageVisitDurationS).toBe(0.5)
+    expect(destination.observedDurationS).toBe(1)
+
     const report = accumulator.buildReport(reportMeta())
     expect(() => AnalyticsSchema.parse(report)).not.toThrow()
-    const summary = accumulator.getZoneSummary('start-zone')!
-    expect(summary.observedDurationS).toBe(3)
-    expect(summary.metrics.peakDensity).toBeGreaterThanOrEqual(0)
-    expect(report.zones[0]!.metrics).toEqual(summary.metrics)
+    expect(report.zones).toHaveLength(2)
   })
 })

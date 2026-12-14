@@ -39,6 +39,20 @@ export interface ZoneAnalyticsSummary {
   readonly observedDurationS: number
 }
 
+/**
+ * Снимок состояния агентов в модельный момент времени. Массивы читаются и
+ * копируются в собственные буферы накопителя; ссылки не сохраняются.
+ */
+export interface ZoneObservationSeed {
+  readonly modelTimeMs: number
+  readonly x: ArrayLike<number>
+  readonly y: ArrayLike<number>
+  readonly vx: ArrayLike<number>
+  readonly vy: ArrayLike<number>
+  /** Маска активности: 1 — агент на карте, иное значение — неактивен. */
+  readonly active: ArrayLike<number>
+}
+
 interface ZoneState {
   readonly config: ZoneAnalyticsConfig
   readonly windowFromMs: number
@@ -52,9 +66,11 @@ interface ZoneState {
   readonly areaM2: number
   observeFromMs: number
   regionStartMs: number
-  initialized: boolean
+  /** Время последнего учтённого снимка (seed или конца шага). */
+  lastStateTimeMs: number | null
   lastAgentCount: number
   inside: Uint8Array
+  speedMps: Float64Array
   hasObservedEntrance: Uint8Array
   enteredAtMs: Float64Array
   occupancyMs: number
@@ -134,9 +150,10 @@ function createZoneState(
     areaM2: normalized.rect.width * normalized.rect.height,
     observeFromMs,
     regionStartMs: Math.max(observeFromMs, windowFromMs),
-    initialized: false,
+    lastStateTimeMs: null,
     lastAgentCount: 0,
     inside: new Uint8Array(0),
+    speedMps: new Float64Array(0),
     hasObservedEntrance: new Uint8Array(0),
     enteredAtMs: new Float64Array(0),
     occupancyMs: 0,
@@ -152,19 +169,60 @@ function createZoneState(
 function ensureCapacity(zone: ZoneState, count: number): void {
   if (count < zone.lastAgentCount) {
     zone.inside.fill(0, count)
+    zone.speedMps.fill(0, count)
     zone.hasObservedEntrance.fill(0, count)
   }
   zone.lastAgentCount = count
   if (count <= zone.inside.length) return
   const inside = new Uint8Array(count)
+  const speedMps = new Float64Array(count)
   const hasObservedEntrance = new Uint8Array(count)
   const enteredAtMs = new Float64Array(count)
   inside.set(zone.inside)
+  speedMps.set(zone.speedMps)
   hasObservedEntrance.set(zone.hasObservedEntrance)
   enteredAtMs.set(zone.enteredAtMs)
   zone.inside = inside
+  zone.speedMps = speedMps
   zone.hasObservedEntrance = hasObservedEntrance
   zone.enteredAtMs = enteredAtMs
+}
+
+function validateObservationSeed(seed: ZoneObservationSeed): number {
+  requireFinite(seed.modelTimeMs, 'seed.modelTimeMs')
+  const count = seed.x.length
+  if (
+    seed.y.length !== count ||
+    seed.vx.length !== count ||
+    seed.vy.length !== count ||
+    seed.active.length !== count
+  ) {
+    throw new RangeError(
+      'Длины массивов x, y, vx, vy и active должны совпадать',
+    )
+  }
+  return count
+}
+
+function applySeedToZone(
+  zone: ZoneState,
+  seed: ZoneObservationSeed,
+  count: number,
+): void {
+  ensureCapacity(zone, count)
+  for (let index = 0; index < count; index += 1) {
+    const x = seed.x[index]!
+    const y = seed.y[index]!
+    const isInside =
+      seed.active[index] === 1 && inRect(zone, x, y)
+    zone.inside[index] = isInside ? 1 : 0
+    zone.hasObservedEntrance[index] = 0
+    zone.enteredAtMs[index] = 0
+    zone.speedMps[index] = isInside
+      ? Math.hypot(seed.vx[index]!, seed.vy[index]!)
+      : 0
+  }
+  zone.lastStateTimeMs = seed.modelTimeMs
 }
 
 function inRect(
@@ -216,17 +274,22 @@ function cloneConfig(zone: ZoneState): ZoneAnalyticsConfig {
  * - центр агента внутри полуоткрытого прямоугольника [x, x+w) × [y, y+h);
  * - агент учитывается только при activeMask[i] === 1; неактивный (в помещении)
  *   считается находящимся вне зоны;
- * - состояние шага применяется к полуоткрытому интервалу
- *   [timeStartMs, timeEndMs), переходы фиксируются на timeStartMs шага;
- * - окно наблюдения и период зоны полуоткрытые: [from, to) и [start, end);
+ * - onStep передаёт состояние на конец шага timeEndMs. Предыдущий снимок
+ *   (seedObservation или прошлый шаг) интегрируется на [prevTime, timeEndMs)
+ *   с отсечением по окну, а переход вход/выход регистрируется на границе
+ *   timeEndMs;
+ * - окно наблюдения и период зоны полуоткрытые: [from, to) и [start, end):
+ *   переход ровно в from учитывается, ровно в to — нет;
  * - вход/выход засчитывается только внутри окна и после начала наблюдения зоны;
- * - агент, уже находящийся в зоне при старте наблюдения/окна, даёт незавершённый
- *   визит без засчитанного входа; выход из такого визита считается, но не
- *   образует завершённый проход;
+ * - агент, уже находящийся в зоне при seed/старте наблюдения/окна, даёт
+ *   незавершённый визит без засчитанного входа; выход из такого визита
+ *   считается, но не образует завершённый проход;
  * - завершённый проход требует входа и последующего выхода внутри окна;
  *   повторный вход открывает новый визит;
  * - T — фактическая длительность пересечения переданных шагов с окном и
  *   началом наблюдения зоны; средняя скорость взвешена по агентам-времени.
+ * - без seed первый шаг инициализирует базовую занятость из своего конечного
+ *   состояния на начале шага (совместимый резерв, без ложного входа).
  */
 export class ZoneAnalyticsAccumulator {
   private readonly zones = new Map<string, ZoneState>()
@@ -245,9 +308,44 @@ export class ZoneAnalyticsAccumulator {
     }
   }
 
-  /** Последнее модельное время завершённого шага или null до первого шага. */
+  /** Последнее известное модельное время шага или seedObservation. */
   get currentModelTimeMs(): number | null {
     return this.lastModelTimeMs
+  }
+
+  /**
+   * Задаёт базовое состояние агентов на модельный момент. Копирует значения
+   * x/y/vx/vy/active в собственные буферы, не удерживая переданные массивы.
+   * Без zoneId применяется ко всем активным на этот момент зонам; с zoneId —
+   * только к указанной зоне (например, после upsertZone на паузе).
+   */
+  seedObservation(seed: ZoneObservationSeed, zoneId?: string): void {
+    const timeMs = requireFinite(seed.modelTimeMs, 'seed.modelTimeMs')
+    const count = validateObservationSeed(seed)
+    if (this.lastModelTimeMs !== null && timeMs < this.lastModelTimeMs) {
+      throw new RangeError(
+        'Нельзя задать начальное состояние раньше последнего известного модельного времени',
+      )
+    }
+    if (zoneId !== undefined) {
+      const zone = this.zones.get(zoneId)
+      if (!zone) {
+        throw new RangeError(`Зона «${zoneId}» не найдена`)
+      }
+      if (timeMs < zone.observeFromMs) {
+        throw new RangeError(
+          'Нельзя задать начальное состояние зоны раньше начала её наблюдения',
+        )
+      }
+      applySeedToZone(zone, seed, count)
+      this.lastModelTimeMs = timeMs
+      return
+    }
+    for (const zone of this.zones.values()) {
+      if (timeMs < zone.observeFromMs) continue
+      applySeedToZone(zone, seed, count)
+    }
+    this.lastModelTimeMs = timeMs
   }
 
   /**
@@ -274,7 +372,9 @@ export class ZoneAnalyticsAccumulator {
   /**
    * Добавляет зону или заменяет существующую с тем же ID. Метрики только этой
    * зоны сбрасываются, наблюдение начинается с currentTimeMs; остальные зоны
-   * не изменяются. Прошедшие шаги не пересчитываются.
+   * не изменяются. Прошедшие шаги не пересчитываются. На паузе после
+   * создания/сброса передайте актуальный снимок через
+   * seedObservation(seed, config.id).
    */
   upsertZone(config: ZoneAnalyticsConfig, currentTimeMs: number): void {
     const from = requireFinite(currentTimeMs, 'currentTimeMs')
@@ -351,26 +451,46 @@ export class ZoneAnalyticsAccumulator {
     ensureCapacity(zone, count)
     const { x, y, vx, vy } = observation.state
     const activeMask = observation.activeMask
-    const eventTimeMs = stepStart
+
+    if (zone.lastStateTimeMs === null) {
+      // Совместимый резерв без seed: конечное состояние первого шага
+      // принимается базовым на начале шага, без регистрации ложного входа.
+      for (let index = 0; index < count; index += 1) {
+        const isInside =
+          activeMask[index] === 1 && inRect(zone, x[index]!, y[index]!)
+        zone.inside[index] = isInside ? 1 : 0
+        zone.hasObservedEntrance[index] = 0
+        zone.enteredAtMs[index] = 0
+        zone.speedMps[index] = isInside
+          ? Math.hypot(vx[index]!, vy[index]!)
+          : 0
+      }
+      zone.lastStateTimeMs = stepStart
+    }
+
+    const previousStateTime = zone.lastStateTimeMs
+    const segmentStart = Math.max(
+      previousStateTime,
+      stepStart,
+      zone.regionStartMs,
+    )
+    const segmentEnd = Math.min(stepEnd, zone.windowToMs)
+    const overlapMs = Math.max(0, segmentEnd - segmentStart)
+
+    const eventTimeMs = stepEnd
     const eventInRegion =
       eventTimeMs >= zone.regionStartMs && eventTimeMs < zone.windowToMs
-    const firstObservation = !zone.initialized
 
     let insideCount = 0
     let speedSum = 0
     for (let index = 0; index < count; index += 1) {
+      const wasInside = zone.inside[index] === 1
+      if (overlapMs > 0 && wasInside) {
+        insideCount += 1
+        speedSum += zone.speedMps[index]!
+      }
       const isInside =
         activeMask[index] === 1 && inRect(zone, x[index]!, y[index]!)
-      const wasInside = zone.inside[index] === 1
-      if (firstObservation) {
-        zone.inside[index] = isInside ? 1 : 0
-        zone.hasObservedEntrance[index] = 0
-        if (isInside) {
-          insideCount += 1
-          speedSum += Math.hypot(vx[index]!, vy[index]!)
-        }
-        continue
-      }
       if (!wasInside && isInside) {
         if (eventInRegion) {
           zone.entrances += 1
@@ -394,22 +514,20 @@ export class ZoneAnalyticsAccumulator {
         zone.inside[index] = 0
         zone.hasObservedEntrance[index] = 0
       }
-      if (isInside) {
-        insideCount += 1
-        speedSum += Math.hypot(vx[index]!, vy[index]!)
-      }
+      zone.speedMps[index] = isInside
+        ? Math.hypot(vx[index]!, vy[index]!)
+        : 0
     }
-    zone.initialized = true
 
-    const segmentStart = Math.max(stepStart, zone.regionStartMs)
-    const segmentEnd = Math.min(stepEnd, zone.windowToMs)
-    if (segmentEnd <= segmentStart) return
-    const overlapMs = segmentEnd - segmentStart
-    zone.observedMs += overlapMs
-    zone.occupancyMs += insideCount * overlapMs
-    zone.speedMs += speedSum * overlapMs
-    if (insideCount > zone.peakCount) zone.peakCount = insideCount
+    if (overlapMs > 0) {
+      zone.observedMs += overlapMs
+      zone.occupancyMs += insideCount * overlapMs
+      zone.speedMs += speedSum * overlapMs
+      if (insideCount > zone.peakCount) zone.peakCount = insideCount
+    }
+    zone.lastStateTimeMs = stepEnd
   }
+
 }
 
 export function createZoneAnalytics(
