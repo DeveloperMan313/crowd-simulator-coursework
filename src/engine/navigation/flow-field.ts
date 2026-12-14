@@ -14,7 +14,7 @@ import {
   findAnchorCell,
   type NavigationGrid,
 } from './grid'
-import { isSupportedPoint } from '@/engine/geometry'
+import { GEOMETRY_EPSILON, isSupportedPoint } from '@/engine/geometry'
 
 export type FlowFieldStatus = 'ready' | 'unreachable'
 
@@ -257,7 +257,70 @@ function safeDistanceForAngle(
   return high
 }
 
+function closestBoundaryApproach(
+  grid: NavigationGrid,
+  geometry: PreparedNavigationGeometry,
+  door: Vec2,
+  radiusM: number,
+): Vec2 | null {
+  const bounds = grid.bounds
+  const margin = radiusM + GEOMETRY_EPSILON * 1024
+  if (
+    margin * 2 >= bounds.width ||
+    margin * 2 >= bounds.height
+  ) {
+    return null
+  }
+  const clampAxis = (
+    value: number,
+    start: number,
+    span: number,
+  ): number => {
+    const fromStart = value - start
+    if (fromStart <= margin) return start + margin
+    if (span - fromStart <= margin) return start + (span - margin)
+    return value
+  }
+  let x = clampAxis(door.x, bounds.x, bounds.width)
+  let y = clampAxis(door.y, bounds.y, bounds.height)
+  for (let iteration = 0; iteration < 8; iteration += 1) {
+    const fromLeft = x - bounds.x
+    const fromBottom = y - bounds.y
+    const fromRight = bounds.width - fromLeft
+    const fromTop = bounds.height - fromBottom
+    const stepX = Math.max(
+      GEOMETRY_EPSILON * 16,
+      Math.abs(x) * Number.EPSILON * 2,
+    )
+    const stepY = Math.max(
+      GEOMETRY_EPSILON * 16,
+      Math.abs(y) * Number.EPSILON * 2,
+    )
+    let changed = false
+    if (fromLeft <= radiusM + GEOMETRY_EPSILON) {
+      x += stepX
+      changed = true
+    } else if (fromRight <= radiusM + GEOMETRY_EPSILON) {
+      x -= stepX
+      changed = true
+    }
+    if (fromBottom <= radiusM + GEOMETRY_EPSILON) {
+      y += stepY
+      changed = true
+    } else if (fromTop <= radiusM + GEOMETRY_EPSILON) {
+      y -= stepY
+      changed = true
+    }
+    if (!changed) break
+  }
+  const candidate = { x, y }
+  if (!geometry.pointAllowed(candidate, radiusM)) return null
+  if (!geometry.isSegmentClear(door, candidate, 0)) return null
+  return candidate
+}
+
 function findClosestSafeApproach(
+  grid: NavigationGrid,
   geometry: PreparedNavigationGeometry,
   door: Vec2,
   radiusM: number,
@@ -270,6 +333,21 @@ function findClosestSafeApproach(
     return {
       approachPoint: { x: door.x, y: door.y },
       distanceM: 0,
+    }
+  }
+  const boundaryApproach = closestBoundaryApproach(
+    grid,
+    geometry,
+    door,
+    radiusM,
+  )
+  if (boundaryApproach) {
+    return {
+      approachPoint: boundaryApproach,
+      distanceM: Math.hypot(
+        boundaryApproach.x - door.x,
+        boundaryApproach.y - door.y,
+      ),
     }
   }
   const minimumDistance = Math.max(0, radiusM - clearanceAtDoor)
@@ -415,6 +493,7 @@ export function buildFlowField(
     }
   } else {
     const approach = findClosestSafeApproach(
+      grid,
       geometry,
       goalPosition,
       grid.radiusM,
