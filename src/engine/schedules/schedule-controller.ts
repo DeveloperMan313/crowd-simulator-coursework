@@ -128,6 +128,10 @@ interface AgentRuntime {
   insidePointId: string | null
   exitRequested: boolean
   anchorPointId: string
+  /** Фактическая опорная позиция для проверки доступности цели. */
+  routeAnchorKey: string
+  routeAnchorX: number
+  routeAnchorY: number
   /** До первого входа/смены цели считать следующий выход от точки привязки. */
   startupAnchorOverride: boolean
   departureCacheValid: boolean
@@ -244,6 +248,9 @@ export class ScheduleRoomController {
         insidePointId: null,
         exitRequested: false,
         anchorPointId: agent.startPointId,
+        routeAnchorKey: agent.startPointId,
+        routeAnchorX: agent.startPosition.x,
+        routeAnchorY: agent.startPosition.y,
         startupAnchorOverride: false,
         departureCacheValid: false,
         departureCacheOccurrenceIndex: -1,
@@ -429,6 +436,10 @@ export class ScheduleRoomController {
         runtime.status = 'inside'
         runtime.exitRequested = false
         runtime.anchorPointId = event.pointId
+        const insidePoint = this.requirePoint(event.pointId)
+        runtime.routeAnchorKey = event.pointId
+        runtime.routeAnchorX = insidePoint.position.x
+        runtime.routeAnchorY = insidePoint.position.y
         runtime.startupAnchorOverride = false
         runtime.departureCacheValid = false
       } else {
@@ -442,6 +453,9 @@ export class ScheduleRoomController {
         runtime.targetIndex = null
         runtime.status = 'waiting'
         runtime.anchorPointId = previousInsidePoint
+        runtime.routeAnchorKey = `exit:${event.x}:${event.y}`
+        runtime.routeAnchorX = event.x
+        runtime.routeAnchorY = event.y
         runtime.startupAnchorOverride = false
         runtime.departureCacheValid = false
         exitPlacements.push({
@@ -599,10 +613,11 @@ export class ScheduleRoomController {
       runtime.status = 'waiting'
       return
     }
-    const length = this.routeLengthForAnchor(
+    const length = this.routeLengthFromPosition(
       runtime,
       occurrence.destinationPointId,
-      runtime.anchorPointId,
+      { x: runtime.routeAnchorX, y: runtime.routeAnchorY },
+      runtime.routeAnchorKey,
     )
     if (length === null) {
       runtime.status = 'unreachable'
@@ -699,16 +714,30 @@ export class ScheduleRoomController {
     destinationPointId: string,
     anchorPointId: string,
   ): number | null {
-    const key = `${runtime.agent.radiusM}\u0000${anchorPointId}\u0000${destinationPointId}`
+    const anchor = this.requirePoint(anchorPointId)
+    return this.routeLengthFromPosition(
+      runtime,
+      destinationPointId,
+      anchor.position,
+      anchorPointId,
+    )
+  }
+
+  private routeLengthFromPosition(
+    runtime: AgentRuntime,
+    destinationPointId: string,
+    anchorPosition: Vec2,
+    anchorKey: string,
+  ): number | null {
+    const key = `${runtime.agent.radiusM}\u0000${anchorKey}\u0000${destinationPointId}`
     const plan = runtime.plan
     if (plan.anchorLengths.has(key)) {
       return plan.anchorLengths.get(key) ?? null
     }
-    const anchor = this.requirePoint(anchorPointId)
     const length = this.getAgentRouteLength(
       runtime.agent.radiusM,
       destinationPointId,
-      anchor.position,
+      anchorPosition,
     )
     plan.anchorLengths.set(key, length)
     return length
@@ -740,12 +769,9 @@ export class ScheduleRoomController {
         anchorPosition,
       )
     }
-    const common = this.routeCache.getRouteLength(
-      this.navigation,
-      destinationPointId,
-      anchorPosition,
-    )
-    if (common === null) return null
+    // Для меньшего радиуса запрашиваем фактическую позицию и радиус даже
+    // если общий маршрут максимального диска недоступен: реальная навигация
+    // может предложить допустимый локальный возврат на то же общее поле.
     return this.routeCache.getRouteLength(
       this.navigation,
       destinationPointId,

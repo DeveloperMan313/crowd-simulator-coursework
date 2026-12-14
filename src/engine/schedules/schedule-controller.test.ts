@@ -817,6 +817,111 @@ describe('ScheduleRoomController: недостижимые цели', () => {
       'unreachable',
       'unreachable',
     ])
-    expect(navigation.unreachableQueryCount).toBe(1)
+    // Общий запрос максимального радиуса и фактический запрос малого радиуса.
+    expect(navigation.unreachableQueryCount).toBe(2)
+  })
+
+  it('учитывает допустимый локальный возврат малого агента, даже если общий маршрут null', () => {
+    const map = makeMap(
+      [
+        { id: 'start', x: 0.3, y: 3 },
+        { id: 'target', x: 4, y: 3 },
+      ],
+      { x: 0, y: 0, width: 12, height: 8 },
+    )
+    const group = makeGroup({ speeds: [2], radii: [0.2] })
+    const schedule = makeSchedule({
+      start: '2026-05-01T10:00',
+      end: '2026-05-01T10:03',
+      records: [makeRecord('r-a', '10:00', '10:02', 'target')],
+    })
+    const navigation = prepareNavigation({
+      map,
+      activeParticipants: [{ radiusM: 0.2 }, { radiusM: 0.6 }],
+      goalPointIds: ['target'],
+    })
+    expect(navigation.getRouteLength('target', { x: 0.3, y: 3 })).toBeNull()
+    expect(
+      navigation.getRouteLength('target', { x: 0.3, y: 3 }, 0.2),
+    ).toBeGreaterThan(0)
+    const controller = new ScheduleRoomController({
+      map,
+      schedule,
+      groups: [group],
+      navigation,
+    })
+    expect(controller.getAgentState(0).status).toBe('moving')
+    expect(controller.unreachableAgentCount).toBe(0)
+    const positions = positionsAt([{ x: 0.3, y: 3 }])
+    const tick = controller.advanceElapsed(0, positions)
+    expect(tick.unreachableAgentCount).toBe(0)
+    expect(tick.goalPointIds).toEqual(['target'])
+    expect(controller.getAgentState(0).status).toBe('moving')
+  })
+
+  it('после выхода у стены проверяет доступность из exitPlacements, а не из непроходимого центра двери', () => {
+    const map = makeMap(
+      [
+        { id: 'start', x: 1.5, y: 3 },
+        { id: 'room-a', x: 4.9, y: 3, throughput: 2 },
+        { id: 'room-b', x: 2, y: 3, throughput: 2 },
+      ],
+      { x: 0, y: 0, width: 12, height: 8 },
+      [
+        {
+          id: 'wall',
+          name: 'wall',
+          closed: false,
+          vertices: [
+            { x: 5, y: 0 },
+            { x: 5, y: 8 },
+          ],
+        },
+      ],
+    )
+    const group = makeGroup({ speeds: [2], radii: [0.25] })
+    const schedule = makeSchedule({
+      start: '2026-05-01T10:00',
+      end: '2026-05-01T10:03',
+      records: [
+        makeRecord('r-a', '10:00', '10:01', 'room-a'),
+        makeRecord('r-b', '10:01', '10:02', 'room-b'),
+      ],
+    })
+    const navigation = prepareNavigation({
+      map,
+      activeParticipants: group.members,
+      goalPointIds: ['room-a', 'room-b'],
+    })
+    expect(
+      navigation.getRouteLength('room-b', { x: 4.9, y: 3 }, 0.25),
+    ).toBeNull()
+    const controller = new ScheduleRoomController({
+      map,
+      schedule,
+      groups: [group],
+      navigation,
+    })
+    const atDoor = positionsAt([{ x: 4.9, y: 3 }])
+    const entered = controller.advanceElapsed(0, atDoor)
+    expect(entered.events.map((event) => [event.kind, event.pointId])).toEqual([
+      ['entry', 'room-a'],
+    ])
+    expect(controller.getAgentState(0).phase).toBe('inside')
+
+    const exited = controller.advanceElapsed(60, atDoor)
+    expect(exited.events.map((event) => [event.kind, event.pointId])).toEqual([
+      ['exit', 'room-a'],
+    ])
+    expect(exited.exitPlacements).toHaveLength(1)
+    const placement = exited.exitPlacements[0]!
+    expect(
+      navigation.getRouteLength('room-b', { x: placement.x, y: placement.y }, 0.25),
+    ).not.toBeNull()
+    expect(controller.getAgentState(0).phase).toBe('on-map')
+    expect(controller.getAgentState(0).targetPointId).toBe('room-b')
+    expect(controller.getAgentState(0).status).toBe('moving')
+    expect(controller.unreachableAgentCount).toBe(0)
+    expect(exited.unreachableAgentCount).toBe(0)
   })
 })
