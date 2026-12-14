@@ -591,6 +591,32 @@ describe('геометрия карты и допустимость точек',
     }
   })
 
+  it('точно считает зазор у широкой карты с отрицательным началом', () => {
+    const large = 2 ** 60
+    for (const flip of [false, true]) {
+      const bounds = flip
+        ? { x: 0, y: -large, width: 1024, height: large + 256 }
+        : { x: -large, y: 0, width: large + 256, height: 1024 }
+      const penetrating = flip ? { x: 512, y: 120 } : { x: 120, y: 512 }
+      const clear = flip ? { x: 512, y: 192 } : { x: 192, y: 512 }
+      const map = makeMap({ bounds })
+
+      expect(validateMapGeometry(map).valid).toBe(true)
+      expect(boundsClearance(bounds, penetrating)).toBe(136)
+      expect(checkPosition(map, penetrating, 150).reason).toBe('MAP_BOUNDARY')
+      expect(
+        checkPath(
+          map,
+          flip ? { x: 512, y: 100 } : { x: 100, y: 512 },
+          penetrating,
+          150,
+        ).reason,
+      ).toBe('MAP_BOUNDARY')
+      expect(boundsClearance(bounds, clear)).toBe(64)
+      expect(isPositionAllowed(map, clear, 0.25)).toBe(true)
+    }
+  })
+
   it('сохраняет открытые стены и объединение разных заполненных контуров', () => {
     const map = makeMap({
       obstacles: [

@@ -628,17 +628,41 @@ export function distancePointToPolyline(
   return minimum
 }
 
+function twoSum(first: number, second: number): { hi: number; lo: number } {
+  const sum = first + second
+  const virtualSecond = sum - first
+  const error = first - (sum - virtualSecond) + (second - virtualSecond)
+  return { hi: sum, lo: error }
+}
+
+function exactSum(terms: readonly number[]): number {
+  let partials: number[] = []
+  for (const term of terms) {
+    let value = term
+    const next: number[] = []
+    for (const partial of partials) {
+      const { hi, lo } = twoSum(value, partial)
+      if (lo !== 0) next.push(lo)
+      value = hi
+    }
+    next.push(value)
+    partials = next
+  }
+  let result = 0
+  for (let index = partials.length - 1; index >= 0; index -= 1) {
+    result += partials[index]!
+  }
+  return result
+}
+
 /** Расстояние до ближайшей границы карты; вне прямоугольника значение отрицательное. */
 export function boundsClearance(bounds: MapBounds, point: Vec2): number {
   if (!isSupportedBounds(bounds) || !isSupportedPoint(point)) return Number.NaN
-  const localX = point.x - bounds.x
-  const localY = point.y - bounds.y
-  const clearance = Math.min(
-    localX,
-    bounds.width - localX,
-    localY,
-    bounds.height - localY,
-  )
+  const left = exactSum([point.x, -bounds.x])
+  const right = exactSum([bounds.x, bounds.width, -point.x])
+  const bottom = exactSum([point.y, -bounds.y])
+  const top = exactSum([bounds.y, bounds.height, -point.y])
+  const clearance = Math.min(left, right, bottom, top)
   return Number.isFinite(clearance) ? clearance : Number.NaN
 }
 
