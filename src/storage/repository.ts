@@ -52,6 +52,95 @@ export class StorageCorruptionError extends Error {
   }
 }
 
+export interface GroupMembershipConflict {
+  agentId: string
+  memberIndex: number
+  groupId: string
+  groupName: string
+}
+
+interface GroupMembershipCheck {
+  conflicts: GroupMembershipConflict[]
+  diagnostics: Diagnostic[]
+}
+
+function membershipConflictMessage(
+  prefix: string,
+  conflicts: readonly GroupMembershipConflict[],
+): string {
+  const first = conflicts[0]!
+  const base = `${prefix}: агент ${first.agentId} уже принадлежит группе «${first.groupName}» (${first.groupId})`
+  return conflicts.length > 1 ? `${base}; ещё конфликтов: ${conflicts.length - 1}` : base
+}
+
+function membershipConflictIssues(conflicts: readonly GroupMembershipConflict[]): FormatIssue[] {
+  return conflicts.map((conflict) => ({
+    path: `members.${conflict.memberIndex}.id`,
+    message: `Агент ${conflict.agentId} уже принадлежит группе «${conflict.groupName}» (${conflict.groupId})`,
+  }))
+}
+
+export class GroupMembershipConflictError extends Error {
+  readonly code = 'DUPLICATE_AGENT_ID'
+  readonly conflicts: GroupMembershipConflict[]
+  readonly diagnostics: Diagnostic[]
+
+  constructor(check: GroupMembershipCheck) {
+    super(membershipConflictMessage('Группа не сохранена', check.conflicts))
+    this.name = 'GroupMembershipConflictError'
+    this.conflicts = check.conflicts
+    this.diagnostics = check.diagnostics
+  }
+}
+
+function findGroupMembershipConflicts(
+  group: GroupEntity,
+  storedGroups: readonly GroupEntity[],
+): GroupMembershipCheck {
+  const owners = new Map<string, { groupId: string; groupName: string }>()
+  for (const stored of storedGroups) {
+    if (stored.id === group.id) continue
+    for (const member of stored.members) {
+      if (!owners.has(member.id)) {
+        owners.set(member.id, { groupId: stored.id, groupName: stored.name })
+      }
+    }
+  }
+
+  const conflicts: GroupMembershipConflict[] = []
+  const diagnostics: Diagnostic[] = []
+  const seen = new Set<string>()
+  group.members.forEach((member, memberIndex) => {
+    if (seen.has(member.id)) return
+    seen.add(member.id)
+    const owner = owners.get(member.id)
+    if (!owner) return
+    conflicts.push({
+      agentId: member.id,
+      memberIndex,
+      groupId: owner.groupId,
+      groupName: owner.groupName,
+    })
+    diagnostics.push({
+      code: 'DUPLICATE_AGENT_ID',
+      severity: 'error',
+      message: `Агент ${member.id} уже принадлежит группе «${owner.groupName}» (${owner.groupId})`,
+      entityKind: 'group',
+      entityId: group.id,
+      field: `members.${memberIndex}.id`,
+      referenceId: member.id,
+      details: {
+        agentId: member.id,
+        groupId: owner.groupId,
+        groupName: owner.groupName,
+        targetGroupId: group.id,
+      },
+    })
+  })
+
+  return { conflicts, diagnostics }
+}
+
 export type ReadResult<T> =
   | { ok: true; entity: T | undefined }
   | { ok: false; diagnostics: StorageDiagnostic[] }
@@ -371,7 +460,18 @@ export class LocalRepository {
 
   async saveGroup(group: GroupEntity): Promise<GroupEntity> {
     const parsed = GroupSchema.parse(group)
-    await this.db.groups.put(parsed)
+    let membershipConflict: GroupMembershipCheck | null = null
+    await this.db.transaction('rw', this.db.groups, async () => {
+      const groupsResult = await this.readGroups()
+      if (!groupsResult.ok) throw new StorageCorruptionError(groupsResult.diagnostics)
+      const check = findGroupMembershipConflicts(parsed, groupsResult.entities)
+      if (check.conflicts.length > 0) {
+        membershipConflict = check
+        return
+      }
+      await this.db.groups.put(parsed)
+    })
+    if (membershipConflict) throw new GroupMembershipConflictError(membershipConflict)
     return parsed
   }
 
@@ -505,6 +605,7 @@ export class LocalRepository {
 
     type TransactionOutcome =
       | { status: 'imported'; diagnostics: Diagnostic[] }
+      | { status: 'rejected'; error: ExchangeFormatError }
       | {
           status: 'conflict'
           existing: StoredEntity | null
@@ -520,11 +621,27 @@ export class LocalRepository {
         this.db.schedules,
         this.db.analytics,
         async (): Promise<TransactionOutcome> => {
-          const current = (await table.get(entity.id)) as StoredEntity | undefined
-
-          if (options.conflict === undefined) {
-            if (current !== undefined) {
-              return { status: 'conflict', existing: current, reason: 'exists' }
+          const writeImported = async (): Promise<TransactionOutcome> => {
+            if (document.kind === 'group') {
+              const groupsResult = await this.readGroups()
+              if (!groupsResult.ok) {
+                throw new StorageCorruptionError(groupsResult.diagnostics)
+              }
+              const check = findGroupMembershipConflicts(document.data, groupsResult.entities)
+              if (check.conflicts.length > 0) {
+                return {
+                  status: 'rejected',
+                  error: {
+                    code: 'INVALID_FORMAT',
+                    message: membershipConflictMessage(
+                      'Документ группы отклонён',
+                      check.conflicts,
+                    ),
+                    issues: membershipConflictIssues(check.conflicts),
+                    diagnostics: check.diagnostics,
+                  },
+                }
+              }
             }
             await table.put(entity)
             const diagnostics = await this.collectDiagnosticsAfterImport(
@@ -532,6 +649,15 @@ export class LocalRepository {
               entity.id,
             )
             return { status: 'imported', diagnostics }
+          }
+
+          const current = (await table.get(entity.id)) as StoredEntity | undefined
+
+          if (options.conflict === undefined) {
+            if (current !== undefined) {
+              return { status: 'conflict', existing: current, reason: 'exists' }
+            }
+            return writeImported()
           }
 
           // options.conflict === 'replace'
@@ -550,12 +676,7 @@ export class LocalRepository {
             if (current !== undefined) {
               return { status: 'conflict', existing: current, reason: 'changed' }
             }
-            await table.put(entity)
-            const diagnostics = await this.collectDiagnosticsAfterImport(
-              document.kind,
-              entity.id,
-            )
-            return { status: 'imported', diagnostics }
+            return writeImported()
           }
 
           if (current === undefined) {
@@ -566,12 +687,7 @@ export class LocalRepository {
             return { status: 'conflict', existing: current, reason: 'changed' }
           }
 
-          await table.put(entity)
-          const diagnostics = await this.collectDiagnosticsAfterImport(
-            document.kind,
-            entity.id,
-          )
-          return { status: 'imported', diagnostics }
+          return writeImported()
         },
       )
     } catch (error) {
@@ -584,6 +700,10 @@ export class LocalRepository {
           }`,
         },
       }
+    }
+
+    if (outcome.status === 'rejected') {
+      return outcome
     }
 
     if (outcome.status === 'conflict') {

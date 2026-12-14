@@ -13,7 +13,12 @@ import {
   validateScheduleContext,
 } from '@/models/validation'
 import { createDatabase, type CrowdSimulatorDatabase } from './db'
-import { LocalRepository, StorageCorruptionError, type ImportOptions } from './repository'
+import {
+  GroupMembershipConflictError,
+  LocalRepository,
+  StorageCorruptionError,
+  type ImportOptions,
+} from './repository'
 import {
   GROUP_ID,
   MAP_ID,
@@ -21,6 +26,7 @@ import {
   SCHEDULE_ID,
   SECOND_GROUP_ID,
   START_POINT_ID,
+  makeAgent,
   makeAnalytics,
   makeGroup,
   makeMap,
@@ -302,6 +308,211 @@ describe('IndexedDB через Dexie', () => {
     }
     expect(await repo.getSchedule(SCHEDULE_ID)).toEqual(makeSchedule({ count: 3 }))
     expect(await repo.getGroup(GROUP_ID)).toEqual(smallGroup)
+  })
+
+  it('отклоняет сохранение группы с чужим агентом структурной диагностикой и разрешает правку своей', async () => {
+    const { repo } = newRepository()
+    const owners = makeGroup({
+      id: 'group-owners',
+      name: 'Владельцы',
+      memberIds: ['shared-agent', 'agent-2'],
+    })
+    await repo.saveGroup(owners)
+
+    const duplicate = makeGroup({
+      id: 'group-new',
+      name: 'Новая',
+      memberIds: ['agent-new', 'shared-agent'],
+    })
+    let thrown: unknown
+    try {
+      await repo.saveGroup(duplicate)
+    } catch (error) {
+      thrown = error
+    }
+    expect(thrown).toBeInstanceOf(GroupMembershipConflictError)
+    if (!(thrown instanceof GroupMembershipConflictError)) return
+    expect(thrown.code).toBe('DUPLICATE_AGENT_ID')
+    expect(thrown.message).toContain('shared-agent')
+    expect(thrown.message).toContain('group-owners')
+    expect(thrown.conflicts).toEqual([
+      {
+        agentId: 'shared-agent',
+        memberIndex: 1,
+        groupId: 'group-owners',
+        groupName: 'Владельцы',
+      },
+    ])
+    expect(thrown.diagnostics).toEqual([
+      expect.objectContaining({
+        code: 'DUPLICATE_AGENT_ID',
+        severity: 'error',
+        entityKind: 'group',
+        entityId: 'group-new',
+        field: 'members.1.id',
+        referenceId: 'shared-agent',
+        details: {
+          agentId: 'shared-agent',
+          groupId: 'group-owners',
+          groupName: 'Владельцы',
+          targetGroupId: 'group-new',
+        },
+      }),
+    ])
+    expect(await repo.getGroup('group-new')).toBeUndefined()
+    expect(await repo.getGroup('group-owners')).toEqual(owners)
+
+    const edited = {
+      ...owners,
+      name: 'Владельцы после правки',
+      members: [...owners.members, makeAgent('agent-3')],
+    }
+    await expect(repo.saveGroup(edited)).resolves.toEqual(edited)
+    expect(await repo.getGroup('group-owners')).toEqual(edited)
+  })
+
+  it('отклоняет импорт новой и заменяемой группы с пересечением агентов без записи', async () => {
+    const { repo } = newRepository()
+    const owner = makeGroup({
+      id: 'group-owner',
+      name: 'Владелец',
+      memberIds: ['agent-shared', 'agent-owner'],
+    })
+    const target = makeGroup({
+      id: 'group-target',
+      name: 'Целевая',
+      memberIds: ['agent-target'],
+    })
+    await repo.saveGroup(owner)
+    await repo.saveGroup(target)
+
+    const newGroup = makeGroup({
+      id: 'group-import-new',
+      name: 'Новая импортируемая',
+      memberIds: ['agent-new', 'agent-shared'],
+    })
+    const newResult = await repo.importJson(makeDocumentJson(newGroup))
+    expect(newResult.status).toBe('rejected')
+    if (newResult.status === 'rejected') {
+      expect(newResult.error.code).toBe('INVALID_FORMAT')
+      expect(newResult.error.message).toContain('agent-shared')
+      expect(newResult.error.message).toContain('group-owner')
+      expect(newResult.error.issues).toEqual([
+        expect.objectContaining({
+          path: 'members.1.id',
+          message: expect.stringContaining('agent-shared'),
+        }),
+      ])
+      expect(newResult.error.diagnostics).toEqual([
+        expect.objectContaining({
+          code: 'DUPLICATE_AGENT_ID',
+          entityKind: 'group',
+          entityId: 'group-import-new',
+          field: 'members.1.id',
+          referenceId: 'agent-shared',
+          details: expect.objectContaining({
+            agentId: 'agent-shared',
+            groupId: 'group-owner',
+            targetGroupId: 'group-import-new',
+          }),
+        }),
+      ])
+    }
+    expect(await repo.getGroup('group-import-new')).toBeUndefined()
+    expect(await repo.getGroup('group-owner')).toEqual(owner)
+    expect(await repo.getGroup('group-target')).toEqual(target)
+
+    const replacement = {
+      ...target,
+      name: 'Замена',
+      members: [makeAgent('agent-target'), makeAgent('agent-shared')],
+    }
+    const replacementJson = makeDocumentJson(replacement)
+    const conflict = await repo.importJson(replacementJson)
+    expect(conflict.status).toBe('conflict')
+    if (conflict.status === 'conflict') expect(conflict.existing).toEqual(target)
+    expect(await repo.getGroup('group-target')).toEqual(target)
+
+    const rejected = await repo.importJson(replacementJson, {
+      conflict: 'replace',
+      expectedExisting: target,
+    })
+    expect(rejected.status).toBe('rejected')
+    if (rejected.status === 'rejected') {
+      expect(rejected.error.diagnostics?.[0]?.referenceId).toBe('agent-shared')
+      expect(rejected.error.issues?.[0]?.path).toBe('members.1.id')
+    }
+    expect(await repo.getGroup('group-target')).toEqual(target)
+    expect(await repo.getGroup('group-owner')).toEqual(owner)
+
+    const validReplacement = {
+      ...target,
+      name: 'Целевая новая',
+      members: [makeAgent('agent-target'), makeAgent('agent-target-2')],
+    }
+    const imported = await repo.importJson(makeDocumentJson(validReplacement), {
+      conflict: 'replace',
+      expectedExisting: target,
+    })
+    expect(imported.status).toBe('imported')
+    expect(await repo.getGroup('group-target')).toEqual(validReplacement)
+  })
+
+  it('атомарно разрешает одновременное сохранение двух групп с общим агентом через два соединения', async () => {
+    const name = uniqueDbName('membership-save-two-connections')
+    const first = newRepository(name)
+    const second = newRepository(name)
+    const firstGroup = makeGroup({ id: 'group-a', name: 'A', memberIds: ['shared-agent'] })
+    const secondGroup = makeGroup({ id: 'group-b', name: 'B', memberIds: ['shared-agent'] })
+
+    const results = await Promise.allSettled([
+      first.repo.saveGroup(firstGroup),
+      second.repo.saveGroup(secondGroup),
+    ])
+    const fulfilled = results.filter((result) => result.status === 'fulfilled')
+    const rejected = results.filter((result) => result.status === 'rejected')
+    expect(fulfilled).toHaveLength(1)
+    expect(rejected).toHaveLength(1)
+    if (rejected[0]?.status === 'rejected') {
+      expect(rejected[0].reason).toBeInstanceOf(GroupMembershipConflictError)
+    }
+
+    const stored = await first.repo.listGroups()
+    expect(stored).toHaveLength(1)
+    expect([firstGroup, secondGroup]).toContainEqual(stored[0])
+    expect(await second.repo.listGroups()).toEqual(stored)
+  })
+
+  it('атомарно разрешает одновременный импорт двух новых групп с общим агентом через два соединения', async () => {
+    const name = uniqueDbName('membership-import-two-connections')
+    const first = newRepository(name)
+    const second = newRepository(name)
+    const firstGroup = makeGroup({
+      id: 'group-import-a',
+      name: 'A',
+      memberIds: ['shared-agent'],
+    })
+    const secondGroup = makeGroup({
+      id: 'group-import-b',
+      name: 'B',
+      memberIds: ['shared-agent'],
+    })
+
+    const results = await Promise.all([
+      first.repo.importJson(makeDocumentJson(firstGroup)),
+      second.repo.importJson(makeDocumentJson(secondGroup)),
+    ])
+    expect(results.map((result) => result.status).sort()).toEqual(['imported', 'rejected'])
+    const rejected = results.find((result) => result.status === 'rejected')
+    expect(rejected?.status).toBe('rejected')
+    if (rejected?.status === 'rejected') {
+      expect(rejected.error.diagnostics?.[0]?.referenceId).toBe('shared-agent')
+    }
+
+    const stored = await first.repo.listGroups()
+    expect(stored).toHaveLength(1)
+    expect([firstGroup, secondGroup]).toContainEqual(stored[0])
+    expect(await second.repo.listGroups()).toEqual(stored)
   })
 
   it('отклоняет битый файл, неизвестную версию и неверный формат без подмены сохранённых данных', async () => {

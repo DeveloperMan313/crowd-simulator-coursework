@@ -1,5 +1,6 @@
 import type { z } from 'zod'
 import { AnalyticsSchema, type AnalyticsEntity } from './analytics'
+import type { Diagnostic } from './diagnostics'
 import { GroupSchema, type GroupEntity } from './group'
 import { MapSchema, type MapEntity } from './map'
 import { ScheduleSchema, type ScheduleEntity } from './schedule'
@@ -55,6 +56,7 @@ export interface ExchangeFormatError {
   code: ExchangeFormatErrorCode
   message: string
   issues?: FormatIssue[]
+  diagnostics?: Diagnostic[]
 }
 
 export type ExchangeParseResult =
