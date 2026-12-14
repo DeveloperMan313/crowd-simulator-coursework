@@ -426,6 +426,24 @@ export class RoomService {
       const room = this.rooms.get(pointId)!
       const { definition, serviceIntervalMs } = room
       while (true) {
+        // Заявка входа действительна только пока дверь фактически попадает в
+        // круг агента в актуальном снимке. Устаревшая заявка снимается без
+        // расхода пропускной способности и не задерживает следующие.
+        while (true) {
+          const candidate = queueHead(room.entryQueue)
+          if (!candidate || candidate.requestedAtMs > timeMs) break
+          if (
+            this.entryTouchesDoor(
+              candidate.agentIndex,
+              definition.position,
+              snapshot,
+            )
+          ) {
+            break
+          }
+          queueShift(room.entryQueue)
+          this.pendingEntryRoom.delete(candidate.agentIndex)
+        }
         const exitHead = queueHead(room.exitQueue)
         const entryHead = queueHead(room.entryQueue)
         if (!exitHead && !entryHead) break
@@ -556,6 +574,32 @@ export class RoomService {
         left.agentIndex - right.agentIndex,
     )
     return { timeMs, events }
+  }
+
+  private entryTouchesDoor(
+    agentIndex: number,
+    doorPosition: Vec2,
+    snapshot: RoomWorldSnapshot,
+  ): boolean {
+    if (this.insideAgentRoom.has(agentIndex)) return false
+    if (agentIndex < 0 || agentIndex >= snapshot.radiusM.length) return false
+    const radiusM = snapshot.radiusM[agentIndex]
+    const px = snapshot.x[agentIndex]
+    const py = snapshot.y[agentIndex]
+    if (
+      radiusM === undefined ||
+      px === undefined ||
+      py === undefined ||
+      !isSupportedNumber(radiusM) ||
+      radiusM < 0 ||
+      !isSupportedNumber(px) ||
+      !isSupportedNumber(py)
+    ) {
+      return false
+    }
+    const dx = doorPosition.x - px
+    const dy = doorPosition.y - py
+    return dx * dx + dy * dy <= radiusM * radiusM
   }
 
   private requireRoom(pointId: string): RoomState {

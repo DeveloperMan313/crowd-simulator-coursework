@@ -213,6 +213,80 @@ describe('RoomService: общая пропускная способность и
     expect(service.getInsidePointId(4)).toBe('room')
   })
 
+  it('снимает устаревшую заявку без расхода слота и не блокирует следующего', () => {
+    const map = makeMap([makePoint('room', 5, 5, 2, 2)])
+    const service = new RoomService({ map })
+    const atDoor = { x: 5, y: 4.75 }
+    const displaced = { x: 5, y: 5.8 }
+    const touching = { x: 5, y: 5.25 }
+
+    service.requestEntry({
+      agentIndex: 0,
+      pointId: 'room',
+      timeMs: 0,
+      x: atDoor.x,
+      y: atDoor.y,
+      radiusM: 0.25,
+    })
+    const initial = service.advance(0, snapshot([atDoor, atDoor, atDoor]))
+    expect(initial.events.map((event) => [event.kind, event.agentIndex, event.timeMs])).toEqual([
+      ['entry', 0, 0],
+    ])
+    expect(service.getOccupancy('room')).toBe(1)
+
+    for (const agentIndex of [1, 2]) {
+      service.requestEntry({
+        agentIndex,
+        pointId: 'room',
+        timeMs: 0,
+        x: atDoor.x,
+        y: atDoor.y,
+        radiusM: 0.25,
+      })
+    }
+    expect(service.getQueuedEntryAgentIds('room')).toEqual([1, 2])
+
+    // К моменту обслуживания первого ожидающего оттеснили от двери,
+    // а второй всё ещё касается двери: слот достаётся второму в 500 мс.
+    const served = service.advance(
+      500,
+      snapshot([atDoor, displaced, touching]),
+    )
+    expect(served.events.map((event) => [event.kind, event.agentIndex, event.timeMs])).toEqual([
+      ['entry', 2, 500],
+    ])
+    expect(service.getOccupancy('room')).toBe(2)
+    expect(service.getQueuedEntryAgentIds('room')).toEqual([])
+    expect(service.getInsidePointId(1)).toBeNull()
+
+    // Вытесненный агент остаётся снаружи и после освобождения места может снова войти.
+    service.requestExit(0, 1000)
+    service.requestEntry({
+      agentIndex: 1,
+      pointId: 'room',
+      timeMs: 1000,
+      x: touching.x,
+      y: touching.y,
+      radiusM: 0.25,
+    })
+    const exitResult = service.advance(
+      1000,
+      snapshot([atDoor, touching, touching]),
+    )
+    expect(exitResult.events.map((event) => [event.kind, event.agentIndex, event.timeMs])).toEqual([
+      ['exit', 0, 1000],
+    ])
+    const reentered = service.advance(
+      1500,
+      snapshot([atDoor, touching, touching]),
+    )
+    expect(
+      reentered.events.map((event) => [event.kind, event.agentIndex, event.timeMs]),
+    ).toEqual([['entry', 1, 1500]])
+    expect(service.getOccupancy('room')).toBe(2)
+    expect(service.getInsidePointId(1)).toBe('room')
+  })
+
   it('не блокирует выход ожидающими входа при заполнении и продвигает очередь после освобождения места', () => {
     const map = makeMap([makePoint('room', 5, 5, 2, 2)])
     const service = new RoomService({ map })
