@@ -516,6 +516,66 @@ function recoveryExitForAngle(
   }
 }
 
+function straightFeatureExit(
+  context: SampleContext,
+  position: Vec2,
+  agentRadiusM: number,
+  clearanceAtPosition: number,
+): RecoveryExit | null {
+  const { grid, geometry } = context
+  const feature = geometry.nearestStraightFeature(position)
+  if (!feature) return null
+  const distanceScale = Math.max(1, clearanceAtPosition)
+  if (
+    Math.abs(feature.distance - clearanceAtPosition) >
+    1e-9 * distanceScale
+  ) {
+    return null
+  }
+  // Быстрый путь допустим только для направления, которое совпадает с одной
+  // из опорных ортогоналей дискретного поиска; иначе результат мог бы
+  // отличаться от полного перебора.
+  const baseStep = (Math.PI * 2) / RECOVERY_ANGLE_SAMPLES
+  const angle = Math.atan2(feature.normalY, feature.normalX)
+  const index = Math.round(angle / baseStep)
+  const sampleAngle = index * baseStep
+  const sampleX = Math.cos(sampleAngle)
+  const sampleY = Math.sin(sampleAngle)
+  if (
+    Math.abs(feature.normalX * sampleY - feature.normalY * sampleX) >
+      1e-12 ||
+    feature.normalX * sampleX + feature.normalY * sampleY <
+      0.999999999999
+  ) {
+    return null
+  }
+  const targetClearance =
+    grid.radiusM +
+    RECOVERY_CLEARANCE_MARGIN +
+    GEOMETRY_EPSILON * 2
+  const distance = targetClearance - clearanceAtPosition
+  if (!(distance > 0) || !Number.isFinite(distance)) return null
+  const point = {
+    x: position.x + feature.normalX * distance,
+    y: position.y + feature.normalY * distance,
+  }
+  if (
+    !geometry.pointAllowed(
+      point,
+      grid.radiusM + RECOVERY_CLEARANCE_MARGIN,
+    )
+  ) {
+    return null
+  }
+  if (!geometry.isSegmentClear(position, point, agentRadiusM)) {
+    return null
+  }
+  return {
+    point,
+    distanceM: distance,
+  }
+}
+
 function findNearestCommonSafeExit(
   context: SampleContext,
   position: Vec2,
@@ -540,6 +600,13 @@ function findNearestCommonSafeExit(
     commonRadius - clearanceAtPosition - GEOMETRY_EPSILON,
   )
   if (maximumDistance < minimumDistance) return null
+  const fastExit = straightFeatureExit(
+    context,
+    position,
+    agentRadiusM,
+    clearanceAtPosition,
+  )
+  if (fastExit) return fastExit
   const baseStep = (Math.PI * 2) / RECOVERY_ANGLE_SAMPLES
   const initial: {
     angle: number

@@ -26,6 +26,12 @@ export interface PointMeasurement {
   readonly clearance: number
 }
 
+export interface NearestStraightFeature {
+  readonly distance: number
+  readonly normalX: number
+  readonly normalY: number
+}
+
 const BUCKET_DILATION_SHARE = 5
 
 function clampIndex(value: number, maximum: number): number {
@@ -431,6 +437,114 @@ export class PreparedNavigationGeometry {
       allowed: clearance > radius + GEOMETRY_EPSILON,
       clearance,
     }
+  }
+
+  /**
+   * Ближайший одиночный прямой участок границы или препятствия и единичная
+   * нормаль от него к точке. Возвращает null при неоднозначности/касании.
+   */
+  nearestStraightFeature(point: Vec2): NearestStraightFeature | null {
+    if (!isSupportedPoint(point)) return null
+    const boundary = boundsClearance(this.bounds, point)
+    if (!Number.isFinite(boundary) || boundary < 0) return null
+    if (
+      this.pointInsideClosedPolygon(point.x, point.y, point)
+    ) {
+      return null
+    }
+    const left = point.x - this.bounds.x
+    const right = this.bounds.x + this.bounds.width - point.x
+    const bottom = point.y - this.bounds.y
+    const top = this.bounds.y + this.bounds.height - point.y
+    const sideTolerance = 1e-9 * Math.max(1, Math.abs(boundary))
+    let boundaryNormalX = 0
+    let boundaryNormalY = 0
+    let boundarySides = 0
+    if (Math.abs(left - boundary) <= sideTolerance) {
+      boundaryNormalX += 1
+      boundarySides += 1
+    }
+    if (Math.abs(right - boundary) <= sideTolerance) {
+      boundaryNormalX -= 1
+      boundarySides += 1
+    }
+    if (Math.abs(bottom - boundary) <= sideTolerance) {
+      boundaryNormalY += 1
+      boundarySides += 1
+    }
+    if (Math.abs(top - boundary) <= sideTolerance) {
+      boundaryNormalY -= 1
+      boundarySides += 1
+    }
+    if (boundarySides !== 1) return null
+
+    let nearestObstacle = Number.POSITIVE_INFINITY
+    let obstacleNormalX = 0
+    let obstacleNormalY = 0
+    let obstacleTie = false
+    const key = this.bucketKeyForPoint(point.x, point.y)
+    if (key !== null && this.segmentCount > 0) {
+      const list = this.buckets.get(key)
+      if (list) {
+        for (const segmentIndex of list) {
+          const startX = this.segmentStartX[segmentIndex]!
+          const startY = this.segmentStartY[segmentIndex]!
+          const endX = this.segmentEndX[segmentIndex]!
+          const endY = this.segmentEndY[segmentIndex]!
+          const dx = endX - startX
+          const dy = endY - startY
+          const lengthSquared = dx * dx + dy * dy
+          let closestX: number
+          let closestY: number
+          if (lengthSquared === 0) {
+            closestX = startX
+            closestY = startY
+          } else {
+            const projection =
+              ((point.x - startX) * dx + (point.y - startY) * dy) /
+              lengthSquared
+            const clamped = Math.max(0, Math.min(1, projection))
+            closestX = startX + dx * clamped
+            closestY = startY + dy * clamped
+          }
+          const offsetX = point.x - closestX
+          const offsetY = point.y - closestY
+          const distance = Math.hypot(offsetX, offsetY)
+          if (!Number.isFinite(distance)) return null
+          const tieTolerance = 1e-9 * Math.max(1, distance)
+          if (distance < nearestObstacle - tieTolerance) {
+            nearestObstacle = distance
+            obstacleNormalX = distance > 0 ? offsetX / distance : 0
+            obstacleNormalY = distance > 0 ? offsetY / distance : 0
+            obstacleTie = false
+          } else if (
+            Math.abs(distance - nearestObstacle) <= tieTolerance
+          ) {
+            obstacleTie = true
+          }
+        }
+      }
+    }
+    if (nearestObstacle === 0) return null
+    const featureTolerance =
+      1e-9 * Math.max(1, boundary, nearestObstacle === Number.POSITIVE_INFINITY ? 0 : nearestObstacle)
+    if (obstacleTie) return null
+    if (nearestObstacle < boundary - featureTolerance) {
+      if (nearestObstacle === Number.POSITIVE_INFINITY) return null
+      return {
+        distance: nearestObstacle,
+        normalX: obstacleNormalX,
+        normalY: obstacleNormalY,
+      }
+    }
+    if (boundary < nearestObstacle - featureTolerance) {
+      return {
+        distance: boundary,
+        normalX: boundaryNormalX,
+        normalY: boundaryNormalY,
+      }
+    }
+    return null
   }
 
   pointAllowed(point: Vec2, radius: number): boolean {
