@@ -18,12 +18,24 @@ export function MapsPage() {
   const editor = useMapEditor({ attachKeyboard: false })
   const documents = useMapDocuments(editor)
   const [view, setView] = useState<MapCanvasViewChange | null>(null)
-  const [cursorWorld, setCursorWorld] = useState<Vec2 | null>(null)
+  const [cursorClient, setCursorClient] = useState<Vec2 | null>(null)
   const [shiftHeld, setShiftHeld] = useState(false)
+  const mapAreaRef = useRef<HTMLDivElement>(null)
   const modalOpen =
     documents.pendingReplacement !== null || documents.pendingImport !== null
   const lockedRef = useRef(false)
-  lockedRef.current = documents.busy || modalOpen
+  const locked = documents.busy || modalOpen
+  lockedRef.current = locked
+
+  useEffect(() => {
+    editor.setInteractionLocked(locked)
+  }, [editor, locked])
+
+  useEffect(() => {
+    return () => {
+      editor.setInteractionLocked(false)
+    }
+  }, [editor])
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent): void => {
@@ -76,26 +88,29 @@ export function MapsPage() {
   const handlePointerMove = useCallback(
     (event: React.PointerEvent<HTMLDivElement>) => {
       setShiftHeld(event.shiftKey)
-      if (!view) return
       if (editor.mode !== 'create-obstacle' && editor.mode !== 'create-point') {
-        setCursorWorld(null)
+        setCursorClient(null)
         return
       }
-      const rect = event.currentTarget.getBoundingClientRect()
-      const screen = {
-        x: event.clientX - rect.left,
-        y: event.clientY - rect.top,
-      }
-      setCursorWorld(screenToWorld(screen, view.camera, view.viewport))
+      setCursorClient({ x: event.clientX, y: event.clientY })
     },
-    [editor, view],
+    [editor],
   )
 
   const handlePointerLeave = useCallback(() => {
-    setCursorWorld(null)
+    setCursorClient(null)
   }, [])
 
   const map = editor.map
+  const cursorWorld = useMemo(() => {
+    if (!cursorClient || !view || !mapAreaRef.current) return null
+    const rect = mapAreaRef.current.getBoundingClientRect()
+    return screenToWorld(
+      { x: cursorClient.x - rect.left, y: cursorClient.y - rect.top },
+      view.camera,
+      view.viewport,
+    )
+  }, [cursorClient, view])
   const boundsX = map?.bounds.x ?? 0
   const boundsY = map?.bounds.y ?? 0
   const zoom = view?.camera.zoom ?? editor.viewZoom
@@ -121,6 +136,7 @@ export function MapsPage() {
         className="relative min-h-0 min-w-0 flex-1 overflow-hidden bg-[var(--canvas-background)]"
       >
         <div
+          ref={mapAreaRef}
           className="absolute inset-0"
           data-testid="map-work-area"
           data-map-id={map?.id ?? ''}
@@ -144,6 +160,12 @@ export function MapsPage() {
           data-grid-origin-x={boundsX}
           data-grid-origin-y={boundsY}
           onContextMenu={(event) => event.preventDefault()}
+          onDoubleClickCapture={(event) => {
+            if (lockedRef.current) {
+              event.preventDefault()
+              event.stopPropagation()
+            }
+          }}
           onPointerMove={handlePointerMove}
           onPointerLeave={handlePointerLeave}
         >

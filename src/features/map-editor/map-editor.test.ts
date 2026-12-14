@@ -871,6 +871,35 @@ describe('перенос: финальная позиция, потеря зах
     }
   })
 
+  it('блокировка ввода игнорирует нативный dblclick, указатель и клавиатуру', () => {
+    const harness = createHarness(makeMap())
+    const editor = createMapEditor(harness.binding)
+    const target = document.createElement('div')
+
+    editor.startObstacleTool(false)
+    click(editor, { x: 10, y: 10 }, { currentTarget: target })
+    click(editor, { x: 20, y: 10 }, { currentTarget: target })
+    expect(editor.obstacleDraft?.vertices).toHaveLength(2)
+
+    editor.setInteractionLocked(true)
+    expect(editor.interactionLockedState).toBe(true)
+    target.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
+    expect(editor.mode).toBe('create-obstacle')
+    expect(editor.obstacleDraft?.vertices).toHaveLength(2)
+    expect(editor.handleDoubleClick()).toBe(false)
+
+    click(editor, { x: 30, y: 30 }, { currentTarget: target })
+    expect(editor.obstacleDraft?.vertices).toHaveLength(2)
+    expect(editor.handleKeyDown({ key: 'Escape' })).toBe(false)
+    expect(editor.mode).toBe('create-obstacle')
+
+    editor.setInteractionLocked(false)
+    expect(editor.interactionLockedState).toBe(false)
+    expect(editor.handleKeyDown({ key: 'Enter' })).toBe(true)
+    expect(editor.mode).toBe('select')
+    expect(editor.map?.obstacles).toHaveLength(3)
+  })
+
   it('dispose снимает подписку dblclick с контейнера черновика', () => {
     const harness = createHarness(makeMap())
     const editor = createMapEditor(harness.binding)

@@ -302,6 +302,8 @@ export function MapEditorOverlay({ editor, view, cursorWorld, shiftKey = false }
               strokeWidth={1.5}
               strokeDasharray="3 2"
               data-testid="overlay-draft-preview-point"
+              data-world-x={previewWorld?.x}
+              data-world-y={previewWorld?.y}
             />
           )}
           {draftMeasurement && (

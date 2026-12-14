@@ -183,6 +183,7 @@ export class MapEditorController {
   private currentViewZoom: number
   private currentDrag: DragSession | null = null
   private currentIssue: MapEditorIssue | null = null
+  private interactionLocked = false
 
   private obstacleDoubleClickTarget: EventTarget | null = null
   private lastObstaclePointerVertexCount: number | null = null
@@ -199,6 +200,7 @@ export class MapEditorController {
   readonly toolHandlers: CanvasToolHandlers
 
   private readonly handleNativeDoubleClick = (event: Event): void => {
+    if (this.interactionLocked) return
     if ((event as MouseEvent).defaultPrevented) return
     if (this.currentMode !== 'create-obstacle') return
     if (this.handleDoubleClick()) event.preventDefault?.()
@@ -361,6 +363,10 @@ export class MapEditorController {
     return this.currentIssue ? { ...this.currentIssue } : null
   }
 
+  get interactionLockedState(): boolean {
+    return this.interactionLocked
+  }
+
   getState(): MapEditorSnapshot {
     this.synchronize()
     return {
@@ -461,6 +467,19 @@ export class MapEditorController {
     this.notify()
   }
 
+  /**
+   * Блокирует ввод с указателя, клавиатуры и нативные жесты (включая
+   * собственный обработчик dblclick) на время асинхронных операций или
+   * модальных диалогов. Прямые команды редактирования остаются доступны
+   * программным адаптерам.
+   */
+  setInteractionLocked = (locked: boolean): void => {
+    this.synchronize()
+    if (this.interactionLocked === locked) return
+    this.interactionLocked = locked
+    this.notify()
+  }
+
   startObstacleTool = (closed?: boolean): void => {
     this.synchronize()
     if (this.currentDrag) this.cancelDrag()
@@ -528,6 +547,7 @@ export class MapEditorController {
    */
   handleDoubleClick = (): boolean => {
     this.synchronize()
+    if (this.interactionLocked) return false
     const draft = this.currentObstacleDraft
     if (this.currentMode !== 'create-obstacle' || !draft) return false
     let vertices = draft.vertices
@@ -1334,6 +1354,7 @@ export class MapEditorController {
 
   handleKeyDown = (event: MapEditorKeyEvent): boolean => {
     this.synchronize()
+    if (this.interactionLocked) return false
     if (event.defaultPrevented) return false
     if (isEditableTarget(event.target)) return false
     const key = event.key
@@ -1398,6 +1419,7 @@ export class MapEditorController {
 
   private handlePointerDown(event: CanvasPointerEvent): void {
     this.synchronize()
+    if (this.interactionLocked) return
     if (this.currentMode === 'create-obstacle') {
       if (event.button === 2) {
         this.removeLastObstacleVertexOrCancel()
@@ -1443,6 +1465,7 @@ export class MapEditorController {
 
   private handlePointerMove(event: CanvasPointerEvent): void {
     this.synchronize()
+    if (this.interactionLocked) return
     const drag = this.currentDrag
     if (!drag) return
     if (drag.pointerId !== null && drag.pointerId !== event.pointerId) return
@@ -1455,6 +1478,7 @@ export class MapEditorController {
 
   private handlePointerUp(event: CanvasPointerEvent): void {
     this.synchronize()
+    if (this.interactionLocked) return
     const drag = this.currentDrag
     if (!drag) return
     if (drag.pointerId !== null && drag.pointerId !== event.pointerId) return
@@ -1469,6 +1493,7 @@ export class MapEditorController {
 
   private handlePointerCancel(event: CanvasPointerEvent): void {
     this.synchronize()
+    if (this.interactionLocked) return
     const drag = this.currentDrag
     if (!drag) return
     if (drag.pointerId !== null && drag.pointerId !== event.pointerId) return
