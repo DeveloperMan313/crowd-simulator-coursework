@@ -7,6 +7,7 @@ import {
   checkPosition,
   distanceBetweenSegments,
   distancePointToSegment,
+  getNormalizedPolygonSegments,
   isPathAllowed,
   isPointAllowed,
   isPointInFilledPolygon,
@@ -334,6 +335,49 @@ describe('геометрия карты и допустимость точек',
     expect(checkPointPlacement(lShapeMap, { x: 5, y: 12.5 }).reason).toBe('OBSTACLE')
     expect(isPathAllowed(lShapeMap, { x: 3, y: 17.5 }, { x: 7, y: 17.5 }, 0.25)).toBe(true)
     expect(validateMapGeometry(lShapeMap).valid).toBe(true)
+  })
+
+  it('сохраняет точные узлы при наклонном частичном перекрытии независимо от обхода', () => {
+    const raw = [
+      { x: 5, y: 3 },
+      { x: 7, y: 23 },
+      { x: 6, y: 13 },
+      { x: 2, y: 16 },
+      { x: 2, y: 3 },
+    ]
+    const variants = [
+      ['given', raw],
+      ['reversed', [...raw].reverse()],
+      ['rotated', [...raw.slice(2), ...raw.slice(0, 2)]],
+    ] as const
+
+    for (const [label, vertices] of variants) {
+      const map = makeMap({
+        obstacles: [{ id: label, closed: true, vertices: [...vertices] }],
+        points: [
+          { id: 'outside', name: 'Снаружи', position: { x: 1, y: 13 } },
+          { id: 'inside', name: 'Внутри', position: { x: 3, y: 13 } },
+        ],
+      })
+
+      expect(checkPointPlacement(map, { x: 1, y: 13 }).allowed).toBe(true)
+      expect(checkPointPlacement(map, { x: 3, y: 13 }).reason).toBe('OBSTACLE')
+      expect(checkPath(map, { x: 3, y: 13 }, { x: 4, y: 13 }, 0.25).reason).toBe(
+        'OBSTACLE',
+      )
+      expect(validateMapGeometry(map).issues.map((issue) => issue.pointId)).toEqual([
+        'inside',
+      ])
+
+      const segments = getNormalizedPolygonSegments(vertices)
+      for (const segment of segments) {
+        for (const point of [segment.start, segment.end]) {
+          expect(
+            raw.some((vertex) => vertex.x === point.x && vertex.y === point.y),
+          ).toBe(true)
+        }
+      }
+    }
   })
 
   it('сохраняет открытые стены и объединение разных заполненных контуров', () => {

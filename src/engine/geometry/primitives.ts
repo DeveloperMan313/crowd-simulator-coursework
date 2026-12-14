@@ -289,6 +289,27 @@ function matchesVerticesSnapshot(
   return true
 }
 
+interface EdgeSplit {
+  distance: number
+  point: Vec2
+}
+
+interface EdgeInterval {
+  start: number
+  end: number
+  index: number
+}
+
+interface NormalizedEdgeState {
+  segment: GeometrySegment
+  length: number
+  ux: number
+  uy: number
+  tolerance: number
+  splits: EdgeSplit[]
+  intervals: EdgeInterval[]
+}
+
 function rawClosedEdges(vertices: readonly Vec2[]): GeometrySegment[] {
   const edges: GeometrySegment[] = []
   if (vertices.length < 2 || !vertices.every(isSupportedPoint)) return edges
@@ -301,101 +322,125 @@ function rawClosedEdges(vertices: readonly Vec2[]): GeometrySegment[] {
   return edges
 }
 
+function projectEdgeDistance(edge: NormalizedEdgeState, point: Vec2): number {
+  return (
+    (point.x - edge.segment.start.x) * edge.ux +
+    (point.y - edge.segment.start.y) * edge.uy
+  )
+}
+
+function addEdgeSplit(edge: NormalizedEdgeState, point: Vec2): void {
+  const distance = projectEdgeDistance(edge, point)
+  if (!Number.isFinite(distance)) return
+  if (distance <= edge.tolerance || distance >= edge.length - edge.tolerance) return
+  edge.splits.push({ distance, point })
+}
+
 function normalizeClosedEdges(edges: readonly GeometrySegment[]): GeometrySegment[] {
-  const effective: GeometrySegment[] = []
+  const states: NormalizedEdgeState[] = []
 
   for (let edgeIndex = 0; edgeIndex < edges.length; edgeIndex += 1) {
-    const edge = edges[edgeIndex]!
-    const dx = edge.end.x - edge.start.x
-    const dy = edge.end.y - edge.start.y
+    const segment = edges[edgeIndex]!
+    const dx = segment.end.x - segment.start.x
+    const dy = segment.end.y - segment.start.y
     const length = Math.hypot(dx, dy)
     if (!(length > 0) || !Number.isFinite(length)) continue
     const ux = dx / length
     const uy = dy / length
-    const tolerance = Math.max(GEOMETRY_EPSILON, length * 1e-12)
+    if (!Number.isFinite(ux) || !Number.isFinite(uy)) continue
+    const stateIndex = states.length
+    states.push({
+      segment: { start: segment.start, end: segment.end },
+      length,
+      ux,
+      uy,
+      tolerance: Math.max(GEOMETRY_EPSILON, length * 1e-12),
+      splits: [
+        { distance: 0, point: segment.start },
+        { distance: length, point: segment.end },
+      ],
+      intervals: [{ start: 0, end: length, index: stateIndex }],
+    })
+  }
 
-    const splits = [0, length]
-    const intervals: Array<{ start: number; end: number; index: number }> = [
-      { start: 0, end: length, index: edgeIndex },
-    ]
-
-    for (let otherIndex = 0; otherIndex < edges.length; otherIndex += 1) {
-      if (otherIndex === edgeIndex) continue
-      const other = edges[otherIndex]!
-      const firstSide = orientationSign(edge.start, edge.end, other.start)
-      const secondSide = orientationSign(edge.start, edge.end, other.end)
-
-      if (firstSide === 0 && secondSide === 0) {
-        const firstProjection =
-          (other.start.x - edge.start.x) * ux + (other.start.y - edge.start.y) * uy
-        const secondProjection =
-          (other.end.x - edge.start.x) * ux + (other.end.y - edge.start.y) * uy
-        const overlapStart = Math.max(0, Math.min(firstProjection, secondProjection))
-        const overlapEnd = Math.min(length, Math.max(firstProjection, secondProjection))
-        if (overlapEnd > overlapStart) {
-          splits.push(overlapStart, overlapEnd)
-          intervals.push({ start: overlapStart, end: overlapEnd, index: otherIndex })
-        }
+  for (let firstIndex = 0; firstIndex < states.length; firstIndex += 1) {
+    const first = states[firstIndex]!
+    for (let secondIndex = firstIndex + 1; secondIndex < states.length; secondIndex += 1) {
+      const second = states[secondIndex]!
+      if (
+        orientationSign(first.segment.start, first.segment.end, second.segment.start) !== 0 ||
+        orientationSign(first.segment.start, first.segment.end, second.segment.end) !== 0
+      ) {
         continue
       }
 
-      if (!segmentsIntersectExactly(edge.start, edge.end, other.start, other.end)) {
+      addEdgeSplit(first, second.segment.start)
+      addEdgeSplit(first, second.segment.end)
+      addEdgeSplit(second, first.segment.start)
+      addEdgeSplit(second, first.segment.end)
+
+      const secondOnFirst = [
+        projectEdgeDistance(first, second.segment.start),
+        projectEdgeDistance(first, second.segment.end),
+      ]
+      const firstOnSecond = [
+        projectEdgeDistance(second, first.segment.start),
+        projectEdgeDistance(second, first.segment.end),
+      ]
+
+      const firstOverlapStart = Math.max(0, Math.min(...secondOnFirst))
+      const firstOverlapEnd = Math.min(first.length, Math.max(...secondOnFirst))
+      if (firstOverlapEnd > firstOverlapStart) {
+        first.intervals.push({
+          start: firstOverlapStart,
+          end: firstOverlapEnd,
+          index: secondIndex,
+        })
+      }
+
+      const secondOverlapStart = Math.max(0, Math.min(...firstOnSecond))
+      const secondOverlapEnd = Math.min(second.length, Math.max(...firstOnSecond))
+      if (secondOverlapEnd > secondOverlapStart) {
+        second.intervals.push({
+          start: secondOverlapStart,
+          end: secondOverlapEnd,
+          index: firstIndex,
+        })
+      }
+    }
+  }
+
+  const effective: GeometrySegment[] = []
+  for (let stateIndex = 0; stateIndex < states.length; stateIndex += 1) {
+    const state = states[stateIndex]!
+    state.splits.sort((left, right) => left.distance - right.distance)
+    const uniqueSplits: EdgeSplit[] = []
+    for (const split of state.splits) {
+      const last = uniqueSplits[uniqueSplits.length - 1]
+      if (last && Math.abs(split.distance - last.distance) <= state.tolerance) {
         continue
       }
-      const otherDx = other.end.x - other.start.x
-      const otherDy = other.end.y - other.start.y
-      const denominator = ux * otherDy - uy * otherDx
-      if (denominator === 0) continue
-      const intersectionDistance =
-        ((other.start.x - edge.start.x) * otherDy -
-          (other.start.y - edge.start.y) * otherDx) /
-        denominator
-      if (!Number.isFinite(intersectionDistance)) continue
-      splits.push(Math.max(0, Math.min(length, intersectionDistance)))
+      uniqueSplits.push(split)
     }
-
-    splits.sort((left, right) => left - right)
-    const uniqueSplits: number[] = [0]
-    for (const value of splits) {
-      const last = uniqueSplits[uniqueSplits.length - 1]!
-      if (value > last + tolerance && value < length - tolerance) uniqueSplits.push(value)
-    }
-    uniqueSplits.push(length)
 
     for (let index = 0; index < uniqueSplits.length - 1; index += 1) {
-      const startDistance = uniqueSplits[index]!
-      const endDistance = uniqueSplits[index + 1]!
-      if (endDistance <= startDistance) continue
-      const middle = (startDistance + endDistance) / 2
+      const startSplit = uniqueSplits[index]!
+      const endSplit = uniqueSplits[index + 1]!
+      if (endSplit.distance <= startSplit.distance) continue
+      const middle = (startSplit.distance + endSplit.distance) / 2
       let coveringCount = 0
       let firstCoveringIndex = Number.POSITIVE_INFINITY
-      for (const interval of intervals) {
+      for (const interval of state.intervals) {
         if (middle > interval.start && middle < interval.end) {
           coveringCount += 1
           if (interval.index < firstCoveringIndex) firstCoveringIndex = interval.index
         }
       }
-      if (coveringCount % 2 === 0 || firstCoveringIndex !== edgeIndex) continue
-
-      const startPoint =
-        startDistance === 0
-          ? edge.start
-          : startDistance === length
-            ? edge.end
-            : {
-                x: edge.start.x + ux * startDistance,
-                y: edge.start.y + uy * startDistance,
-              }
-      const endPoint =
-        endDistance === length
-          ? edge.end
-          : endDistance === 0
-            ? edge.start
-            : {
-                x: edge.start.x + ux * endDistance,
-                y: edge.start.y + uy * endDistance,
-              }
-      effective.push({ start: startPoint, end: endPoint })
+      if (coveringCount % 2 === 0 || firstCoveringIndex !== stateIndex) continue
+      effective.push({
+        start: startSplit.point,
+        end: endSplit.point,
+      })
     }
   }
 
@@ -432,11 +477,14 @@ export function isPointOnBoundarySegments(
   return false
 }
 
-function pointInSegmentParity(point: Vec2, segment: GeometrySegment): boolean {
-  const { start, end } = segment
+function pointInEdgeParity(point: Vec2, start: Vec2, end: Vec2): boolean {
   if ((start.y > point.y) === (end.y > point.y)) return false
   const side = orientationSign(start, end, point)
   return (side > 0) === (end.y > start.y)
+}
+
+function pointInSegmentParity(point: Vec2, segment: GeometrySegment): boolean {
+  return pointInEdgeParity(point, segment.start, segment.end)
 }
 
 export function isPointInFilledSegments(
