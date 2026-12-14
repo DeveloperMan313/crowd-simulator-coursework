@@ -26,12 +26,28 @@ export interface MapDocumentsNotice {
   message: string
   issues?: FormatIssue[]
   diagnostics?: Diagnostic[]
+  details?: string[]
 }
 
 export type PendingMapReplacement =
   | { kind: 'create'; map: MapEntity }
-  | { kind: 'open'; map: MapEntity }
+  | { kind: 'open'; map: MapEntity; reason?: 'imported' }
   | { kind: 'import'; document: ExchangeDocumentMap; fileName: string }
+
+function hasUnfinishedContour(editor: MapEditorController): boolean {
+  return (editor.obstacleDraft?.vertices.length ?? 0) > 0
+}
+
+/** Отпечаток редактируемого содержимого, включая незавершённый контур. */
+function draftFingerprint(editor: MapEditorController): string {
+  const map = editor.map
+  const draft = editor.obstacleDraft
+  const draftPart =
+    draft && draft.vertices.length > 0
+      ? JSON.stringify({ closed: draft.closed, vertices: draft.vertices })
+      : ''
+  return `${map ? JSON.stringify(map) : 'null'}|${draftPart}`
+}
 
 function conflictMessage(reason: ImportConflictReason): string {
   switch (reason) {
@@ -62,6 +78,7 @@ export function useMapDocuments(
   const [notice, setNotice] = useState<MapDocumentsNotice | null>(null)
   const [pendingReplacement, setPendingReplacement] =
     useState<PendingMapReplacement | null>(null)
+  const pendingImportFingerprintRef = useRef<string | null>(null)
   const pendingImport = useEditorStore((state) => state.pendingImport)
 
   const updateStoredIds = useCallback((ids: Set<string>) => {
@@ -93,10 +110,11 @@ export function useMapDocuments(
     void refreshMaps()
   }, [refreshMaps])
 
+  const hasUnfinishedDraft = hasUnfinishedContour(editor)
   const hasUnsavedChanges = (() => {
     const map = editor.map
     if (!map) return false
-    return editor.dirty || !storedIds.has(map.id)
+    return editor.dirty || !storedIds.has(map.id) || hasUnfinishedDraft
   })()
 
   const openImportedMap = useCallback(
@@ -112,25 +130,39 @@ export function useMapDocuments(
   )
 
   const handleImportResult = useCallback(
-    async (result: ImportResult): Promise<void> => {
+    async (result: ImportResult, baseFingerprint?: string): Promise<void> => {
       if (result.status === 'imported') {
         if (result.document.kind !== 'map') {
+          pendingImportFingerprintRef.current = null
           setNotice({ tone: 'error', message: 'Ожидался документ карты' })
           return
         }
+        const base = baseFingerprint ?? pendingImportFingerprintRef.current ?? draftFingerprint(editor)
+        pendingImportFingerprintRef.current = null
         await refreshMaps()
+        const importedMap = result.entity as MapEntity
+        if (draftFingerprint(editor) !== base) {
+          setPendingReplacement({ kind: 'open', map: importedMap, reason: 'imported' })
+          setNotice({
+            tone: 'warning',
+            message: `Карта «${importedMap.name}» импортирована в IndexedDB, но в текущем черновике появились новые правки. Подтвердите переключение или отмените, чтобы сохранить черновик.`,
+          })
+          return
+        }
         openImportedMap(
-          result.entity as MapEntity,
-          `Карта «${result.entity.name}» импортирована из JSON`,
+          importedMap,
+          `Карта «${importedMap.name}» импортирована из JSON`,
           result.diagnostics,
         )
         return
       }
       if (result.status === 'conflict') {
+        pendingImportFingerprintRef.current = baseFingerprint ?? draftFingerprint(editor)
         useEditorStore.getState().holdImportConflict(result)
         setNotice({ tone: 'warning', message: conflictMessage(result.reason) })
         return
       }
+      pendingImportFingerprintRef.current = null
       if (result.status === 'rejected') {
         setNotice({
           tone: 'error',
@@ -141,7 +173,7 @@ export function useMapDocuments(
       }
       setNotice({ tone: 'info', message: 'Импорт отменён' })
     },
-    [openImportedMap, refreshMaps],
+    [editor, openImportedMap, refreshMaps],
   )
 
   const executeAction = useCallback(
@@ -156,10 +188,13 @@ export function useMapDocuments(
         setNotice({ tone: 'success', message: `Открыта карта «${action.map.name}»` })
         return
       }
+      const baseFingerprint = draftFingerprint(editor)
       setBusy(true)
       try {
-        await handleImportResult(await repository.importDocument(action.document))
+        const result = await repository.importDocument(action.document)
+        await handleImportResult(result, baseFingerprint)
       } catch (error) {
+        pendingImportFingerprintRef.current = null
         setNotice({
           tone: 'error',
           message: `Не удалось импортировать JSON: ${
@@ -170,14 +205,17 @@ export function useMapDocuments(
         setBusy(false)
       }
     },
-    [handleImportResult, repository],
+    [editor, handleImportResult, repository],
   )
 
   const requestReplacement = useCallback(
     (action: PendingMapReplacement): void => {
       const map = editor.map
       const dirtyNow =
-        map !== null && (editor.dirty || !storedIdsRef.current.has(map.id))
+        map !== null &&
+        (editor.dirty ||
+          !storedIdsRef.current.has(map.id) ||
+          hasUnfinishedContour(editor))
       if (dirtyNow) {
         setPendingReplacement(action)
         return
@@ -261,10 +299,12 @@ export function useMapDocuments(
   const resolveImportConflict = useCallback(
     async (decision: 'replace' | 'cancel'): Promise<void> => {
       if (decision === 'cancel') {
+        pendingImportFingerprintRef.current = null
         await useEditorStore.getState().resolveImportConflict(repository, 'cancel')
         setNotice({ tone: 'info', message: 'Импорт отменён, сохранённая карта не изменена' })
         return
       }
+      const baseFingerprint = pendingImportFingerprintRef.current ?? draftFingerprint(editor)
       setBusy(true)
       try {
         const result = await useEditorStore
@@ -272,11 +312,13 @@ export function useMapDocuments(
           .resolveImportConflict(repository, 'replace')
         if (!result) return
         if (result.status === 'conflict') {
+          pendingImportFingerprintRef.current = baseFingerprint
           setNotice({ tone: 'warning', message: conflictMessage(result.reason) })
           return
         }
-        await handleImportResult(result)
+        await handleImportResult(result, baseFingerprint)
       } catch (error) {
+        pendingImportFingerprintRef.current = null
         setNotice({
           tone: 'error',
           message: `Не удалось выполнить импорт: ${
@@ -287,7 +329,7 @@ export function useMapDocuments(
         setBusy(false)
       }
     },
-    [handleImportResult, repository],
+    [editor, handleImportResult, repository],
   )
 
   const saveCurrentMap = useCallback(async (): Promise<void> => {
@@ -309,10 +351,17 @@ export function useMapDocuments(
       const result = await useEditorStore.getState().saveMapDraft(repository)
       if (result.status === 'saved') {
         await refreshMaps()
-        setNotice({
-          tone: 'success',
-          message: `Карта «${result.entity.name}» сохранена в IndexedDB`,
-        })
+        if (hasUnfinishedContour(editor)) {
+          setNotice({
+            tone: 'warning',
+            message: `Карта «${result.entity.name}» сохранена в IndexedDB; незавершённый контур остаётся в черновике и не сохранён`,
+          })
+        } else {
+          setNotice({
+            tone: 'success',
+            message: `Карта «${result.entity.name}» сохранена в IndexedDB`,
+          })
+        }
       } else if (result.status === 'invalid') {
         setNotice({
           tone: 'error',
@@ -338,6 +387,19 @@ export function useMapDocuments(
     const map = editor.map
     if (!map) {
       setNotice({ tone: 'warning', message: 'Карта не открыта' })
+      return
+    }
+    const validation = editor.validation
+    if (validation && !validation.valid) {
+      const details = validation.diagnostics.map((diagnostic) => {
+        const field = diagnostic.field ? ` (${diagnostic.field})` : ''
+        return `${diagnostic.code}${field}: ${diagnostic.message}`
+      })
+      setNotice({
+        tone: 'error',
+        message: 'Карта невалидна и не может быть скачана как рабочий JSON — исправьте ошибки проверки',
+        details: details.length > 0 ? details : undefined,
+      })
       return
     }
     const formatted = formatMapDocument(map)
@@ -380,6 +442,7 @@ export function useMapDocuments(
     pendingReplacement,
     pendingImport: pendingImport as ImportConflict | null,
     hasUnsavedChanges,
+    hasUnfinishedDraft,
     refreshMaps,
     createMap,
     openStoredMap,

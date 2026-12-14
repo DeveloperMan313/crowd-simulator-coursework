@@ -1,6 +1,6 @@
 import 'fake-indexeddb/auto'
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useMapEditor } from '@/features/map-editor'
 import { makeMap } from '@/test/fixtures'
 import { useEditorStore } from '@/state/editorStore'
@@ -130,6 +130,187 @@ describe('документы карты поверх Zustand и IndexedDB', () =
     expect(result.current.editor.canUndo).toBe(false)
   })
 
+  it('не теряет правки и новый контур, появившиеся во время асинхронного импорта', async () => {
+    const repo = createRepo()
+    const saved = makeMap()
+    await repo.saveMap(saved)
+    const incoming = makeMap({ id: 'async-import' })
+    incoming.name = 'Импорт после записи'
+    const formatted = formatMapDocument(incoming)
+    expect(formatted.ok).toBe(true)
+    if (!formatted.ok) return
+
+    const originalImport = repo.importDocument.bind(repo)
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let markStarted!: () => void
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve
+    })
+    vi.spyOn(repo, 'importDocument').mockImplementation(async (document, options) => {
+      markStarted()
+      await gate
+      return originalImport(document, options)
+    })
+
+    const { result } = setup(repo)
+    await waitFor(() => expect(result.current.documents.loadingMaps).toBe(false))
+    act(() => {
+      result.current.documents.openStoredMap(saved)
+    })
+    await waitFor(() => expect(result.current.editor.map?.id).toBe(saved.id))
+    expect(result.current.documents.hasUnsavedChanges).toBe(false)
+
+    act(() => {
+      result.current.documents.importMapJson(formatted.json, formatted.fileName)
+    })
+    await started
+    expect(result.current.documents.busy).toBe(true)
+
+    act(() => {
+      result.current.editor.updateMapProperties({ name: 'Правка во время импорта' })
+      result.current.editor.startObstacleTool(true)
+      result.current.editor.addObstacleVertex({ x: 10, y: 10 })
+      result.current.editor.addObstacleVertex({ x: 20, y: 10 })
+    })
+    expect(result.current.editor.obstacleDraft?.vertices).toHaveLength(2)
+    release()
+
+    await waitFor(() =>
+      expect(result.current.documents.pendingReplacement).toMatchObject({
+        kind: 'open',
+        reason: 'imported',
+      }),
+    )
+    expect(result.current.editor.map?.id).toBe(saved.id)
+    expect(result.current.editor.map?.name).toBe('Правка во время импорта')
+    expect(result.current.editor.obstacleDraft?.vertices).toHaveLength(2)
+    expect(result.current.documents.notice?.tone).toBe('warning')
+    expect(await repo.getMap('async-import')).toMatchObject({ name: 'Импорт после записи' })
+
+    act(() => {
+      result.current.documents.cancelPendingReplacement()
+    })
+    expect(result.current.editor.map?.name).toBe('Правка во время импорта')
+    expect(result.current.editor.obstacleDraft?.vertices).toHaveLength(2)
+  })
+
+  it('защищает правки, появившиеся во время подтверждения конфликта импорта', async () => {
+    const repo = createRepo()
+    const saved = makeMap()
+    await repo.saveMap(saved)
+    const incoming = makeMap()
+    incoming.name = 'Импортированная'
+    const formatted = formatMapDocument(incoming)
+    expect(formatted.ok).toBe(true)
+    if (!formatted.ok) return
+
+    const { result } = setup(repo)
+    await waitFor(() => expect(result.current.documents.loadingMaps).toBe(false))
+    act(() => {
+      result.current.documents.openStoredMap(saved)
+    })
+    await waitFor(() => expect(result.current.editor.map?.id).toBe(saved.id))
+    act(() => {
+      result.current.documents.importMapJson(formatted.json, formatted.fileName)
+    })
+    await waitFor(() =>
+      expect(result.current.documents.pendingImport?.reason).toBe('exists'),
+    )
+
+    const originalImport = repo.importDocument.bind(repo)
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let markStarted!: () => void
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve
+    })
+    vi.spyOn(repo, 'importDocument').mockImplementation(async (document, options) => {
+      markStarted()
+      await gate
+      return originalImport(document, options)
+    })
+
+    let pendingResolve!: Promise<void>
+    act(() => {
+      pendingResolve = result.current.documents.resolveImportConflict('replace')
+    })
+    await started
+    act(() => {
+      result.current.editor.updateMapProperties({ name: 'Правка при замене' })
+      result.current.editor.startObstacleTool(true)
+      result.current.editor.addObstacleVertex({ x: 15, y: 15 })
+    })
+    release()
+    await act(async () => {
+      await pendingResolve
+    })
+
+    await waitFor(() =>
+      expect(result.current.documents.pendingReplacement).toMatchObject({
+        kind: 'open',
+        reason: 'imported',
+      }),
+    )
+    expect(result.current.editor.map?.name).toBe('Правка при замене')
+    expect(result.current.editor.obstacleDraft?.vertices).toHaveLength(1)
+    expect((await repo.getMap(saved.id))?.name).toBe('Импортированная')
+  })
+
+  it('считает незавершённый контур несохранённым и сохраняет его при записи', async () => {
+    const repo = createRepo()
+    const saved = makeMap()
+    await repo.saveMap(saved)
+    const { result } = setup(repo)
+    await waitFor(() => expect(result.current.documents.loadingMaps).toBe(false))
+    act(() => {
+      result.current.documents.openStoredMap(saved)
+    })
+    await waitFor(() => expect(result.current.editor.map?.id).toBe(saved.id))
+    expect(result.current.documents.hasUnsavedChanges).toBe(false)
+
+    act(() => {
+      result.current.editor.startObstacleTool(false)
+      result.current.editor.addObstacleVertex({ x: 10, y: 10 })
+      result.current.editor.addObstacleVertex({ x: 30, y: 10 })
+    })
+    expect(result.current.documents.hasUnfinishedDraft).toBe(true)
+    expect(result.current.documents.hasUnsavedChanges).toBe(true)
+
+    act(() => {
+      result.current.documents.createMap({ name: 'Другая', width: 50, height: 50 })
+    })
+    expect(result.current.documents.pendingReplacement?.kind).toBe('create')
+    act(() => {
+      result.current.documents.cancelPendingReplacement()
+    })
+    expect(result.current.editor.obstacleDraft?.vertices).toHaveLength(2)
+
+    await act(async () => {
+      await result.current.documents.saveCurrentMap()
+    })
+    await waitFor(() =>
+      expect(result.current.documents.notice?.message).toContain('сохранена'),
+    )
+    expect(result.current.documents.notice?.tone).toBe('warning')
+    expect(result.current.documents.notice?.message).toContain('контур')
+    expect(result.current.editor.obstacleDraft?.vertices).toHaveLength(2)
+    expect(result.current.documents.hasUnsavedChanges).toBe(true)
+
+    act(() => {
+      result.current.documents.openStoredMap(saved)
+    })
+    expect(result.current.documents.pendingReplacement?.kind).toBe('open')
+    act(() => {
+      result.current.documents.cancelPendingReplacement()
+    })
+    expect(result.current.editor.obstacleDraft?.vertices).toHaveLength(2)
+  })
+
   it('подтверждает конфликт импорта с актуальным expectedExisting', async () => {
     const repo = createRepo()
     const saved = makeMap()
@@ -212,5 +393,13 @@ describe('документы карты поверх Zustand и IndexedDB', () =
       x: 30,
       y: 30,
     })
+
+    act(() => {
+      result.current.documents.downloadCurrentMap()
+    })
+    expect(result.current.documents.notice?.tone).toBe('error')
+    expect(result.current.documents.notice?.message).toContain('невалидна')
+    expect(result.current.documents.notice?.details?.join(' ')).toContain('POINT_ON_WALL')
+    expect(result.current.documents.notice?.message).not.toContain('JSON карты скачан')
   })
 })

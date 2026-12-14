@@ -1,11 +1,12 @@
-import { useCallback, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createFileRoute } from '@tanstack/react-router'
-import { useMapEditor } from '@/features/map-editor'
+import { useMapEditor, visibleGridStepMeters } from '@/features/map-editor'
 import { MapDialogs } from '@/features/map-editor-ui/map-dialogs'
 import { MapEditorOverlay } from '@/features/map-editor-ui/map-editor-overlay'
 import { MapEditorPanel } from '@/features/map-editor-ui/map-editor-panel'
 import { useMapDocuments } from '@/features/map-editor-ui/use-map-documents'
 import { screenToWorld } from '@/renderer/camera'
+import type { CanvasToolHandlers } from '@/renderer/camera-controller'
 import { MapCanvas, type MapCanvasViewChange } from '@/renderer/map-canvas'
 import type { Vec2 } from '@/models/common'
 
@@ -14,10 +15,55 @@ export const Route = createFileRoute('/maps')({
 })
 
 export function MapsPage() {
-  const editor = useMapEditor()
+  const editor = useMapEditor({ attachKeyboard: false })
   const documents = useMapDocuments(editor)
   const [view, setView] = useState<MapCanvasViewChange | null>(null)
   const [cursorWorld, setCursorWorld] = useState<Vec2 | null>(null)
+  const [shiftHeld, setShiftHeld] = useState(false)
+  const modalOpen =
+    documents.pendingReplacement !== null || documents.pendingImport !== null
+  const lockedRef = useRef(false)
+  lockedRef.current = documents.busy || modalOpen
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Shift') setShiftHeld(true)
+      if (lockedRef.current) return
+      editor.handleKeyDown(event)
+    }
+    const handleKeyUp = (event: KeyboardEvent): void => {
+      if (event.key === 'Shift') setShiftHeld(false)
+    }
+    const handleBlur = (): void => {
+      setShiftHeld(false)
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    window.addEventListener('keyup', handleKeyUp)
+    window.addEventListener('blur', handleBlur)
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown)
+      window.removeEventListener('keyup', handleKeyUp)
+      window.removeEventListener('blur', handleBlur)
+    }
+  }, [editor])
+
+  const canvasToolHandlers = useMemo<CanvasToolHandlers>(
+    () => ({
+      onPointerDown: (event) => {
+        if (!lockedRef.current) editor.toolHandlers.onPointerDown?.(event)
+      },
+      onPointerMove: (event) => {
+        if (!lockedRef.current) editor.toolHandlers.onPointerMove?.(event)
+      },
+      onPointerUp: (event) => {
+        if (!lockedRef.current) editor.toolHandlers.onPointerUp?.(event)
+      },
+      onPointerCancel: (event) => {
+        if (!lockedRef.current) editor.toolHandlers.onPointerCancel?.(event)
+      },
+    }),
+    [editor],
+  )
 
   const handleViewChange = useCallback(
     (next: MapCanvasViewChange) => {
@@ -29,9 +75,10 @@ export function MapsPage() {
 
   const handlePointerMove = useCallback(
     (event: React.PointerEvent<HTMLDivElement>) => {
+      setShiftHeld(event.shiftKey)
       if (!view) return
       if (editor.mode !== 'create-obstacle' && editor.mode !== 'create-point') {
-        if (cursorWorld !== null) setCursorWorld(null)
+        setCursorWorld(null)
         return
       }
       const rect = event.currentTarget.getBoundingClientRect()
@@ -41,7 +88,7 @@ export function MapsPage() {
       }
       setCursorWorld(screenToWorld(screen, view.camera, view.viewport))
     },
-    [cursorWorld, editor, view],
+    [editor, view],
   )
 
   const handlePointerLeave = useCallback(() => {
@@ -49,15 +96,30 @@ export function MapsPage() {
   }, [])
 
   const map = editor.map
+  const boundsX = map?.bounds.x ?? 0
+  const boundsY = map?.bounds.y ?? 0
+  const zoom = view?.camera.zoom ?? editor.viewZoom
+  const visibleGridStep = visibleGridStepMeters(editor.gridStepMeters, zoom)
+  const canvasGrid = useMemo(
+    () =>
+      map
+        ? { stepMeters: visibleGridStep, origin: { x: boundsX, y: boundsY } }
+        : null,
+    [map, visibleGridStep, boundsX, boundsY],
+  )
   const statusText = view
     ? `Масштаб: ${view.camera.zoom.toFixed(2)} px/м · Центр: ${view.camera.center.x.toFixed(2)}, ${view.camera.center.y.toFixed(2)} м · Холст: ${Math.round(view.viewport.cssWidth)}×${Math.round(view.viewport.cssHeight)} CSS`
     : 'Камера: ожидание размеров холста…'
 
   return (
     <div className="flex h-[calc(100dvh-3.5625rem)] min-h-[32rem] w-full flex-col md:flex-row">
-      <MapEditorPanel editor={editor} documents={documents} />
+      <MapEditorPanel editor={editor} documents={documents} inactive={modalOpen} />
 
-      <main className="relative min-h-0 min-w-0 flex-1 overflow-hidden bg-[var(--canvas-background)]">
+      <main
+        inert={modalOpen || undefined}
+        aria-hidden={modalOpen || undefined}
+        className="relative min-h-0 min-w-0 flex-1 overflow-hidden bg-[var(--canvas-background)]"
+      >
         <div
           className="absolute inset-0"
           data-testid="map-work-area"
@@ -78,20 +140,30 @@ export function MapsPage() {
               ? String(editor.selection.vertexIndex)
               : ''
           }
+          data-grid-step={visibleGridStep}
+          data-grid-origin-x={boundsX}
+          data-grid-origin-y={boundsY}
           onContextMenu={(event) => event.preventDefault()}
           onPointerMove={handlePointerMove}
           onPointerLeave={handlePointerLeave}
         >
           <MapCanvas
             map={map}
+            grid={canvasGrid}
+            interactive={!modalOpen && !documents.busy}
             className="h-full w-full"
             ariaLabel="Рабочая область карты"
-            toolHandlers={editor.toolHandlers}
+            toolHandlers={canvasToolHandlers}
             onViewChange={handleViewChange}
           />
         </div>
 
-        <MapEditorOverlay editor={editor} view={view} cursorWorld={cursorWorld} />
+        <MapEditorOverlay
+          editor={editor}
+          view={view}
+          cursorWorld={cursorWorld}
+          shiftKey={shiftHeld}
+        />
 
         <div className="pointer-events-none absolute top-2 right-2 max-w-[min(28rem,calc(100%-1rem))] rounded-md border bg-card/90 px-2 py-1 text-[11px] text-muted-foreground shadow-sm backdrop-blur-sm">
           <p

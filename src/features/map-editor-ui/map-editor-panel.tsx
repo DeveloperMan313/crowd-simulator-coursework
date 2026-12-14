@@ -3,12 +3,25 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Separator } from '@/components/ui/separator'
 import { cn } from '@/lib/utils'
-import type { MapEditorController } from '@/features/map-editor'
+import { NameSchema } from '@/models/common'
+import { VirtualRoomSchema } from '@/models/map'
+import { visibleGridStepMeters, type MapEditorController } from '@/features/map-editor'
 import type { MapDocumentsController } from './use-map-documents'
 
 interface MapEditorPanelProps {
   editor: MapEditorController
   documents: MapDocumentsController
+  inactive?: boolean
+}
+
+interface PointFieldErrors {
+  name?: string
+  capacity?: string
+  throughput?: string
+}
+
+function formatGridMeters(value: number): string {
+  return Number.isInteger(value) ? String(value) : String(Number(value.toFixed(3)))
 }
 
 const inputClass =
@@ -54,7 +67,7 @@ function Field({
   )
 }
 
-export function MapEditorPanel({ editor, documents }: MapEditorPanelProps) {
+export function MapEditorPanel({ editor, documents, inactive = false }: MapEditorPanelProps) {
   const map = editor.map
   const selection = editor.selection
   const selectedPoint =
@@ -93,6 +106,7 @@ export function MapEditorPanel({ editor, documents }: MapEditorPanelProps) {
   const [obstacleEditName, setObstacleEditName] = useState('')
   const [vertexX, setVertexX] = useState('')
   const [vertexY, setVertexY] = useState('')
+  const [pointErrors, setPointErrors] = useState<PointFieldErrors>({})
 
   const mapId = map?.id ?? null
   const mapNameValue = map?.name ?? ''
@@ -114,6 +128,9 @@ export function MapEditorPanel({ editor, documents }: MapEditorPanelProps) {
   }, [editor.gridStepMeters])
 
   const pointId = selectedPoint?.id ?? null
+  useEffect(() => {
+    setPointErrors({})
+  }, [pointId])
   const pointNameValue = selectedPoint?.name ?? ''
   const pointCapacityValue = selectedPoint?.room.capacity ?? 0
   const pointThroughputValue = selectedPoint?.room.throughput ?? 0
@@ -149,6 +166,11 @@ export function MapEditorPanel({ editor, documents }: MapEditorPanelProps) {
     : storedMaps[0]?.id ?? ''
   const validation = editor.validation
   const diagnostics = validation?.diagnostics ?? []
+  const visibleGridStep = visibleGridStepMeters(
+    editor.gridStepMeters,
+    editor.viewZoom,
+  )
+  const gridMultiplier = visibleGridStep / editor.gridStepMeters
 
   const handleCreate = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault()
@@ -186,16 +208,51 @@ export function MapEditorPanel({ editor, documents }: MapEditorPanelProps) {
   const handlePointApply = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault()
     if (!selectedPoint) return
-    if (pointEditName !== selectedPoint.name) {
-      editor.updatePointName(selectedPoint.id, pointEditName)
-    }
+    const nameResult = NameSchema.safeParse(pointEditName)
     const capacity = parseNumberInput(pointCapacity)
     const throughput = parseNumberInput(pointThroughput)
+    const roomResult = VirtualRoomSchema.safeParse({ capacity, throughput })
+    const errors: PointFieldErrors = {}
+    if (!nameResult.success) {
+      errors.name = nameResult.error.issues[0]?.message ?? 'Некорректное имя точки'
+    }
+    if (!roomResult.success) {
+      for (const issue of roomResult.error.issues) {
+        const field = issue.path[0]
+        if (field === 'capacity') {
+          errors.capacity ??= issue.message
+        } else if (field === 'throughput') {
+          errors.throughput ??= issue.message
+        } else {
+          errors.capacity ??= issue.message
+        }
+      }
+    }
+    setPointErrors(errors)
+    if (Object.keys(errors).length > 0) {
+      // Сообщаем редактору о невалидном поле, чтобы причина осталась в общей
+      // диагностике, но не применяем частично валидные поля формы.
+      if (errors.name) {
+        editor.updatePointName(selectedPoint.id, pointEditName)
+      }
+      if (errors.capacity || errors.throughput) {
+        editor.updatePointRoom(selectedPoint.id, { capacity, throughput })
+      }
+      return
+    }
+
+    const parsedName = nameResult.success ? nameResult.data : pointEditName
+    if (parsedName !== selectedPoint.name) {
+      editor.updatePointName(selectedPoint.id, parsedName)
+    }
+    const parsedRoom = roomResult.success
+      ? roomResult.data
+      : { capacity, throughput }
     if (
-      capacity !== selectedPoint.room.capacity ||
-      throughput !== selectedPoint.room.throughput
+      parsedRoom.capacity !== selectedPoint.room.capacity ||
+      parsedRoom.throughput !== selectedPoint.room.throughput
     ) {
-      editor.updatePointRoom(selectedPoint.id, { capacity, throughput })
+      editor.updatePointRoom(selectedPoint.id, parsedRoom)
     }
   }
 
@@ -247,6 +304,8 @@ export function MapEditorPanel({ editor, documents }: MapEditorPanelProps) {
   return (
     <aside
       aria-label="Инструменты карты"
+      inert={inactive || undefined}
+      aria-hidden={inactive || undefined}
       className="flex max-h-[42vh] w-full shrink-0 flex-col overflow-y-auto border-b bg-card p-3 text-xs md:max-h-none md:h-full md:w-[21rem] md:min-w-[21rem] md:border-r md:border-b-0"
     >
       <div className="mb-3 flex items-center justify-between gap-2">
@@ -267,7 +326,10 @@ export function MapEditorPanel({ editor, documents }: MapEditorPanelProps) {
         </div>
       </div>
 
-      <div className="space-y-3">
+      <fieldset
+        disabled={documents.busy}
+        className="m-0 min-w-0 space-y-3 border-0 p-0"
+      >
         <PanelSection title="Документ карты">
           <div className="grid grid-cols-2 gap-1.5">
             <Button
@@ -288,7 +350,16 @@ export function MapEditorPanel({ editor, documents }: MapEditorPanelProps) {
               size="xs"
               variant="outline"
               onClick={() => documents.downloadCurrentMap()}
-              disabled={!map || documents.busy}
+              disabled={
+                !map ||
+                documents.busy ||
+                (validation ? !validation.valid : false)
+              }
+              title={
+                validation && !validation.valid
+                  ? 'Карта невалидна: исправьте ошибки проверки'
+                  : 'Скачать версионированный JSON карты'
+              }
             >
               Скачать JSON
             </Button>
@@ -319,6 +390,19 @@ export function MapEditorPanel({ editor, documents }: MapEditorPanelProps) {
               Обновить список
             </Button>
           </div>
+          {map && validation && !validation.valid && (
+            <p
+              data-testid="documents-block-reason"
+              role="alert"
+              className="rounded-md border border-destructive/40 bg-destructive/10 p-2 text-[11px] text-destructive"
+            >
+              Сохранение и скачивание JSON недоступны: {diagnostics[0]?.code ?? 'ошибка проверки'}
+              {diagnostics[0]?.message ? ` — ${diagnostics[0].message}` : ''}
+              {diagnostics.length > 1
+                ? ` (ещё ошибок: ${diagnostics.length - 1}, полный список в разделе «Диагностика»)`
+                : ''}
+            </p>
+          )}
 
           <div className="flex items-end gap-1.5">
             <Field label="Сохранённые карты" className="min-w-0 flex-1">
@@ -492,8 +576,19 @@ export function MapEditorPanel({ editor, documents }: MapEditorPanelProps) {
               />
             </Field>
           </div>
+          <p
+            data-testid="grid-info"
+            className="text-[11px] text-muted-foreground"
+          >
+            Сетка: линии через {formatGridMeters(visibleGridStep)} м
+            {gridMultiplier > 1.000001
+              ? ` (шаг ${formatGridMeters(editor.gridStepMeters)} м × ${formatGridMeters(gridMultiplier)})`
+              : ''}{' '}
+            от начала ({formatGridMeters(map?.bounds.x ?? 0)};{' '}
+            {formatGridMeters(map?.bounds.y ?? 0)}) м. Линии совпадают с узлами привязки.
+          </p>
           <p className="text-[11px] text-muted-foreground">
-            Shift временно отключает привязку, не меняя флажок. Сетка и длины — в метрах.
+            Shift временно отключает привязку, не меняя флажок. Длины — в метрах.
           </p>
         </PanelSection>
 
@@ -601,7 +696,7 @@ export function MapEditorPanel({ editor, documents }: MapEditorPanelProps) {
           )}
 
           {selectedPoint && (
-            <form className="space-y-1.5" onSubmit={handlePointApply}>
+            <form className="space-y-1.5" noValidate onSubmit={handlePointApply}>
               <div className="text-[11px] text-muted-foreground" data-testid="selection-info">
                 Точка «{selectedPoint.name}» · {selectedPoint.position.x.toFixed(2)};{' '}
                 {selectedPoint.position.y.toFixed(2)} м
@@ -609,35 +704,78 @@ export function MapEditorPanel({ editor, documents }: MapEditorPanelProps) {
               <Field label="Название">
                 <input
                   aria-label="Название выбранной точки"
+                  aria-invalid={pointErrors.name ? true : undefined}
                   className={inputClass}
                   value={pointEditName}
-                  onChange={(event) => setPointEditName(event.target.value)}
+                  onChange={(event) => {
+                    setPointEditName(event.target.value)
+                    if (pointErrors.name) {
+                      setPointErrors((previous) => ({ ...previous, name: undefined }))
+                    }
+                  }}
                 />
               </Field>
+              {pointErrors.name && (
+                <p
+                  role="alert"
+                  data-testid="point-name-error"
+                  className="text-[11px] text-destructive"
+                >
+                  {pointErrors.name}
+                </p>
+              )}
               <div className="grid grid-cols-2 gap-1.5">
                 <Field label="Вместимость, чел.">
                   <input
                     aria-label="Вместимость помещения"
+                    aria-invalid={pointErrors.capacity ? true : undefined}
                     className={inputClass}
                     type="number"
                     min="1"
                     step="1"
                     value={pointCapacity}
-                    onChange={(event) => setPointCapacity(event.target.value)}
+                    onChange={(event) => {
+                      setPointCapacity(event.target.value)
+                      if (pointErrors.capacity) {
+                        setPointErrors((previous) => ({
+                          ...previous,
+                          capacity: undefined,
+                        }))
+                      }
+                    }}
                   />
                 </Field>
                 <Field label="Пропускная, чел/с">
                   <input
                     aria-label="Пропускная способность помещения"
+                    aria-invalid={pointErrors.throughput ? true : undefined}
                     className={inputClass}
                     type="number"
                     min="0"
                     step="any"
                     value={pointThroughput}
-                    onChange={(event) => setPointThroughput(event.target.value)}
+                    onChange={(event) => {
+                      setPointThroughput(event.target.value)
+                      if (pointErrors.throughput) {
+                        setPointErrors((previous) => ({
+                          ...previous,
+                          throughput: undefined,
+                        }))
+                      }
+                    }}
                   />
                 </Field>
               </div>
+              {(pointErrors.capacity || pointErrors.throughput) && (
+                <div
+                  role="alert"
+                  data-testid="point-room-errors"
+                  className="space-y-0.5 text-[11px] text-destructive"
+                >
+                  {pointErrors.capacity && <p>{pointErrors.capacity}</p>}
+                  {pointErrors.throughput && <p>{pointErrors.throughput}</p>}
+                </div>
+              )}
               <div className="grid grid-cols-2 gap-1.5">
                 <Button type="submit" size="xs" variant="secondary">
                   Применить
@@ -846,9 +984,16 @@ export function MapEditorPanel({ editor, documents }: MapEditorPanelProps) {
                   ))}
                 </ul>
               )}
+            {documents.notice.details && documents.notice.details.length > 0 && (
+              <ul className="mt-1 list-disc space-y-0.5 pl-4">
+                {documents.notice.details.map((detail, index) => (
+                  <li key={`${index}-${detail}`}>{detail}</li>
+                ))}
+              </ul>
+            )}
           </div>
         )}
-      </div>
+      </fieldset>
 
       <Separator className="my-3" />
       <p className="text-[10px] leading-relaxed text-muted-foreground">
