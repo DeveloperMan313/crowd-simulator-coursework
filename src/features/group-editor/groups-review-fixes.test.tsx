@@ -273,6 +273,55 @@ describe('исправления ревью этапа 6 для /groups', () => 
   )
 
   it(
+    'не сбрасывает неприменённые поля участника при выборе другого участника без решения',
+    async () => {
+      const repo = new LocalRepository(getDatabase())
+      const stored = makeGroup({
+        id: 'group-members',
+        name: 'Участники',
+        memberIds: ['agent-a', 'agent-a2'],
+      })
+      await repo.saveGroup(stored)
+      render(<GroupsPage />)
+      fireEvent.click(
+        await screen.findByLabelText('Открыть группу Участники', {}, { timeout: 15_000 }),
+      )
+      fireEvent.click(screen.getByRole('button', { name: 'Изменить участника agent-a' }))
+      const originalA = (screen.getByLabelText('ФИО участника') as HTMLInputElement).value
+      fireEvent.change(screen.getByLabelText('ФИО участника'), {
+        target: { value: 'Новое ФИО agent-a' },
+      })
+      expect(screen.getByTestId('group-status')).toHaveTextContent('Не сохранено')
+
+      fireEvent.click(screen.getByRole('button', { name: 'Изменить участника agent-a2' }))
+      const dialog = await screen.findByTestId('member-switch-dialog', {}, { timeout: 15_000 })
+      expect(dialog).toHaveTextContent('agent-a')
+      expect(dialog).toHaveTextContent('agent-a2')
+      expect(screen.getByTestId('member-edit-id')).toHaveTextContent('agent-a')
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Остаться' }))
+      await waitUntil(() => expect(screen.queryByTestId('member-switch-dialog')).toBeNull())
+      expect(screen.getByTestId('member-edit-id')).toHaveTextContent('agent-a')
+      expect(screen.getByLabelText('ФИО участника')).toHaveValue('Новое ФИО agent-a')
+      expect(screen.getByTestId('group-status')).toHaveTextContent('Не сохранено')
+
+      fireEvent.click(screen.getByRole('button', { name: 'Изменить участника agent-a2' }))
+      const discardDialog = await screen.findByTestId('member-switch-dialog', {}, { timeout: 15_000 })
+      fireEvent.click(
+        within(discardDialog).getByRole('button', { name: 'Перейти без сохранения' }),
+      )
+      await waitUntil(() => expect(screen.queryByTestId('member-switch-dialog')).toBeNull())
+      expect(screen.getByTestId('member-edit-id')).toHaveTextContent('agent-a2')
+      expect(screen.getByLabelText('ФИО участника')).toHaveValue('Иванов Иван Иванович 2')
+      expect(screen.getByTestId('group-status')).toHaveTextContent('Сохранено')
+
+      fireEvent.click(screen.getByRole('button', { name: 'Изменить участника agent-a' }))
+      expect(screen.getByLabelText('ФИО участника')).toHaveValue(originalA)
+      expect((await repo.getGroup('group-members'))?.members).toEqual(stored.members)
+    },
+    REVIEW_TEST_TIMEOUT_MS,
+  )
+
+  it(
     'перехватывает SPA-уход с /groups и сохраняет или отбрасывает черновик по явному решению',
     async () => {
       const repo = new LocalRepository(getDatabase())

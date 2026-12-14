@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
 import { Button } from '@/components/ui/button'
 import type { FormatIssue } from '@/models/documents'
 import type { Agent } from '@/models/group'
+import { GroupModal } from './group-modal'
 import { useEditorStore } from '@/state/editorStore'
 import {
   GENERATED_ACCELERATION_MPS2,
@@ -222,6 +223,7 @@ export function GroupWorkspace({
   const [memberSearch, setMemberSearch] = useState('')
   const [page, setPage] = useState(0)
   const [editingMemberId, setEditingMemberId] = useState<string | null>(null)
+  const [pendingMemberSwitchId, setPendingMemberSwitchId] = useState<string | null>(null)
   const [memberEditValues, setMemberEditValues] = useState<MemberFormValues | null>(null)
   const [memberEditErrors, setMemberEditErrors] = useState<
     Partial<Record<MemberField, string>>
@@ -231,6 +233,10 @@ export function GroupWorkspace({
   const editingMember =
     draft && editingMemberId
       ? draft.members.find((member) => member.id === editingMemberId) ?? null
+      : null
+  const pendingMemberSwitchTarget =
+    draft && pendingMemberSwitchId
+      ? draft.members.find((member) => member.id === pendingMemberSwitchId) ?? null
       : null
   const editingMemberKey = editingMember
     ? [
@@ -260,6 +266,7 @@ export function GroupWorkspace({
     setMemberSearch('')
     setPage(0)
     setEditingMemberId(null)
+    setPendingMemberSwitchId(null)
     setMemberEditValues(null)
     setMemberEditErrors({})
     setAddFullName(DEFAULT_ADD_VALUES.fullName)
@@ -285,6 +292,7 @@ export function GroupWorkspace({
     setAddErrors({})
     setGenerationError(null)
     setMemberFeedback(null)
+    setPendingMemberSwitchId(null)
     if (editingMemberId) {
       const currentMember =
         current?.members.find((member) => member.id === editingMemberId) ?? null
@@ -327,10 +335,26 @@ export function GroupWorkspace({
   const hasUnappliedChanges =
     draft !== null && (hasGroupNameChanges || hasAddChanges || hasMemberEditChanges)
 
-  const handleStartEdit = (member: Agent): void => {
+  const openMemberEditor = (member: Agent): void => {
+    setPendingMemberSwitchId(null)
     setEditingMemberId(member.id)
     setMemberEditValues(memberToFormValues(member))
     setMemberEditErrors({})
+  }
+
+  const handleStartEdit = (member: Agent): void => {
+    if (editingMember && member.id === editingMember.id) return
+    if (editingMember && hasMemberEditChanges) {
+      setPendingMemberSwitchId(member.id)
+      return
+    }
+    openMemberEditor(member)
+  }
+
+  const handleConfirmMemberSwitch = (): void => {
+    const target = pendingMemberSwitchTarget
+    setPendingMemberSwitchId(null)
+    if (target) openMemberEditor(target)
   }
 
   const handleMemberFieldChange = (field: MemberField, value: string): void => {
@@ -558,7 +582,7 @@ export function GroupWorkspace({
     return { ok: true }
   }
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const binding: GroupInputBinding = {
       hasUnappliedChanges,
       getSnapshot: () =>
@@ -604,13 +628,14 @@ export function GroupWorkspace({
   }
 
   return (
-    <div
-      data-testid="group-workspace"
-      data-group-id={draft.id}
-      data-members={draft.members.length}
-      data-unapplied={hasUnappliedChanges ? 'true' : 'false'}
-      className="mx-auto flex w-full max-w-5xl flex-col gap-3"
-    >
+    <>
+      <div
+        data-testid="group-workspace"
+        data-group-id={draft.id}
+        data-members={draft.members.length}
+        data-unapplied={hasUnappliedChanges ? 'true' : 'false'}
+        className="mx-auto flex w-full max-w-5xl flex-col gap-3"
+      >
       <section className="space-y-2 rounded-lg border bg-card p-3">
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div className="min-w-0">
@@ -969,6 +994,41 @@ export function GroupWorkspace({
           </div>
         )}
       </section>
-    </div>
+      </div>
+
+      {pendingMemberSwitchTarget && editingMember && (
+        <GroupModal
+          open
+          onClose={() => setPendingMemberSwitchId(null)}
+          testId="member-switch-dialog"
+          title="Не применены изменения участника"
+          description={
+            <>
+              В форме участника {editingMember.id} есть неприменённые изменения.
+              Перейти к участнику {pendingMemberSwitchTarget.id} без сохранения этих полей?
+            </>
+          }
+        >
+          <div className="flex flex-wrap justify-end gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => setPendingMemberSwitchId(null)}
+            >
+              Остаться
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="destructive"
+              onClick={handleConfirmMemberSwitch}
+            >
+              Перейти без сохранения
+            </Button>
+          </div>
+        </GroupModal>
+      )}
+    </>
   )
 }
