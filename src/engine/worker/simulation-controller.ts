@@ -18,11 +18,21 @@ import type {
 import type { AnalyticsEntity } from '@/models/analytics'
 import type { ExperimentPeriod } from '@/models/schedule'
 import {
+  FlowFieldViewCache,
+  sharedFlowFieldViewCache,
+} from '@/engine/flow-field-view/store'
+import type {
+  FlowFieldViewField,
+  FlowFieldViewSnapshot,
+} from '@/engine/flow-field-view/types'
+import {
   SIMULATION_PROTOCOL_VERSION,
   isWorkerToControllerMessage,
   type AnalyticsReportMessage,
   type CommandResultMessage,
   type ControllerToWorkerMessage,
+  type FlowFieldMessage,
+  type FlowFieldsMessage,
   type LaunchRejectedMessage,
   type PreparedMessage,
   type PreparationProgressMessage,
@@ -46,6 +56,7 @@ export interface SimulationWorkerLike {
 export interface SimulationControllerOptions {
   readonly createWorker?: () => SimulationWorkerLike
   readonly worker?: SimulationWorkerLike
+  readonly flowFieldCache?: FlowFieldViewCache
 }
 
 export function createSimulationWorker(): SimulationWorkerLike {
@@ -113,6 +124,20 @@ export type SimulationRecordingExportResult =
       readonly message?: string
     }
 
+export type FlowFieldViewRequestResult =
+  | {
+      readonly ok: true
+      readonly status: SimulationRunStatus
+      readonly field: FlowFieldViewField
+    }
+  | {
+      readonly ok: false
+      readonly command: 'requestFlowField'
+      readonly status: SimulationRunStatus
+      readonly code?: string
+      readonly message?: string
+    }
+
 export interface SimulationControllerState {
   readonly status: SimulationRunStatus
   readonly runId: string | null
@@ -130,6 +155,7 @@ export interface SimulationControllerState {
   readonly analytics: SimulationAnalyticsView | null
   readonly analyticsReport: SimulationAnalyticsReportView | null
   readonly recordingIntervalSeconds: number | null
+  readonly flowFields: FlowFieldViewSnapshot | null
 }
 
 export type SimulationControllerEvent =
@@ -150,6 +176,8 @@ export type SimulationControllerEvent =
       readonly type: 'recordingExport'
       readonly message: RecordingExportMessage
     }
+  | { readonly type: 'flowFields'; readonly message: FlowFieldsMessage }
+  | { readonly type: 'flowField'; readonly message: FlowFieldMessage }
   | {
       readonly type: 'commandResult'
       readonly result: SimulationCommandResult
@@ -188,6 +216,11 @@ interface PendingRecordingExport {
   resolve(result: SimulationRecordingExportResult): void
 }
 
+interface PendingFlowFieldRequest {
+  readonly runId: string
+  resolve(result: FlowFieldViewRequestResult): void
+}
+
 interface PendingLaunch {
   readonly requestId: string
   readonly runId: string
@@ -223,6 +256,7 @@ const INITIAL_STATE: SimulationControllerState = Object.freeze({
   analytics: null,
   analyticsReport: null,
   recordingIntervalSeconds: null,
+  flowFields: null,
 })
 
 /**
@@ -233,6 +267,7 @@ const INITIAL_STATE: SimulationControllerState = Object.freeze({
 export class SimulationController {
   private readonly worker: SimulationWorkerLike
   private readonly ownsWorker: boolean
+  private readonly flowFieldCache: FlowFieldViewCache
   private state: SimulationControllerState = INITIAL_STATE
   private readonly listeners = new Set<
     (event: SimulationControllerEvent) => void
@@ -246,6 +281,10 @@ export class SimulationController {
     string,
     PendingRecordingExport
   >()
+  private readonly pendingFlowFieldRequests = new Map<
+    string,
+    PendingFlowFieldRequest
+  >()
   private pendingLaunch: PendingLaunch | null = null
   private runCounter = 0
   private requestCounter = 0
@@ -253,6 +292,7 @@ export class SimulationController {
   private disposed = false
 
   constructor(options: SimulationControllerOptions = {}) {
+    this.flowFieldCache = options.flowFieldCache ?? sharedFlowFieldViewCache
     if (options.worker) {
       this.worker = options.worker
       this.ownsWorker = false
@@ -308,6 +348,46 @@ export class SimulationController {
     }
   }
 
+  getFlowFieldCache(): FlowFieldViewCache {
+    return this.flowFieldCache
+  }
+
+  /** Запрашивает у Worker направления выбранного рассчитанного поля. */
+  requestFlowField(goalPointId: string): Promise<FlowFieldViewRequestResult> {
+    const runId = this.state.runId
+    if (this.disposed || !runId) {
+      return Promise.resolve({
+        ok: false,
+        command: 'requestFlowField',
+        status: this.disposed ? 'failed' : this.state.status,
+        code: this.disposed ? 'DISPOSED' : 'NO_RUN',
+        message: 'Нет активного запуска',
+      })
+    }
+    const requestId = `cmd-${++this.requestCounter}`
+    return new Promise<FlowFieldViewRequestResult>((resolve) => {
+      this.pendingFlowFieldRequests.set(requestId, { runId, resolve })
+      try {
+        this.post({
+          protocolVersion: SIMULATION_PROTOCOL_VERSION,
+          kind: 'requestFlowField',
+          runId,
+          requestId,
+          goalPointId,
+        })
+      } catch (error) {
+        this.pendingFlowFieldRequests.delete(requestId)
+        resolve({
+          ok: false,
+          command: 'requestFlowField',
+          status: this.state.status,
+          code: 'WORKER_ERROR',
+          message: error instanceof Error ? error.message : String(error),
+        })
+      }
+    })
+  }
+
   subscribe(listener: (event: SimulationControllerEvent) => void): () => void {
     this.listeners.add(listener)
     return () => {
@@ -343,6 +423,7 @@ export class SimulationController {
     }
 
     this.cancelPendingWork('SUPERSEDED', 'Запущен новый эксперимент')
+    this.flowFieldCache.clear()
     const runId = `run-${++this.runCounter}`
     const requestId = `cmd-${++this.requestCounter}`
     this.lastSnapshotSequence = 0
@@ -607,6 +688,12 @@ export class SimulationController {
       case 'recordingExport':
         this.handleRecordingExport(raw)
         return
+      case 'flowFields':
+        this.handleFlowFields(raw)
+        return
+      case 'flowField':
+        this.handleFlowField(raw)
+        return
       case 'commandResult':
         this.handleCommandResult(raw)
         return
@@ -792,6 +879,54 @@ export class SimulationController {
     }
   }
 
+  private handleFlowFields(message: FlowFieldsMessage): void {
+    if (message.runId !== this.state.runId) return
+    if (message.snapshot.runId !== message.runId) return
+    if (!this.flowFieldCache.storeSnapshot(message.snapshot)) return
+    this.state = {
+      ...this.state,
+      flowFields: this.flowFieldCache.current,
+    }
+    this.emit({ type: 'flowFields', message })
+  }
+
+  private handleFlowField(message: FlowFieldMessage): void {
+    if (message.runId !== this.state.runId) return
+    const pending = message.requestId
+      ? this.pendingFlowFieldRequests.get(message.requestId)
+      : undefined
+    let updated = false
+    if (message.field.directionsStatus === 'included') {
+      updated = this.flowFieldCache.updateFieldView(
+        message.runId,
+        message.field,
+      )
+    }
+    if (updated) {
+      this.state = {
+        ...this.state,
+        flowFields: this.flowFieldCache.current ?? this.state.flowFields,
+      }
+    }
+    this.emit({ type: 'flowField', message })
+    if (message.requestId && pending) {
+      this.pendingFlowFieldRequests.delete(message.requestId)
+      pending.resolve({
+        ok: true,
+        status: this.state.status,
+        field: message.field,
+      })
+      this.emit({
+        type: 'commandResult',
+        result: {
+          ok: true,
+          command: 'requestFlowField',
+          status: this.state.status,
+        },
+      })
+    }
+  }
+
   private handleRecordingExport(message: RecordingExportMessage): void {
     if (message.runId !== this.state.runId) return
     const pending = message.requestId
@@ -853,7 +988,37 @@ export class SimulationController {
         return
       }
     }
+    if (
+      message.command === 'cancelPreparation' &&
+      message.ok &&
+      message.status === 'cancelled'
+    ) {
+      this.flowFieldCache.clear()
+      if (this.state.flowFields !== null) {
+        this.state = { ...this.state, flowFields: null }
+      }
+    }
     if (message.requestId) {
+      const flowPending = this.pendingFlowFieldRequests.get(message.requestId)
+      if (flowPending) {
+        if (!message.ok) {
+          this.pendingFlowFieldRequests.delete(message.requestId)
+          flowPending.resolve({
+            ok: false,
+            command: 'requestFlowField',
+            status: message.status,
+            ...(message.code !== undefined ? { code: message.code } : {}),
+            ...(message.message !== undefined
+              ? { message: message.message }
+              : {}),
+          })
+          this.emit({
+            type: 'commandResult',
+            result: this.toPublicResult(message),
+          })
+        }
+        return
+      }
       const recordingPending = this.pendingRecordingExports.get(
         message.requestId,
       )
@@ -978,6 +1143,17 @@ export class SimulationController {
       })
     }
     if (message.requestId) {
+      const flowPending = this.pendingFlowFieldRequests.get(message.requestId)
+      if (flowPending) {
+        this.pendingFlowFieldRequests.delete(message.requestId)
+        flowPending.resolve({
+          ok: false,
+          command: 'requestFlowField',
+          status: message.status,
+          code: message.code,
+          message: message.message,
+        })
+      }
       const exportPending = this.pendingRecordingExports.get(
         message.requestId,
       )
@@ -1079,6 +1255,16 @@ export class SimulationController {
       pending.resolve({
         ok: false,
         command: 'exportRecording',
+        status: this.state.status,
+        code,
+        message,
+      })
+    }
+    for (const [requestId, pending] of this.pendingFlowFieldRequests) {
+      this.pendingFlowFieldRequests.delete(requestId)
+      pending.resolve({
+        ok: false,
+        command: 'requestFlowField',
         status: this.state.status,
         code,
         message,

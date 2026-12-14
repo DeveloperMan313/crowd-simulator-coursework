@@ -17,6 +17,10 @@ import type {
 } from '@/engine/analytics'
 import type { AnalyticsEntity } from '@/models/analytics'
 import type { ExperimentPeriod } from '@/models/schedule'
+import type {
+  FlowFieldViewField,
+  FlowFieldViewSnapshot,
+} from '@/engine/flow-field-view/types'
 
 export const SIMULATION_PROTOCOL_VERSION = 1 as const
 
@@ -87,6 +91,11 @@ export interface ExportRecordingMessage extends CommandEnvelope {
   readonly kind: 'exportRecording'
 }
 
+export interface RequestFlowFieldMessage extends CommandEnvelope {
+  readonly kind: 'requestFlowField'
+  readonly goalPointId: string
+}
+
 export interface AckSnapshotMessage extends ProtocolEnvelope {
   readonly kind: 'ackSnapshot'
   readonly runId: string
@@ -107,6 +116,7 @@ export type SimulationCommandKind =
   | 'requestAnalytics'
   | 'requestAnalyticsReport'
   | 'exportRecording'
+  | 'requestFlowField'
 
 export type ControllerToWorkerMessage =
   | LaunchMessage
@@ -122,6 +132,7 @@ export type ControllerToWorkerMessage =
   | RequestAnalyticsMessage
   | RequestAnalyticsReportMessage
   | ExportRecordingMessage
+  | RequestFlowFieldMessage
   | AckSnapshotMessage
 
 export interface LaunchRejectedMessage extends ProtocolEnvelope {
@@ -232,6 +243,19 @@ export interface RecordingExportMessage extends ProtocolEnvelope {
   readonly intervalSeconds: number
 }
 
+export interface FlowFieldsMessage extends ProtocolEnvelope {
+  readonly kind: 'flowFields'
+  readonly runId: string
+  readonly snapshot: FlowFieldViewSnapshot
+}
+
+export interface FlowFieldMessage extends ProtocolEnvelope {
+  readonly kind: 'flowField'
+  readonly runId: string
+  readonly requestId?: string
+  readonly field: FlowFieldViewField
+}
+
 export type WorkerToControllerMessage =
   | LaunchRejectedMessage
   | PreparationProgressMessage
@@ -242,6 +266,8 @@ export type WorkerToControllerMessage =
   | ZoneAnalyticsMessage
   | AnalyticsReportMessage
   | RecordingExportMessage
+  | FlowFieldsMessage
+  | FlowFieldMessage
 
 export function isWorkerToControllerMessage(
   value: unknown,
@@ -270,4 +296,10 @@ export function isRecordingExportMessage(
   message: WorkerToControllerMessage,
 ): message is RecordingExportMessage {
   return message.kind === 'recordingExport'
+}
+
+export function isFlowFieldsMessage(
+  message: WorkerToControllerMessage,
+): message is FlowFieldsMessage {
+  return message.kind === 'flowFields'
 }

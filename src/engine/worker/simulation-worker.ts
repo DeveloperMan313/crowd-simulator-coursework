@@ -14,6 +14,7 @@ import {
   type SimulationSpeed,
   type SimulationStepHooks,
 } from '@/engine/core'
+import { DEFAULT_FLOW_FIELD_VIEW_BUDGET_BYTES } from '@/engine/flow-field-view/types'
 import {
   createAnalyticsDocument,
   serializeExchangeDocument,
@@ -23,6 +24,8 @@ import {
   type AnalyticsReportMessage,
   type CommandResultMessage,
   type ControllerToWorkerMessage,
+  type FlowFieldMessage,
+  type FlowFieldsMessage,
   type PreparedMessage,
   type PreparationProgressMessage,
   type RecordingExportMessage,
@@ -50,6 +53,8 @@ export interface SimulationWorkerRuntimeOptions {
   readonly sliceBudgetMs?: number
   /** Верхняя граница шагов подготовки за одну порцию. */
   readonly maxPreparationStepsPerSlice?: number
+  /** Бюджет памяти для направлений всех полей в первичном снимке. */
+  readonly flowFieldSnapshotBudgetBytes?: number
   readonly timer?: Partial<SimulationWorkerTimer>
 }
 
@@ -142,6 +147,7 @@ export class SimulationWorkerRuntime {
   private readonly maxStepsPerSlice: number
   private readonly sliceBudgetMs: number
   private readonly maxPreparationStepsPerSlice: number
+  private readonly flowFieldSnapshotBudgetBytes: number
 
   private run: ActiveRun | null = null
   private timerHandle: ReturnType<typeof setTimeout> | null = null
@@ -186,6 +192,11 @@ export class SimulationWorkerRuntime {
           DEFAULT_MAX_PREPARATION_STEPS_PER_SLICE,
       ),
     )
+    const budget = options.flowFieldSnapshotBudgetBytes
+    this.flowFieldSnapshotBudgetBytes =
+      budget !== undefined && Number.isFinite(budget) && budget >= 0
+        ? Math.floor(budget)
+        : DEFAULT_FLOW_FIELD_VIEW_BUDGET_BYTES
   }
 
   get currentStatus(): SimulationRunStatus {
@@ -275,6 +286,11 @@ export class SimulationWorkerRuntime {
       case 'exportRecording':
         this.handleExportRecording(
           raw as ControllerToWorkerMessage & { kind: 'exportRecording' },
+        )
+        return
+      case 'requestFlowField':
+        this.handleRequestFlowField(
+          raw as ControllerToWorkerMessage & { kind: 'requestFlowField' },
         )
         return
       case 'ackSnapshot':
@@ -470,6 +486,7 @@ export class SimulationWorkerRuntime {
       this.emit(preparedMessage)
       this.requestSnapshot(run, true)
       if (emitAnalytics) this.emitZoneAnalytics(run)
+      this.emitFlowFieldSnapshot(run)
       if (run.status === 'completed') {
         this.startRecordingFinalization(run)
       }
@@ -1075,6 +1092,119 @@ export class SimulationWorkerRuntime {
       json,
     }
     this.emit(reportMessage)
+  }
+
+  private emitFlowFieldSnapshot(run: ActiveRun): void {
+    if (!this.isCurrent(run)) return
+    try {
+      const snapshot = run.simulation.createFlowFieldViewSnapshot(
+        run.runId,
+        this.flowFieldSnapshotBudgetBytes,
+      )
+      const transferables: Transferable[] = []
+      for (const field of snapshot.fields) {
+        if (field.directions instanceof Uint8Array) {
+          transferables.push(field.directions.buffer as ArrayBuffer)
+        }
+      }
+      const message: FlowFieldsMessage = {
+        protocolVersion: SIMULATION_PROTOCOL_VERSION,
+        kind: 'flowFields',
+        runId: run.runId,
+        snapshot,
+      }
+      this.emit(message, transferables)
+    } catch {
+      // Снимок полей не должен мешать основному расчёту.
+    }
+  }
+
+  private handleRequestFlowField(message: {
+    readonly runId?: unknown
+    readonly requestId?: unknown
+    readonly goalPointId?: unknown
+  }): void {
+    const requestId =
+      typeof message.requestId === 'string' ? message.requestId : undefined
+    const run = this.resolveRunForCommand(
+      message.runId,
+      requestId,
+      'requestFlowField',
+    )
+    if (!run) return
+    if (!this.isSnapshotStatus(run.status)) {
+      this.emitCommandResult(
+        run.runId,
+        requestId,
+        'requestFlowField',
+        false,
+        run.status,
+        'NOT_READY',
+        'Поля направлений доступны после подготовки расчёта',
+      )
+      return
+    }
+    if (
+      typeof message.goalPointId !== 'string' ||
+      message.goalPointId.length === 0
+    ) {
+      this.emitCommandResult(
+        run.runId,
+        requestId,
+        'requestFlowField',
+        false,
+        run.status,
+        'INVALID_MESSAGE',
+        'goalPointId должен быть непустой строкой',
+      )
+      return
+    }
+    let field: ReturnType<SimulationRun['getFlowFieldViewField']>
+    try {
+      field = run.simulation.getFlowFieldViewField(message.goalPointId)
+    } catch (error) {
+      this.emitCommandResult(
+        run.runId,
+        requestId,
+        'requestFlowField',
+        false,
+        run.status,
+        'FLOW_FIELD_FAILED',
+        errorMessage(error),
+      )
+      return
+    }
+    if (!field) {
+      this.emitCommandResult(
+        run.runId,
+        requestId,
+        'requestFlowField',
+        false,
+        run.status,
+        'FLOW_FIELD_NOT_FOUND',
+        `Поле для точки «${message.goalPointId}» не рассчитывалось`,
+      )
+      return
+    }
+    this.emitCommandResult(
+      run.runId,
+      requestId,
+      'requestFlowField',
+      true,
+      run.status,
+    )
+    const transferables: Transferable[] = []
+    if (field.directions instanceof Uint8Array) {
+      transferables.push(field.directions.buffer as ArrayBuffer)
+    }
+    const response: FlowFieldMessage = {
+      protocolVersion: SIMULATION_PROTOCOL_VERSION,
+      kind: 'flowField',
+      runId: run.runId,
+      ...(requestId !== undefined ? { requestId } : {}),
+      field,
+    }
+    this.emit(response, transferables)
   }
 
   private handleExportRecording(message: {
