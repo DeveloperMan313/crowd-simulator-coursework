@@ -730,6 +730,38 @@ describe('IndexedDB через Dexie', () => {
     expect(groupFiles.map((file) => file.id).sort()).toEqual(['grp-Ю', 'grp-Я'].sort())
   })
 
+  it('однозначно кодирует непарные суррогаты в именах файлов без коллизий', async () => {
+    const { repo } = newRepository()
+    const ids = ['grp-\ud800', 'grp-\ud801', 'grp-\ufffd', 'grp-~uD800']
+    for (const [index, id] of ids.entries()) {
+      await repo.saveGroup(makeGroup({ id, memberIds: [`agent-${index}`] }))
+    }
+    await repo.saveMap(makeMap())
+    await repo.saveSchedule(
+      makeSchedule({
+        groupId: ids[0]!,
+        count: 1,
+        extraBindings: ids.slice(1).map((id) => ({
+          groupId: id,
+          startPointId: START_POINT_ID,
+          count: 1,
+        })),
+        records: [makeRecord({ id: 'record-1', groupId: ids[0]! })],
+      }),
+    )
+
+    const files = await repo.exportScheduleSet(SCHEDULE_ID)
+    const groupFiles = files.filter((file) => file.kind === 'group')
+    expect(groupFiles.map((file) => file.id)).toEqual(ids)
+    expect(groupFiles.map((file) => file.fileName)).toEqual([
+      'group-grp-~uD800.json',
+      'group-grp-~uD801.json',
+      'group-grp-~EF~BF~BD.json',
+      'group-grp-~7EuD800.json',
+    ])
+    expect(new Set(groupFiles.map((file) => file.fileName)).size).toBe(ids.length)
+  })
+
   it('валидирует чтение из IndexedDB и сообщает о повреждённых записях', async () => {
     const { db, repo } = newRepository()
     const valid = makeMap({ id: 'map-valid' })

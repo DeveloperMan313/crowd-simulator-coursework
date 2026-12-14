@@ -122,16 +122,64 @@ export interface ExportFile {
   json: string
 }
 
+function encodeLoneSurrogate(codeUnit: number): string {
+  return `~u${codeUnit.toString(16).toUpperCase().padStart(4, '0')}`
+}
+
+function encodeUtf8CodePoint(codePoint: number): string {
+  const bytes: number[] = []
+  if (codePoint <= 0x7f) {
+    bytes.push(codePoint)
+  } else if (codePoint <= 0x7ff) {
+    bytes.push(0xc0 | (codePoint >> 6), 0x80 | (codePoint & 0x3f))
+  } else if (codePoint <= 0xffff) {
+    bytes.push(
+      0xe0 | (codePoint >> 12),
+      0x80 | ((codePoint >> 6) & 0x3f),
+      0x80 | (codePoint & 0x3f),
+    )
+  } else {
+    bytes.push(
+      0xf0 | (codePoint >> 18),
+      0x80 | ((codePoint >> 12) & 0x3f),
+      0x80 | ((codePoint >> 6) & 0x3f),
+      0x80 | (codePoint & 0x3f),
+    )
+  }
+  return bytes
+    .map((byte) => `~${byte.toString(16).toUpperCase().padStart(2, '0')}`)
+    .join('')
+}
+
 function encodeFileNamePart(value: string): string {
-  const bytes = new TextEncoder().encode(value)
   let result = ''
-  for (const byte of bytes) {
-    const char = String.fromCharCode(byte)
-    if (/[A-Za-z0-9_-]/.test(char)) {
-      result += char
-    } else {
-      result += `~${byte.toString(16).toUpperCase().padStart(2, '0')}`
+  for (let index = 0; index < value.length; index += 1) {
+    const codeUnit = value.charCodeAt(index)
+    if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) {
+      const next = index + 1 < value.length ? value.charCodeAt(index + 1) : 0
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        const codePoint = 0x10000 + ((codeUnit - 0xd800) << 10) + (next - 0xdc00)
+        result += encodeUtf8CodePoint(codePoint)
+        index += 1
+      } else {
+        result += encodeLoneSurrogate(codeUnit)
+      }
+      continue
     }
+    if (codeUnit >= 0xdc00 && codeUnit <= 0xdfff) {
+      result += encodeLoneSurrogate(codeUnit)
+      continue
+    }
+    if (codeUnit < 0x80) {
+      const char = String.fromCharCode(codeUnit)
+      if (/[A-Za-z0-9_-]/.test(char)) {
+        result += char
+      } else {
+        result += `~${codeUnit.toString(16).toUpperCase().padStart(2, '0')}`
+      }
+      continue
+    }
+    result += encodeUtf8CodePoint(codeUnit)
   }
   return result
 }
