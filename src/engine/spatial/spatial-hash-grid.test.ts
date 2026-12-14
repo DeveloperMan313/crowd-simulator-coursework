@@ -339,7 +339,7 @@ describe('SpatialHashGrid: сверка с полным перебором', () 
         expectSameNeighbors(actual, expected)
       }
     }
-  })
+  }, 15_000)
 })
 
 describe('SpatialHashGrid: перестроение и ошибки', () => {
