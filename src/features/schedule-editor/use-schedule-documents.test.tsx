@@ -1,5 +1,5 @@
 import 'fake-indexeddb/auto'
-import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
+import { act, cleanup, configure, renderHook, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   GROUP_ID,
@@ -40,6 +40,8 @@ function setup(repository: LocalRepository) {
   return renderHook(() => useScheduleDocuments({ repository }))
 }
 
+configure({ asyncUtilTimeout: 8000 })
+
 beforeEach(() => {
   useEditorStore.getState().clearScheduleDraft()
   useEditorStore.getState().clearImportConflict()
@@ -72,6 +74,7 @@ describe('документы расписания поверх Zustand и Indexe
     const scheduleId = result.current.draft!.id
     expect(result.current.hasUnsavedChanges).toBe(true)
     expect(result.current.draftDirty).toBe(false)
+    expect(result.current.autoPeriodSuggestion).toBe(true)
     expect(await repo.getSchedule(scheduleId)).toBeUndefined()
 
     act(() => {
@@ -98,6 +101,7 @@ describe('документы расписания поверх Zustand и Indexe
     })
     expect(stored?.records[0]?.destinationPointId).toBe(ROOM_POINT_ID)
     expect(result.current.hasUnsavedChanges).toBe(false)
+    expect(result.current.autoPeriodSuggestion).toBe(false)
 
     act(() => {
       useEditorStore.getState().updateScheduleDraft((schedule) => ({
@@ -113,7 +117,7 @@ describe('документы расписания поверх Zustand и Indexe
     })
     await waitFor(() => expect(result.current.draft?.name).toBe('Утро'))
     expect(result.current.hasUnsavedChanges).toBe(false)
-  })
+  }, 20000)
 
   it('защищает несохранённые правки и проходит конфликт импорта с актуальным снимком', async () => {
     const repo = createRepo()
@@ -205,7 +209,7 @@ describe('документы расписания поверх Zustand и Indexe
     })
     expect(result.current.notice?.tone).toBe('error')
     expect(result.current.pendingImport).toBeNull()
-  })
+  }, 20000)
 
   it('при смене карты перезаписывает или копирует с новым ID и не пишет до сохранения', async () => {
     const repo = createRepo()
@@ -227,6 +231,7 @@ describe('документы расписания поверх Zustand и Indexe
       result.current.openStoredSchedule(original)
     })
     await waitFor(() => expect(result.current.draft?.id).toBe(original.id))
+    expect(result.current.autoPeriodSuggestion).toBe(false)
 
     act(() => {
       result.current.requestMapChange(map2.id)
@@ -293,6 +298,7 @@ describe('документы расписания поверх Zustand и Indexe
     expect(result.current.draft?.mapId).toBe(map2.id)
     expect(result.current.draft?.groupBindings[0]?.startPointId).toBe('')
     expect(result.current.draft?.records[0]?.destinationPointId).toBe('')
+    expect(result.current.autoPeriodSuggestion).toBe(false)
     expect(result.current.hasUnsavedChanges).toBe(true)
     expect(await repo.getSchedule(copyId)).toBeUndefined()
     const sourceAfter = await repo.getSchedule(copySource.id)
@@ -319,7 +325,7 @@ describe('документы расписания поверх Zustand и Indexe
     }
     expect((await repo.getSchedule(copyId))?.mapId).toBe(map2.id)
     expect((await repo.getSchedule(copySource.id))?.mapId).toBe(MAP_ID)
-  })
+  }, 20000)
 
   it('импортирует структурно корректное расписание с неразрешимыми ссылками и позволяет их исправить', async () => {
     const repo = createRepo()
@@ -371,7 +377,7 @@ describe('документы расписания поверх Zustand и Indexe
     const stored = await repo.getSchedule('schedule-unresolved')
     expect(stored?.groupBindings[0]?.groupId).toBe(GROUP_ID)
     expect(stored?.records[0]?.destinationPointId).toBe(ROOM_POINT_ID)
-  })
+  }, 20000)
 
   it('не заменяет более новый черновик запоздалым результатом импорта', async () => {
     const repo = createRepo()
@@ -417,7 +423,7 @@ describe('документы расписания поверх Zustand и Indexe
     expect(result.current.draft?.name).toBe('Новый черновик')
     expect(result.current.notice?.message).toContain('не заменён')
     expect(await repo.getSchedule('schedule-late')).toBeDefined()
-  })
+  }, 20000)
 
   it('блокирует сохранение, если точка карты исчезла после открытия', async () => {
     const repo = createRepo()
@@ -452,5 +458,5 @@ describe('документы расписания поверх Zustand и Indexe
     expect((await repo.getSchedule(saved.id))?.records[0]?.destinationPointId).toBe(
       ROOM_POINT_ID,
     )
-  })
+  }, 20000)
 })

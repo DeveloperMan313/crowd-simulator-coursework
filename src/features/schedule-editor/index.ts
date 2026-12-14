@@ -1,6 +1,7 @@
 export * from './schedule-calendar'
 export * from './schedule-document-adapter'
 export * from './schedule-operations'
+export * from './schedule-period'
 export * from './schedule-validation'
 export { ScheduleDialogs } from './schedule-dialogs'
 export { ScheduleEditorPanel } from './schedule-editor-panel'

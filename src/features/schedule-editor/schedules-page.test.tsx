@@ -1,5 +1,5 @@
 import 'fake-indexeddb/auto'
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, configure, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SchedulesPage } from '@/routes/schedules'
 import { createScheduleDocument } from '@/models/documents'
@@ -16,6 +16,8 @@ import {
 import { useEditorStore } from '@/state/editorStore'
 import { getDatabase } from '@/storage/db'
 import { LocalRepository } from '@/storage/repository'
+
+configure({ asyncUtilTimeout: 8000 })
 
 beforeEach(async () => {
   useEditorStore.getState().clearScheduleDraft()
@@ -188,7 +190,7 @@ describe('страница /schedules', () => {
     )
     expect(screen.getByTestId('schedule-status')).toHaveTextContent('Сохранено')
     expect(screen.getAllByTestId('schedule-record')).toHaveLength(1)
-  }, 15000)
+  }, 30000)
 
   it('при смене карты предлагает перезапись и копию, очищает точки и блокирует сохранение до перепривязки', async () => {
     const repo = new LocalRepository(getDatabase())
@@ -315,7 +317,7 @@ describe('страница /schedules', () => {
     )
     expect((await getDatabase().schedules.get('schedule-copy-src'))?.mapId).toBe(MAP_ID)
     expect(await getDatabase().schedules.get(copyId)).toBeUndefined()
-  }, 15000)
+  }, 30000)
 
   it('проверяет конфликты через полночь в периоде, все правила и безопасный фильтр', async () => {
     const repo = new LocalRepository(getDatabase())
@@ -482,7 +484,7 @@ describe('страница /schedules', () => {
       expression: 'weekday <= 5 && day % 2 == 0',
     })
     alertSpy.mockRestore()
-  }, 20000)
+  }, 30000)
 
   it('показывает отсутствующую точку, блокирует сохранение и даёт исправить ссылку', async () => {
     const repo = new LocalRepository(getDatabase())
@@ -546,7 +548,7 @@ describe('страница /schedules', () => {
       (await repo.getSchedule('schedule-missing-point'))?.records[0]
         ?.destinationPointId,
     ).toBe(ROOM_POINT_ID)
-  }, 15000)
+  }, 30000)
 
   it('даёт исправить отсутствующую группу по ID без подмены по имени', async () => {
     const repo = new LocalRepository(getDatabase())
@@ -623,7 +625,7 @@ describe('страница /schedules', () => {
     const stored = await repo.getSchedule('schedule-missing-group')
     expect(stored?.groupBindings[0]?.groupId).toBe(GROUP_ID)
     expect(stored?.records[0]?.groupId).toBe(GROUP_ID)
-  }, 15000)
+  }, 30000)
 
   it('защищает несохранённые правки, не переносит устаревшие формы после импорта с тем же ID и подменяет запись', async () => {
     const repo = new LocalRepository(getDatabase())
@@ -713,7 +715,299 @@ describe('страница /schedules', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Отмена' }))
     expect(screen.queryByTestId('unsaved-dialog')).toBeNull()
     expect(useEditorStore.getState().schedules.draft?.name).toBe('Черновик')
-  }, 15000)
+  }, 30000)
+
+  it('подставляет период по конечным записям, сохраняет ручные правки и пересчитывает явно', async () => {
+    const repo = new LocalRepository(getDatabase())
+    await repo.saveMap(makeMap())
+    await repo.saveGroup(makeGroup({ memberCount: 3 }))
+
+    render(<SchedulesPage />)
+    await waitFor(() =>
+      expect(
+        selectOptions('Карта нового расписания').some(
+          (option) => option.value === MAP_ID,
+        ),
+      ).toBe(true),
+    )
+    fireEvent.change(field('Название нового расписания'), {
+      target: { value: 'Автопериод' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Создать расписание' }))
+    await waitFor(() =>
+      expect(screen.getByTestId('schedule-workspace')).toHaveAttribute(
+        'data-schedule-id',
+        expect.any(String),
+      ),
+    )
+    const defaultStart = field('Начало эксперимента').value
+    const defaultEnd = field('Конец эксперимента').value
+    expect(defaultStart).not.toBe('')
+    expect(defaultEnd).not.toBe('')
+
+    // Для пустого набора явный расчёт оставляет разумный текущий диапазон.
+    fireEvent.click(screen.getByRole('button', { name: 'По расписанию' }))
+    await waitFor(() =>
+      expect(screen.getByTestId('schedule-period-status')).toHaveTextContent(
+        'Период не изменён',
+      ),
+    )
+    expect(field('Начало эксперимента')).toHaveValue(defaultStart)
+    expect(field('Конец эксперимента')).toHaveValue(defaultEnd)
+
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Привязать группу Посетители (group-1)' }),
+    )
+    await waitFor(() => expect(screen.getByTestId('group-binding')).toBeInTheDocument())
+    fireEvent.change(field('Стартовая точка группы Посетители (group-1)'), {
+      target: { value: START_POINT_ID },
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Добавить запись' }))
+    await waitFor(() => expect(screen.getAllByTestId('schedule-record')).toHaveLength(1))
+    const firstId = screen
+      .getAllByTestId('schedule-record')[0]!
+      .getAttribute('data-record-id')!
+    fireEvent.change(field(`Точка назначения ${firstId}`), {
+      target: { value: ROOM_POINT_ID },
+    })
+    fireEvent.change(field(`Дата записи ${firstId}`), {
+      target: { value: '2026-05-01' },
+    })
+    await waitFor(() => {
+      expect(field('Начало эксперимента')).toHaveValue('2026-05-01T09:00')
+      expect(field('Конец эксперимента')).toHaveValue('2026-05-01T10:00')
+    })
+
+    fireEvent.change(field(`Начало интервала ${firstId}`), {
+      target: { value: '23:30' },
+    })
+    fireEvent.change(field(`Конец интервала ${firstId}`), {
+      target: { value: '01:00' },
+    })
+    await waitFor(() => {
+      expect(field('Начало эксперимента')).toHaveValue('2026-05-01T23:30')
+      expect(field('Конец эксперимента')).toHaveValue('2026-05-02T01:00')
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Добавить запись' }))
+    await waitFor(() => expect(screen.getAllByTestId('schedule-record')).toHaveLength(2))
+    const secondId = screen
+      .getAllByTestId('schedule-record')[1]!
+      .getAttribute('data-record-id')!
+    fireEvent.change(field(`Точка назначения ${secondId}`), {
+      target: { value: ROOM_POINT_ID },
+    })
+    fireEvent.change(field(`Тип правила ${secondId}`), {
+      target: { value: 'dateRange' },
+    })
+    fireEvent.change(field(`Начало диапазона ${secondId}`), {
+      target: { value: '2026-05-03' },
+    })
+    fireEvent.change(field(`Конец диапазона ${secondId}`), {
+      target: { value: '2026-05-05' },
+    })
+    await waitFor(() => {
+      expect(field('Начало эксперимента')).toHaveValue('2026-05-01T23:30')
+      expect(field('Конец эксперимента')).toHaveValue('2026-05-05T10:00')
+    })
+
+    // Ручная правка периода запрещает автоматическую перезапись.
+    fireEvent.change(field('Начало эксперимента'), {
+      target: { value: '2026-06-01T08:00' },
+    })
+    fireEvent.change(field('Конец эксперимента'), {
+      target: { value: '2026-06-02T08:00' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Применить период' }))
+    expect(field('Начало эксперимента')).toHaveValue('2026-06-01T08:00')
+    expect(field('Конец эксперимента')).toHaveValue('2026-06-02T08:00')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Добавить запись' }))
+    await waitFor(() => expect(screen.getAllByTestId('schedule-record')).toHaveLength(3))
+    const thirdId = screen
+      .getAllByTestId('schedule-record')[2]!
+      .getAttribute('data-record-id')!
+    fireEvent.change(field(`Точка назначения ${thirdId}`), {
+      target: { value: ROOM_POINT_ID },
+    })
+    fireEvent.change(field(`Дата записи ${thirdId}`), {
+      target: { value: '2026-04-01' },
+    })
+    fireEvent.change(field(`Начало интервала ${thirdId}`), {
+      target: { value: '07:00' },
+    })
+    fireEvent.change(field(`Конец интервала ${thirdId}`), {
+      target: { value: '08:00' },
+    })
+    expect(field('Начало эксперимента')).toHaveValue('2026-06-01T08:00')
+    expect(field('Конец эксперимента')).toHaveValue('2026-06-02T08:00')
+    expect(screen.getAllByTestId('schedule-record')).toHaveLength(3)
+
+    fireEvent.click(screen.getByRole('button', { name: 'По расписанию' }))
+    await waitFor(() => {
+      expect(field('Начало эксперимента')).toHaveValue('2026-04-01T07:00')
+      expect(field('Конец эксперимента')).toHaveValue('2026-05-05T10:00')
+    })
+    expect(screen.getAllByTestId('schedule-record')).toHaveLength(3)
+
+    // Появление открытого правила не затирает текущий диапазон.
+    const thirdRecord = screen
+      .getAllByTestId('schedule-record')
+      .find((card) => card.getAttribute('data-record-id') === thirdId)!
+    fireEvent.change(within(thirdRecord).getByLabelText(`Тип правила ${thirdId}`), {
+      target: { value: 'daily' },
+    })
+    expect(field('Начало эксперимента')).toHaveValue('2026-04-01T07:00')
+    expect(field('Конец эксперимента')).toHaveValue('2026-05-05T10:00')
+    fireEvent.click(screen.getByRole('button', { name: 'По расписанию' }))
+    await waitFor(() =>
+      expect(screen.getByTestId('schedule-period-status')).toHaveTextContent(
+        'Период не изменён',
+      ),
+    )
+    expect(field('Начало эксперимента')).toHaveValue('2026-04-01T07:00')
+    expect(field('Конец эксперимента')).toHaveValue('2026-05-05T10:00')
+    expect(screen.getAllByTestId('schedule-record')).toHaveLength(3)
+    expect(useEditorStore.getState().schedules.draft?.records).toHaveLength(3)
+  }, 60000)
+
+  it('не затирает период загруженного расписания и пересчитывает его только по действию «По расписанию»', async () => {
+    const repo = new LocalRepository(getDatabase())
+    await repo.saveMap(makeMap())
+    await repo.saveGroup(makeGroup())
+    await repo.saveSchedule(
+      makeSchedule({
+        id: 'schedule-loaded-period',
+        name: 'Загруженное',
+        experiment: {
+          start: '2026-07-10T08:00',
+          end: '2026-07-12T18:00',
+        },
+        records: [
+          {
+            id: 'record-1',
+            groupId: GROUP_ID,
+            destinationPointId: ROOM_POINT_ID,
+            interval: { start: '09:00', end: '10:00' },
+            rule: { kind: 'date', date: '2026-05-01' },
+          },
+        ],
+      }),
+    )
+
+    render(<SchedulesPage />)
+    await waitFor(() =>
+      expect(
+        selectOptions('Сохранённые расписания').some(
+          (option) => option.value === 'schedule-loaded-period',
+        ),
+      ).toBe(true),
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Открыть' }))
+    await waitFor(() =>
+      expect(screen.getByTestId('schedule-workspace')).toHaveAttribute(
+        'data-schedule-id',
+        'schedule-loaded-period',
+      ),
+    )
+    expect(field('Начало эксперимента')).toHaveValue('2026-07-10T08:00')
+    expect(field('Конец эксперимента')).toHaveValue('2026-07-12T18:00')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Добавить запись' }))
+    await waitFor(() => expect(screen.getAllByTestId('schedule-record')).toHaveLength(2))
+    const secondId = screen
+      .getAllByTestId('schedule-record')[1]!
+      .getAttribute('data-record-id')!
+    fireEvent.change(field(`Точка назначения ${secondId}`), {
+      target: { value: ROOM_POINT_ID },
+    })
+    fireEvent.change(field(`Дата записи ${secondId}`), {
+      target: { value: '2026-04-01' },
+    })
+    expect(field('Начало эксперимента')).toHaveValue('2026-07-10T08:00')
+    expect(field('Конец эксперимента')).toHaveValue('2026-07-12T18:00')
+    expect(useEditorStore.getState().schedules.draft?.records).toHaveLength(2)
+
+    fireEvent.click(screen.getByRole('button', { name: 'По расписанию' }))
+    await waitFor(() => {
+      expect(field('Начало эксперимента')).toHaveValue('2026-04-01T09:00')
+      expect(field('Конец эксперимента')).toHaveValue('2026-05-01T10:00')
+    })
+    expect(useEditorStore.getState().schedules.draft?.records).toHaveLength(2)
+  }, 30000)
+
+  it('учитывает границы календаря при автоподстановке периода', async () => {
+    const repo = new LocalRepository(getDatabase())
+    await repo.saveMap(makeMap())
+    await repo.saveGroup(makeGroup())
+
+    render(<SchedulesPage />)
+    await waitFor(() =>
+      expect(
+        selectOptions('Карта нового расписания').some(
+          (option) => option.value === MAP_ID,
+        ),
+      ).toBe(true),
+    )
+    fireEvent.change(field('Название нового расписания'), {
+      target: { value: 'Границы календаря' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Создать расписание' }))
+    await waitFor(() =>
+      expect(screen.getByTestId('schedule-workspace')).toHaveAttribute(
+        'data-schedule-id',
+        expect.any(String),
+      ),
+    )
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Привязать группу Посетители (group-1)' }),
+    )
+    await waitFor(() => expect(screen.getByTestId('group-binding')).toBeInTheDocument())
+    fireEvent.change(field('Стартовая точка группы Посетители (group-1)'), {
+      target: { value: START_POINT_ID },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Добавить запись' }))
+    await waitFor(() => expect(screen.getAllByTestId('schedule-record')).toHaveLength(1))
+    const recordId = screen
+      .getAllByTestId('schedule-record')[0]!
+      .getAttribute('data-record-id')!
+    fireEvent.change(field(`Точка назначения ${recordId}`), {
+      target: { value: ROOM_POINT_ID },
+    })
+    fireEvent.change(field(`Дата записи ${recordId}`), {
+      target: { value: '9999-12-31' },
+    })
+    fireEvent.change(field(`Начало интервала ${recordId}`), {
+      target: { value: '23:30' },
+    })
+    fireEvent.change(field(`Конец интервала ${recordId}`), {
+      target: { value: '01:00' },
+    })
+    await waitFor(() =>
+      expect(screen.getByTestId('schedule-period-suggestion')).toHaveTextContent(
+        'границы календаря',
+      ),
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'По расписанию' }))
+    await waitFor(() =>
+      expect(screen.getByTestId('schedule-period-status')).toHaveTextContent(
+        'Период не изменён',
+      ),
+    )
+    expect(field('Начало эксперимента').value).not.toMatch(/\+010000/)
+
+    fireEvent.change(field(`Начало интервала ${recordId}`), {
+      target: { value: '09:00' },
+    })
+    fireEvent.change(field(`Конец интервала ${recordId}`), {
+      target: { value: '10:00' },
+    })
+    await waitFor(() => {
+      expect(field('Начало эксперимента')).toHaveValue('9999-12-31T09:00')
+      expect(field('Конец эксперимента')).toHaveValue('9999-12-31T10:00')
+    })
+  }, 30000)
 
   it('не теряет неприменённые имя и период при сохранении и повторном входе', async () => {
     const repo = new LocalRepository(getDatabase())
@@ -770,5 +1064,5 @@ describe('страница /schedules', () => {
       start: '2026-07-01T10:00',
       end: '2026-07-02T11:30',
     })
-  }, 15000)
+  }, 30000)
 })

@@ -103,6 +103,7 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
   const storedIdsRef = useRef<Set<string>>(new Set())
   const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [autoPeriodSuggestion, setAutoPeriodSuggestion] = useState(false)
   const [notice, setNotice] = useState<ScheduleDocumentsNotice | null>(null)
   const [pendingReplacement, setPendingReplacement] =
     useState<PendingScheduleReplacement | null>(null)
@@ -171,6 +172,7 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
       message: string,
       diagnostics: Diagnostic[] = [],
     ): void => {
+      setAutoPeriodSuggestion(false)
       openDraft(schedule)
       setNotice({
         tone: diagnostics.length > 0 ? 'warning' : 'success',
@@ -244,6 +246,7 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
   const executeAction = useCallback(
     async (action: PendingScheduleReplacement): Promise<void> => {
       if (action.kind === 'create') {
+        setAutoPeriodSuggestion(true)
         openDraft(action.schedule)
         setNotice({
           tone: 'info',
@@ -252,6 +255,7 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
         return
       }
       if (action.kind === 'open') {
+        setAutoPeriodSuggestion(false)
         openDraft(action.schedule)
         setNotice({
           tone: 'success',
@@ -444,6 +448,7 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
         .saveScheduleDraft(repository)
       if (result.status === 'saved') {
         await refreshData()
+        setAutoPeriodSuggestion(false)
         setNotice({
           tone: 'success',
           message: `Расписание «${result.entity.name}» сохранено в IndexedDB`,
@@ -501,6 +506,7 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
   }, [])
 
   const revertCurrentSchedule = useCallback((): void => {
+    setAutoPeriodSuggestion(false)
     useEditorStore.getState().revertScheduleDraft()
   }, [])
 
@@ -547,6 +553,7 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
         generateScheduleId(existing),
         pending.mapId,
       )
+      setAutoPeriodSuggestion(false)
       openDraft(copy)
       setNotice({
         tone: 'info',
@@ -570,6 +577,7 @@ export function useScheduleDocuments(options: UseScheduleDocumentsOptions = {}) 
     storageDiagnostics,
     loading,
     busy,
+    autoPeriodSuggestion,
     notice,
     dismissNotice,
     pendingReplacement,

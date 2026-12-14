@@ -23,6 +23,7 @@ import {
   updateRecord,
 } from './schedule-operations'
 import { buildScheduleCalendarPreview } from './schedule-calendar'
+import { deriveSchedulePeriodFromRecords } from './schedule-period'
 import {
   analyzeScheduleDraft,
   validateScheduleNameInput,
@@ -102,12 +103,17 @@ export function ScheduleWorkspace({
   const draft = documents.draft
   const [nameError, setNameError] = useState<string | null>(null)
   const [periodError, setPeriodError] = useState<string | null>(null)
+  const [periodMessage, setPeriodMessage] = useState<string | null>(null)
+  const [manualPeriodDraftId, setManualPeriodDraftId] = useState<string | null>(
+    null,
+  )
 
   // Поля имени и периода привязаны прямо к черновику: правка не теряется при
   // общем сохранении, уходе или импорте с тем же ID.
   useEffect(() => {
     setNameError(null)
     setPeriodError(null)
+    setPeriodMessage(null)
   }, [draft])
 
   const map = draft
@@ -127,6 +133,32 @@ export function ScheduleWorkspace({
     () => (draft ? buildScheduleCalendarPreview(draft) : null),
     [draft],
   )
+  const periodSuggestion = useMemo(
+    () => (draft ? deriveSchedulePeriodFromRecords(draft) : null),
+    [draft],
+  )
+
+  // Автоподстановка периода по конечным записям включается только для нового
+  // черновика и не затирает ручные правки или значения загруженного расписания.
+  useEffect(() => {
+    if (!draft) return
+    if (!documents.autoPeriodSuggestion) return
+    if (manualPeriodDraftId === draft.id) return
+    const suggestion = deriveSchedulePeriodFromRecords(draft)
+    if (!suggestion.ok) return
+    if (
+      draft.experiment.start === suggestion.start &&
+      draft.experiment.end === suggestion.end
+    ) {
+      return
+    }
+    const store = useEditorStore.getState()
+    if (!store.schedules.draft || store.schedules.draft.id !== draft.id) return
+    store.updateScheduleDraft((schedule) => ({
+      ...schedule,
+      experiment: { start: suggestion.start, end: suggestion.end },
+    }))
+  }, [draft, documents.autoPeriodSuggestion, manualPeriodDraftId])
 
   if (!draft || !analysis || !preview) {
     return (
@@ -177,8 +209,15 @@ export function ScheduleWorkspace({
     updateDraft((schedule) => ({ ...schedule, name: result.name }))
   }
 
+  const markManualPeriod = (): void => {
+    const current = currentDraft()
+    if (current) setManualPeriodDraftId(current.id)
+  }
+
   const handlePeriodStartChange = (value: string): void => {
     setPeriodError(null)
+    setPeriodMessage(null)
+    markManualPeriod()
     updateDraft((schedule) => ({
       ...schedule,
       experiment: {
@@ -196,6 +235,8 @@ export function ScheduleWorkspace({
 
   const handlePeriodEndChange = (value: string): void => {
     setPeriodError(null)
+    setPeriodMessage(null)
+    markManualPeriod()
     updateDraft((schedule) => ({
       ...schedule,
       experiment: { ...schedule.experiment, end: value },
@@ -206,6 +247,7 @@ export function ScheduleWorkspace({
     event.preventDefault()
     const current = currentDraft()
     if (!current) return
+    setManualPeriodDraftId(current.id)
     const result = applyExperimentPeriod(
       current,
       current.experiment.start,
@@ -216,7 +258,26 @@ export function ScheduleWorkspace({
       return
     }
     setPeriodError(null)
+    setPeriodMessage(null)
     useEditorStore.getState().updateScheduleDraft(() => result.schedule)
+  }
+
+  const handlePeriodFromSchedule = (): void => {
+    const current = currentDraft()
+    if (!current) return
+    const suggestion = deriveSchedulePeriodFromRecords(current)
+    if (!suggestion.ok) {
+      setPeriodError(null)
+      setPeriodMessage(`Период не изменён: ${suggestion.message}`)
+      return
+    }
+    setPeriodError(null)
+    setPeriodMessage(null)
+    setManualPeriodDraftId(null)
+    useEditorStore.getState().updateScheduleDraft((schedule) => ({
+      ...schedule,
+      experiment: { start: suggestion.start, end: suggestion.end },
+    }))
   }
 
   const handleAddRecord = (): void => {
@@ -374,15 +435,46 @@ export function ScheduleWorkspace({
                 }
               />
             </Field>
-            <Button type="submit" size="xs" variant="secondary">
-              Применить период
-            </Button>
+            <div className="flex flex-wrap gap-1.5">
+              <Button type="submit" size="xs" variant="secondary">
+                Применить период
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                onClick={handlePeriodFromSchedule}
+                disabled={documents.busy}
+              >
+                По расписанию
+              </Button>
+            </div>
           </div>
           <p className="text-[10px] text-muted-foreground">
-            Период редактируется вручную; при создании он заполняется
-            автоматически на сутки. Пока конец не изменён вручную, он сдвигается
-            вслед за началом.
+            Для нового расписания период подставляется по фактическим записям,
+            если все правила конечные (одна дата или диапазон дат). Ручные
+            правки и период загруженного расписания не перезаписываются; кнопка
+            «По расписанию» пересчитывает диапазон явно.
           </p>
+          {periodSuggestion && (
+            <p
+              className="text-[10px] text-muted-foreground"
+              data-testid="schedule-period-suggestion"
+            >
+              {periodSuggestion.ok
+                ? `По записям: ${periodSuggestion.start} — ${periodSuggestion.end}`
+                : periodSuggestion.message}
+            </p>
+          )}
+          {periodMessage && (
+            <p
+              role="status"
+              className="text-[10px] text-[var(--canvas-point)]"
+              data-testid="schedule-period-status"
+            >
+              {periodMessage}
+            </p>
+          )}
         </form>
       </section>
 
