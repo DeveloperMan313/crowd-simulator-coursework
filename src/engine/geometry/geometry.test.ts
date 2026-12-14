@@ -1,0 +1,489 @@
+import { describe, expect, it } from 'vitest'
+import type { Vec2 } from '@/models/common'
+import { MapSchema, type MapEntity } from '@/models/map'
+import {
+  checkPath,
+  checkPointPlacement,
+  checkPosition,
+  distanceBetweenSegments,
+  distancePointToSegment,
+  isPathAllowed,
+  isPointAllowed,
+  isPointInFilledPolygon,
+  isPointInPolygon,
+  isPointOnPolyline,
+  isPositionAllowed,
+  segmentsIntersect,
+  validateMapGeometry,
+} from './index'
+
+interface MapSpec {
+  bounds?: { x: number; y: number; width: number; height: number }
+  obstacles?: Array<{ id: string; name?: string; closed: boolean; vertices: Vec2[] }>
+  points?: Array<{ id: string; name: string; position: Vec2 }>
+}
+
+function makeMap(spec: MapSpec = {}): MapEntity {
+  return MapSchema.parse({
+    id: 'geometry-map',
+    name: 'Геометрическая карта',
+    bounds: spec.bounds ?? { x: 0, y: 0, width: 30, height: 30 },
+    obstacles: spec.obstacles ?? [],
+    points: spec.points ?? [],
+  })
+}
+
+describe('геометрические примитивы', () => {
+  it('вычисляет расстояния от точки до отрезка и между отрезками', () => {
+    expect(
+      distancePointToSegment({ x: 5, y: 3 }, { x: 0, y: 0 }, { x: 10, y: 0 }),
+    ).toBeCloseTo(3)
+    expect(
+      distancePointToSegment({ x: -2, y: 0 }, { x: 0, y: 0 }, { x: 10, y: 0 }),
+    ).toBeCloseTo(2)
+    expect(
+      distancePointToSegment({ x: 3, y: 4 }, { x: 1, y: 1 }, { x: 1, y: 1 }),
+    ).toBeCloseTo(Math.hypot(2, 3))
+
+    expect(
+      distanceBetweenSegments({ x: 0, y: 0 }, { x: 5, y: 5 }, { x: 0, y: 5 }, { x: 5, y: 0 }),
+    ).toBeCloseTo(0)
+    expect(
+      distanceBetweenSegments({ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 0, y: 4 }, { x: 10, y: 4 }),
+    ).toBeCloseTo(4)
+    expect(
+      distanceBetweenSegments({ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 5, y: 0 }, { x: 15, y: 0 }),
+    ).toBeCloseTo(0)
+    expect(
+      distanceBetweenSegments({ x: 0, y: 0 }, { x: 5, y: 0 }, { x: 10, y: 3 }, { x: 10, y: 3 }),
+    ).toBeCloseTo(Math.hypot(5, 3))
+  })
+
+  it('различает пересечение, касание и разнесённые отрезки', () => {
+    expect(
+      segmentsIntersect({ x: 0, y: 0 }, { x: 5, y: 5 }, { x: 0, y: 5 }, { x: 5, y: 0 }),
+    ).toBe(true)
+    expect(
+      segmentsIntersect({ x: 0, y: 0 }, { x: 5, y: 0 }, { x: 5, y: 0 }, { x: 5, y: 5 }),
+    ).toBe(true)
+    expect(
+      segmentsIntersect({ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 5, y: 0 }, { x: 15, y: 0 }),
+    ).toBe(true)
+    expect(
+      segmentsIntersect({ x: 0, y: 0 }, { x: 5, y: 0 }, { x: 0, y: 1 }, { x: 5, y: 1 }),
+    ).toBe(false)
+    expect(
+      segmentsIntersect({ x: 2, y: 0 }, { x: 2, y: 0 }, { x: 0, y: 0 }, { x: 5, y: 0 }),
+    ).toBe(true)
+  })
+
+  it('применяет правило even-odd к самопересекающемуся контуру', () => {
+    const bowTie = [
+      { x: 10, y: 10 },
+      { x: 30, y: 30 },
+      { x: 10, y: 30 },
+      { x: 30, y: 10 },
+    ]
+
+    expect(isPointInFilledPolygon({ x: 20, y: 25 }, bowTie)).toBe(true)
+    expect(isPointInFilledPolygon({ x: 20, y: 15 }, bowTie)).toBe(true)
+    expect(isPointInFilledPolygon({ x: 15, y: 20 }, bowTie)).toBe(false)
+    expect(isPointInPolygon({ x: 20, y: 30 }, bowTie)).toBe(false)
+    expect(isPointInFilledPolygon({ x: 20, y: 30 }, bowTie)).toBe(true)
+    expect(isPointInFilledPolygon({ x: 20, y: 20 }, bowTie)).toBe(true)
+
+    const star = [0, 2, 4, 1, 3].map((step) => {
+      const angle = -Math.PI / 2 + (step * 2 * Math.PI) / 5
+      return { x: 50 + 10 * Math.cos(angle), y: 50 + 10 * Math.sin(angle) }
+    })
+    expect(isPointInFilledPolygon({ x: 50, y: 50 }, star)).toBe(false)
+    expect(isPointInFilledPolygon({ x: 50, y: 45 }, star)).toBe(true)
+    const tip = star[0]!
+    const next = star[1]!
+    expect(
+      isPointOnPolyline({ x: tip.x, y: tip.y }, star) &&
+        isPointInFilledPolygon({ x: (tip.x + next.x) / 2, y: (tip.y + next.y) / 2 }, star),
+    ).toBe(true)
+  })
+})
+
+describe('геометрия карты и допустимость точек', () => {
+  const wall = {
+    id: 'wall-1',
+    name: 'Стена',
+    closed: false,
+    vertices: [
+      { x: 5, y: 5 },
+      { x: 10, y: 5 },
+      { x: 10, y: 15 },
+    ],
+  }
+  const obstacle = {
+    id: 'obstacle-1',
+    name: 'Колонна',
+    closed: true,
+    vertices: [
+      { x: 20, y: 5 },
+      { x: 25, y: 5 },
+      { x: 25, y: 10 },
+      { x: 20, y: 10 },
+    ],
+  }
+
+  it('различает открытую стену нулевой толщины и заполненное препятствие', () => {
+    const map = makeMap({ obstacles: [wall, obstacle] })
+
+    expect(isPointAllowed(map, { x: 7.5, y: 10 })).toBe(true)
+    expect(checkPointPlacement(map, { x: 5, y: 5 })).toMatchObject({
+      allowed: false,
+      reason: 'WALL',
+      obstacleId: 'wall-1',
+    })
+    expect(checkPointPlacement(map, { x: 10, y: 12 }).reason).toBe('WALL')
+    expect(checkPointPlacement(map, { x: 22.5, y: 7.5 })).toMatchObject({
+      allowed: false,
+      reason: 'OBSTACLE',
+      obstacleId: 'obstacle-1',
+    })
+    expect(checkPointPlacement(map, { x: 22.5, y: 5 }).reason).toBe('OBSTACLE')
+    expect(isPointAllowed(map, { x: 19.5, y: 7.5 })).toBe(true)
+  })
+
+  it('запрещает точки на границе карты и вне неё', () => {
+    const map = makeMap({
+      bounds: { x: 0, y: 0, width: 20, height: 20 },
+    })
+
+    expect(isPointAllowed(map, { x: 10, y: 10 })).toBe(true)
+    expect(checkPointPlacement(map, { x: 0, y: 10 }).reason).toBe('MAP_BOUNDARY')
+    expect(checkPointPlacement(map, { x: 20, y: 10 }).reason).toBe('MAP_BOUNDARY')
+    expect(checkPointPlacement(map, { x: 10, y: 20 }).reason).toBe('MAP_BOUNDARY')
+    expect(checkPointPlacement(map, { x: -0.1, y: 10 }).reason).toBe('OUTSIDE_BOUNDS')
+    expect(checkPointPlacement(map, { x: 20.1, y: 10 }).reason).toBe('OUTSIDE_BOUNDS')
+  })
+
+  it('не отбрасывает пересечения, вложенность и самопересечения контуров', () => {
+    const map = makeMap({
+      bounds: { x: 0, y: 0, width: 100, height: 100 },
+      obstacles: [
+        {
+          id: 'outer',
+          closed: true,
+          vertices: [
+            { x: 5, y: 5 },
+            { x: 35, y: 5 },
+            { x: 35, y: 35 },
+            { x: 5, y: 35 },
+          ],
+        },
+        {
+          id: 'inner',
+          closed: true,
+          vertices: [
+            { x: 15, y: 15 },
+            { x: 25, y: 15 },
+            { x: 25, y: 25 },
+            { x: 15, y: 25 },
+          ],
+        },
+        {
+          id: 'overlap-a',
+          closed: true,
+          vertices: [
+            { x: 45, y: 5 },
+            { x: 65, y: 5 },
+            { x: 65, y: 25 },
+            { x: 45, y: 25 },
+          ],
+        },
+        {
+          id: 'overlap-b',
+          closed: true,
+          vertices: [
+            { x: 55, y: 15 },
+            { x: 75, y: 15 },
+            { x: 75, y: 35 },
+            { x: 55, y: 35 },
+          ],
+        },
+        {
+          id: 'bow-tie',
+          closed: true,
+          vertices: [
+            { x: 10, y: 60 },
+            { x: 30, y: 80 },
+            { x: 10, y: 80 },
+            { x: 30, y: 60 },
+          ],
+        },
+      ],
+      points: [
+        { id: 'free-1', name: 'Свободная 1', position: { x: 2, y: 2 } },
+        { id: 'free-2', name: 'Свободная 2', position: { x: 40, y: 50 } },
+        { id: 'free-3', name: 'Свободная 3', position: { x: 12, y: 70 } },
+        { id: 'free-4', name: 'Свободная 4', position: { x: 85, y: 85 } },
+      ],
+    })
+
+    expect(validateMapGeometry(map)).toEqual({ valid: true, issues: [] })
+    expect(checkPointPlacement(map, { x: 20, y: 20 }).reason).toBe('OBSTACLE')
+    expect(checkPointPlacement(map, { x: 10, y: 10 }).reason).toBe('OBSTACLE')
+    expect(checkPointPlacement(map, { x: 60, y: 20 }).reason).toBe('OBSTACLE')
+    expect(checkPointPlacement(map, { x: 40, y: 30 }).allowed).toBe(true)
+    expect(checkPointPlacement(map, { x: 20, y: 75 }).reason).toBe('OBSTACLE')
+    expect(checkPointPlacement(map, { x: 20, y: 65 }).reason).toBe('OBSTACLE')
+    expect(checkPointPlacement(map, { x: 20, y: 70 }).reason).toBe('OBSTACLE')
+    expect(checkPointPlacement(map, { x: 12, y: 70 }).allowed).toBe(true)
+  })
+
+  it('применяет even-odd к отдельному самопересекающемуся препятствию на карте', () => {
+    const star = [0, 2, 4, 1, 3].map((step) => {
+      const angle = -Math.PI / 2 + (step * 2 * Math.PI) / 5
+      return { x: 50 + 30 * Math.cos(angle), y: 50 + 30 * Math.sin(angle) }
+    })
+    const map = makeMap({
+      bounds: { x: 0, y: 0, width: 100, height: 100 },
+      obstacles: [{ id: 'star', closed: true, vertices: star }],
+    })
+
+    expect(checkPointPlacement(map, { x: 50, y: 50 }).allowed).toBe(true)
+    expect(checkPointPlacement(map, { x: 50, y: 35 }).reason).toBe('OBSTACLE')
+  })
+
+  it('сообщает о недопустимых точках при проверке геометрии карты', () => {
+    const map = makeMap({
+      bounds: { x: 0, y: 0, width: 30, height: 30 },
+      obstacles: [
+        {
+          id: 'wall-1',
+          name: 'Стена',
+          closed: false,
+          vertices: [
+            { x: 5, y: 10 },
+            { x: 15, y: 10 },
+          ],
+        },
+        {
+          id: 'obstacle-1',
+          name: 'Колонна',
+          closed: true,
+          vertices: [
+            { x: 20, y: 20 },
+            { x: 25, y: 20 },
+            { x: 25, y: 25 },
+            { x: 20, y: 25 },
+          ],
+        },
+      ],
+      points: [
+        { id: 'outside', name: 'Снаружи', position: { x: -1, y: 5 } },
+        { id: 'boundary', name: 'На границе', position: { x: 0, y: 5 } },
+        { id: 'on-wall', name: 'На стене', position: { x: 10, y: 10 } },
+        { id: 'in-obstacle', name: 'В препятствии', position: { x: 22, y: 22 } },
+        { id: 'valid', name: 'Допустимая', position: { x: 5, y: 5 } },
+      ],
+    })
+
+    const result = validateMapGeometry(map)
+    expect(result.valid).toBe(false)
+
+    const byPoint = new Map(result.issues.map((issue) => [issue.pointId, issue]))
+    expect(byPoint.get('outside')).toMatchObject({
+      code: 'POINT_OUTSIDE_BOUNDS',
+      field: 'points.0.position',
+    })
+    expect(byPoint.get('boundary')).toMatchObject({
+      code: 'POINT_ON_BOUNDARY',
+      field: 'points.1.position',
+    })
+    expect(byPoint.get('on-wall')).toMatchObject({
+      code: 'POINT_ON_WALL',
+      obstacleId: 'wall-1',
+      field: 'points.2.position',
+    })
+    expect(byPoint.get('in-obstacle')).toMatchObject({
+      code: 'POINT_IN_OBSTACLE',
+      obstacleId: 'obstacle-1',
+      field: 'points.3.position',
+    })
+    expect(byPoint.has('valid')).toBe(false)
+    expect(result.issues).toHaveLength(4)
+  })
+
+  it('терпит вырожденные рёбра, но проверяет конечность данных', () => {
+    const map = makeMap({
+      obstacles: [
+        {
+          id: 'degenerate-wall',
+          closed: false,
+          vertices: [
+            { x: 2, y: 2 },
+            { x: 2, y: 2 },
+            { x: 8, y: 2 },
+          ],
+        },
+        {
+          id: 'repeated-start',
+          closed: true,
+          vertices: [
+            { x: 15, y: 15 },
+            { x: 25, y: 15 },
+            { x: 15, y: 25 },
+            { x: 15, y: 15 },
+          ],
+        },
+      ],
+    })
+
+    expect(validateMapGeometry(map).valid).toBe(true)
+    expect(checkPointPlacement(map, { x: 5, y: 2 }).reason).toBe('WALL')
+    expect(checkPointPlacement(map, { x: 18, y: 17 }).reason).toBe('OBSTACLE')
+
+    const invalid = makeMap()
+    invalid.obstacles.push({
+      id: 'short-wall',
+      name: '',
+      closed: false,
+      vertices: [{ x: 1, y: 1 }],
+    })
+    expect(validateMapGeometry(invalid).issues[0]).toMatchObject({
+      code: 'INVALID_OBSTACLE',
+      obstacleId: 'short-wall',
+      field: 'obstacles.0.vertices',
+    })
+
+    const invalidBounds = makeMap()
+    invalidBounds.bounds.width = 0
+    expect(validateMapGeometry(invalidBounds).issues[0]?.code).toBe('INVALID_BOUNDS')
+
+    const nonFinite = makeMap()
+    nonFinite.obstacles.push({
+      id: 'nan-wall',
+      name: '',
+      closed: false,
+      vertices: [
+        { x: Number.NaN, y: 0 },
+        { x: 1, y: 1 },
+      ],
+    })
+    expect(validateMapGeometry(nonFinite).issues.some((issue) => issue.code === 'INVALID_OBSTACLE')).toBe(
+      true,
+    )
+  })
+})
+
+describe('радиус диска, границы и траектория', () => {
+  it('не позволяет диску выйти за границу карты и касаться её', () => {
+    const map = makeMap({ bounds: { x: 0, y: 0, width: 20, height: 20 } })
+
+    expect(checkPosition(map, { x: 1, y: 10 }, 1)).toMatchObject({
+      allowed: false,
+      reason: 'MAP_BOUNDARY',
+    })
+    expect(isPositionAllowed(map, { x: 1.01, y: 10 }, 1)).toBe(true)
+    expect(isPositionAllowed(map, { x: 0.5, y: 10 }, 1)).toBe(false)
+    expect(isPositionAllowed(map, { x: 19, y: 10 }, 1)).toBe(false)
+    expect(isPositionAllowed(map, { x: 18.99, y: 10 }, 1)).toBe(true)
+    expect(checkPosition(map, { x: 0, y: 10 }).reason).toBe('MAP_BOUNDARY')
+    expect(checkPosition(map, { x: -0.1, y: 10 }).reason).toBe('OUTSIDE_BOUNDS')
+
+    expect(isPathAllowed(map, { x: 2, y: 2 }, { x: 18, y: 18 })).toBe(true)
+    expect(checkPath(map, { x: 2, y: 2 }, { x: 20, y: 18 }).reason).toBe('MAP_BOUNDARY')
+    expect(checkPath(map, { x: 2, y: 2 }, { x: 20.1, y: 18 }).reason).toBe('OUTSIDE_BOUNDS')
+    expect(checkPath(map, { x: 2, y: 2 }, { x: 18, y: 2 }, 2).reason).toBe('MAP_BOUNDARY')
+    expect(isPathAllowed(map, { x: 2.01, y: 2.01 }, { x: 17.99, y: 17.99 }, 2)).toBe(true)
+  })
+
+  it('обнаруживает пересечение траектории диска со стеной при свободной оси', () => {
+    const map = makeMap({
+      obstacles: [
+        {
+          id: 'wall',
+          name: 'Стена',
+          closed: false,
+          vertices: [
+            { x: 5, y: 10 },
+            { x: 15, y: 10 },
+          ],
+        },
+      ],
+    })
+
+    expect(checkPosition(map, { x: 10, y: 10 }).reason).toBe('WALL')
+    expect(checkPosition(map, { x: 10, y: 12 }).allowed).toBe(true)
+    expect(checkPosition(map, { x: 10, y: 12 }, 1.9).allowed).toBe(true)
+    expect(checkPosition(map, { x: 10, y: 12 }, 2)).toMatchObject({
+      allowed: false,
+      reason: 'WALL',
+      obstacleId: 'wall',
+    })
+
+    const from = { x: 3, y: 11.5 }
+    const to = { x: 17, y: 11.5 }
+    expect(isPathAllowed(map, from, to)).toBe(true)
+    expect(isPathAllowed(map, from, to, 1)).toBe(true)
+    expect(checkPath(map, from, to, 1.5)).toMatchObject({
+      allowed: false,
+      reason: 'WALL',
+      obstacleId: 'wall',
+    })
+    expect(checkPath(map, from, to, 2).reason).toBe('WALL')
+    expect(checkPath(map, { x: 10, y: 5 }, { x: 10, y: 15 }).reason).toBe('WALL')
+    expect(checkPath(map, { x: 2, y: 9 }, { x: 18, y: 9 }, 1).reason).toBe('WALL')
+    expect(isPathAllowed(map, { x: 2, y: 9 }, { x: 18, y: 9 }, 0.9)).toBe(true)
+  })
+
+  it('учитывает радиус диска у заполненного препятствия', () => {
+    const map = makeMap({
+      obstacles: [
+        {
+          id: 'block',
+          name: 'Блок',
+          closed: true,
+          vertices: [
+            { x: 5, y: 5 },
+            { x: 15, y: 5 },
+            { x: 15, y: 15 },
+            { x: 5, y: 15 },
+          ],
+        },
+      ],
+    })
+
+    expect(checkPosition(map, { x: 10, y: 10 }).reason).toBe('OBSTACLE')
+    expect(checkPosition(map, { x: 5, y: 10 }).reason).toBe('OBSTACLE')
+    expect(isPositionAllowed(map, { x: 17, y: 10 }, 1)).toBe(true)
+    expect(checkPosition(map, { x: 17, y: 10 }, 2)).toMatchObject({
+      allowed: false,
+      reason: 'OBSTACLE',
+      obstacleId: 'block',
+    })
+    expect(checkPath(map, { x: 3, y: 10 }, { x: 17, y: 10 }).reason).toBe('OBSTACLE')
+    expect(isPathAllowed(map, { x: 3, y: 17 }, { x: 17, y: 17 })).toBe(true)
+    expect(isPathAllowed(map, { x: 3, y: 17 }, { x: 17, y: 17 }, 1)).toBe(true)
+    expect(checkPath(map, { x: 3, y: 17 }, { x: 17, y: 17 }, 2).reason).toBe('OBSTACLE')
+  })
+
+  it('запрещает нулевой путь на стене и некорректный радиус', () => {
+    const map = makeMap({
+      obstacles: [
+        {
+          id: 'wall',
+          closed: false,
+          vertices: [
+            { x: 5, y: 5 },
+            { x: 15, y: 5 },
+          ],
+        },
+      ],
+    })
+
+    expect(checkPath(map, { x: 5, y: 5 }, { x: 5, y: 5 }).reason).toBe('WALL')
+    expect(isPathAllowed(map, { x: 5, y: 6 }, { x: 5, y: 6 })).toBe(true)
+    expect(checkPosition(map, { x: Number.NaN, y: 5 }).reason).toBe('INVALID_POSITION')
+    expect(() => checkPosition(map, { x: 5, y: 6 }, -1)).toThrow(RangeError)
+    expect(() => checkPath(map, { x: 5, y: 6 }, { x: 6, y: 6 }, Number.NaN)).toThrow(
+      RangeError,
+    )
+  })
+})
