@@ -2,6 +2,7 @@ import type { Vec2 } from '@/models/common'
 import type { MapEntity } from '@/models/map'
 import {
   GEOMETRY_EPSILON,
+  MAX_SUPPORTED_COORDINATE,
   checkPath,
   isSupportedPoint,
 } from '@/engine/geometry'
@@ -357,6 +358,9 @@ function findLocalRecoveryAnchor(
   if (agentRadiusM >= commonRadius) return null
   const position = { x, y }
   if (!geometry.pointAllowed(position, agentRadiusM)) return null
+  const measurement = geometry.measurePoint(position, 0)
+  if (!measurement.allowed) return null
+  const startClearance = measurement.clearance
   const containing = scalarCellIndex(grid, x, y)
   if (containing < 0) return null
   const baseRow = Math.floor(containing / grid.columns)
@@ -381,7 +385,6 @@ function findLocalRecoveryAnchor(
     centerY: number
     distance: number
   }[] = []
-  let hasUnreachableLocalCell = false
   for (let row = minRow; row <= maxRow; row += 1) {
     const centerY = cellCenterY(grid, row)
     for (let column = minColumn; column <= maxColumn; column += 1) {
@@ -390,10 +393,6 @@ function findLocalRecoveryAnchor(
       const centerX = cellCenterX(grid, column)
       const distance = Math.hypot(centerX - x, centerY - y)
       if (distance > localMaxDistance + 1e-9) continue
-      if (directions[index] === FLOW_DIRECTION_NONE) {
-        hasUnreachableLocalCell = true
-        continue
-      }
       candidates.push({
         anchorCell: index,
         centerX,
@@ -402,22 +401,47 @@ function findLocalRecoveryAnchor(
       })
     }
   }
-  // Не перепрыгиваем в достижимую часть поля через узкий коридор или стену:
-  // рядом есть допустимая, но недостижимая ячейка общего поля.
-  if (hasUnreachableLocalCell) return null
   candidates.sort((left, right) => left.distance - right.distance)
+  // Требуем физическую видимость фактическим диском и неослабление зазора:
+  // путь не должен проходить через более узкое место, чем текущая полоса.
+  const continuityRadius = Math.max(
+    agentRadiusM,
+    startClearance - 1e-8,
+  )
+  let nearestVisibleDistance = Number.POSITIVE_INFINITY
+  let chosen: {
+    anchorCell: number
+    directionX: number
+    directionY: number
+  } | null = null
   for (const candidate of candidates) {
+    if (
+      Number.isFinite(nearestVisibleDistance) &&
+      candidate.distance > nearestVisibleDistance + 1e-9
+    ) {
+      break
+    }
     const center = { x: candidate.centerX, y: candidate.centerY }
-    if (!geometry.isSegmentClear(position, center, agentRadiusM)) continue
-    const direction = directionToPoint(x, y, center)
-    if (direction.length === 0) continue
-    return {
-      anchorCell: candidate.anchorCell,
-      directionX: direction.x,
-      directionY: direction.y,
+    if (!geometry.isSegmentClear(position, center, continuityRadius)) continue
+    if (!Number.isFinite(nearestVisibleDistance)) {
+      nearestVisibleDistance = candidate.distance
+    } else if (candidate.distance > nearestVisibleDistance + 1e-9) {
+      break
+    }
+    // Ближайшая видимая ячейка общего поля недостижима — это не повод
+    // перепрыгивать к более дальней достижимой ячейке через горловину/стену.
+    if (directions[candidate.anchorCell] === FLOW_DIRECTION_NONE) return null
+    if (!chosen) {
+      const direction = directionToPoint(x, y, center)
+      if (direction.length === 0) continue
+      chosen = {
+        anchorCell: candidate.anchorCell,
+        directionX: direction.x,
+        directionY: direction.y,
+      }
     }
   }
-  return null
+  return chosen
 }
 
 interface WeightedNode {
@@ -648,6 +672,15 @@ function sampleDirty(
   return NAVIGATION_SAMPLE_UNREACHABLE
 }
 
+function supportedQueryCoordinates(x: number, y: number): boolean {
+  return (
+    Number.isFinite(x) &&
+    Number.isFinite(y) &&
+    Math.abs(x) <= MAX_SUPPORTED_COORDINATE &&
+    Math.abs(y) <= MAX_SUPPORTED_COORDINATE
+  )
+}
+
 function sampleCore(
   context: SampleContext,
   field: FlowField,
@@ -660,7 +693,14 @@ function sampleCore(
   cellIndices: Int32Array | undefined,
 ): NavigationSampleCode {
   writeZeroDirection(output, outputIndex)
-  if (!Number.isFinite(x) || !Number.isFinite(y)) {
+  const { grid, geometry } = context
+  const radius = grid.radiusM
+  if (!supportedQueryCoordinates(x, y)) {
+    if (cellIndices) cellIndices[offset] = -1
+    return NAVIGATION_SAMPLE_UNREACHABLE
+  }
+  const position = { x, y }
+  if (!insideBoundsForRadius(grid, x, y, agentRadiusM)) {
     if (cellIndices) cellIndices[offset] = -1
     return NAVIGATION_SAMPLE_UNREACHABLE
   }
@@ -669,14 +709,46 @@ function sampleCore(
   const deltaGoalX = goalX - x
   const deltaGoalY = goalY - y
   const captureRadius = agentRadiusM + 1e-9
-  if (
+  const isAtGoal =
     deltaGoalX * deltaGoalX + deltaGoalY * deltaGoalY <=
     captureRadius * captureRadius
-  ) {
-    if (cellIndices) cellIndices[offset] = scalarCellIndex(context.grid, x, y)
-    return NAVIGATION_SAMPLE_AT_GOAL
+  const insideCommonBounds = insideBoundsForRadius(grid, x, y, radius)
+
+  if (!insideCommonBounds) {
+    if (!geometry.pointAllowed(position, agentRadiusM)) {
+      if (cellIndices) cellIndices[offset] = -1
+      return NAVIGATION_SAMPLE_UNREACHABLE
+    }
+    if (cellIndices) cellIndices[offset] = scalarCellIndex(grid, x, y)
+    if (isAtGoal) return NAVIGATION_SAMPLE_AT_GOAL
+    if (field.status !== 'ready' || !field.directions) {
+      return NAVIGATION_SAMPLE_UNREACHABLE
+    }
+    if (agentRadiusM + 1e-9 < field.approachDistanceM) {
+      return NAVIGATION_SAMPLE_AGENT_TOO_SMALL
+    }
+    const recovery = findLocalRecoveryAnchor(
+      context,
+      field,
+      x,
+      y,
+      agentRadiusM,
+    )
+    if (recovery) {
+      output[outputIndex] = recovery.directionX
+      output[outputIndex + 1] = recovery.directionY
+      return NAVIGATION_SAMPLE_OK
+    }
+    return NAVIGATION_SAMPLE_UNREACHABLE
   }
+
   if (field.status !== 'ready' || !field.directions) {
+    if (!geometry.pointAllowed(position, agentRadiusM)) {
+      if (cellIndices) cellIndices[offset] = scalarCellIndex(grid, x, y)
+      return NAVIGATION_SAMPLE_UNREACHABLE
+    }
+    if (cellIndices) cellIndices[offset] = scalarCellIndex(grid, x, y)
+    if (isAtGoal) return NAVIGATION_SAMPLE_AT_GOAL
     return sampleFieldUnavailable(
       context,
       field,
@@ -689,38 +761,7 @@ function sampleCore(
       cellIndices,
     )
   }
-  if (agentRadiusM + 1e-9 < field.approachDistanceM) {
-    if (cellIndices) cellIndices[offset] = scalarCellIndex(context.grid, x, y)
-    return NAVIGATION_SAMPLE_AGENT_TOO_SMALL
-  }
-  const { grid, geometry } = context
-  const radius = grid.radiusM
-  if (!insideBoundsForRadius(grid, x, y, radius)) {
-    const recovery = findLocalRecoveryAnchor(
-      context,
-      field,
-      x,
-      y,
-      agentRadiusM,
-    )
-    if (recovery) {
-      if (cellIndices) cellIndices[offset] = scalarCellIndex(grid, x, y)
-      output[outputIndex] = recovery.directionX
-      output[outputIndex + 1] = recovery.directionY
-      return NAVIGATION_SAMPLE_OK
-    }
-    if (cellIndices) cellIndices[offset] = -1
-    return NAVIGATION_SAMPLE_UNREACHABLE
-  }
-  if (geometry.segmentCount === 0 && field.approachPoint) {
-    const direct = directionToPoint(x, y, field.approachPoint)
-    if (direct.length > 0) {
-      if (cellIndices) cellIndices[offset] = scalarCellIndex(grid, x, y)
-      output[outputIndex] = direct.x
-      output[outputIndex + 1] = direct.y
-      return NAVIGATION_SAMPLE_OK
-    }
-  }
+
   const cellSize = grid.cellSizeM
   const left = grid.bounds.x
   const bottom = grid.bounds.y
@@ -776,24 +817,48 @@ function sampleCore(
   const index01 = row1 * grid.columns + column0
   const index11 = row1 * grid.columns + column1
   const nearWall = grid.nearWall
-  if (
+  const dirty =
     nearWall[baseIndex] === 1 ||
     nearWall[index00] === 1 ||
     nearWall[index10] === 1 ||
     nearWall[index01] === 1 ||
     nearWall[index11] === 1
-  ) {
-    return sampleDirty(
-      context,
-      field,
-      x,
-      y,
-      agentRadiusM,
-      output,
-      outputIndex,
-      offset,
-      cellIndices,
-    )
+
+  if (dirty || agentRadiusM > radius + GEOMETRY_EPSILON) {
+    if (!geometry.pointAllowed(position, agentRadiusM)) {
+      return NAVIGATION_SAMPLE_UNREACHABLE
+    }
+    if (isAtGoal) return NAVIGATION_SAMPLE_AT_GOAL
+    if (agentRadiusM + 1e-9 < field.approachDistanceM) {
+      return NAVIGATION_SAMPLE_AGENT_TOO_SMALL
+    }
+    if (dirty) {
+      return sampleDirty(
+        context,
+        field,
+        x,
+        y,
+        agentRadiusM,
+        output,
+        outputIndex,
+        offset,
+        cellIndices,
+      )
+    }
+  } else {
+    if (isAtGoal) return NAVIGATION_SAMPLE_AT_GOAL
+    if (agentRadiusM + 1e-9 < field.approachDistanceM) {
+      return NAVIGATION_SAMPLE_AGENT_TOO_SMALL
+    }
+  }
+
+  if (geometry.segmentCount === 0 && field.approachPoint) {
+    const direct = directionToPoint(x, y, field.approachPoint)
+    if (direct.length > 0) {
+      output[outputIndex] = direct.x
+      output[outputIndex + 1] = direct.y
+      return NAVIGATION_SAMPLE_OK
+    }
   }
 
   const directions = field.directions
@@ -1259,7 +1324,7 @@ class NavigationSystemImpl implements NavigationSystem {
     if (
       distanceSquared(startPosition, field.goalPosition) <=
         captureRadius * captureRadius &&
-      this.geometry.pointAllowed(startPosition, 0)
+      this.geometry.pointAllowed(startPosition, agentRadiusM)
     ) {
       return {
         goalPointId,
