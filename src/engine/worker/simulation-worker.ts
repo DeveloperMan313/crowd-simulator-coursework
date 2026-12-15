@@ -276,6 +276,9 @@ export class SimulationWorkerRuntime {
           raw as ControllerToWorkerMessage & { kind: 'requestAnalytics' },
         )
         return
+      case 'requestResearchReport':
+        this.handleResearchReport(message.runId, message.requestId)
+        return
       case 'requestAnalyticsReport':
         this.handleRequestAnalyticsReport(
           raw as ControllerToWorkerMessage & {
@@ -1017,6 +1020,37 @@ export class SimulationWorkerRuntime {
       run.status,
     )
     this.emitZoneAnalytics(run, requestId)
+  }
+
+  private handleResearchReport(runId: unknown, id: unknown): void {
+    const requestId = typeof id === 'string' ? id : undefined
+    const command = 'requestResearchReport'
+    const run = this.resolveRunForCommand(runId, requestId, command)
+    if (!run) return
+    if (run.status !== 'paused' && run.status !== 'completed') {
+      this.emitCommandResult(
+        run.runId, requestId, command, false, run.status, 'NOT_PAUSED',
+        'Статистика переходов доступна на паузе или после завершения',
+      )
+      return
+    }
+    try {
+      this.emit({
+        protocolVersion: SIMULATION_PROTOCOL_VERSION,
+        kind: 'commandResult',
+        runId: run.runId,
+        ...(requestId !== undefined ? { requestId } : {}),
+        command,
+        ok: true,
+        status: run.status,
+        researchReport: run.simulation.getResearchReport(),
+      })
+    } catch (error) {
+      this.emitCommandResult(
+        run.runId, requestId, command, false, run.status,
+        'RESEARCH_REPORT_FAILED', errorMessage(error),
+      )
+    }
   }
 
   private handleRequestAnalyticsReport(message: {

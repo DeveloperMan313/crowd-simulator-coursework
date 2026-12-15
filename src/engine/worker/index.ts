@@ -22,6 +22,7 @@ export {
   type RecordingExportMessage,
   type RequestAnalyticsMessage,
   type RequestAnalyticsReportMessage,
+  type RequestResearchReportMessage,
   type RequestFlowFieldMessage,
   type RequestSnapshotMessage,
   type ResetMessage,

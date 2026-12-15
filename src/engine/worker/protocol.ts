@@ -16,6 +16,7 @@ import type {
   ZoneAnalyticsSummary,
 } from '@/engine/analytics'
 import type { AnalyticsEntity } from '@/models/analytics'
+import type { ResearchReport } from '@/engine/research'
 import type { ExperimentPeriod } from '@/models/schedule'
 import type {
   FlowFieldViewField,
@@ -82,6 +83,10 @@ export interface RequestAnalyticsMessage extends CommandEnvelope {
   readonly kind: 'requestAnalytics'
 }
 
+export interface RequestResearchReportMessage extends CommandEnvelope {
+  readonly kind: 'requestResearchReport'
+}
+
 export interface RequestAnalyticsReportMessage extends CommandEnvelope {
   readonly kind: 'requestAnalyticsReport'
   readonly meta?: SimulationAnalyticsReportMetaInput
@@ -115,6 +120,7 @@ export type SimulationCommandKind =
   | 'deleteZone'
   | 'requestAnalytics'
   | 'requestAnalyticsReport'
+  | 'requestResearchReport'
   | 'exportRecording'
   | 'requestFlowField'
 
@@ -131,6 +137,7 @@ export type ControllerToWorkerMessage =
   | DeleteZoneMessage
   | RequestAnalyticsMessage
   | RequestAnalyticsReportMessage
+  | RequestResearchReportMessage
   | ExportRecordingMessage
   | RequestFlowFieldMessage
   | AckSnapshotMessage
@@ -193,6 +200,7 @@ export interface SnapshotMessage extends ProtocolEnvelope {
 
 export interface CommandResultMessage extends ProtocolEnvelope {
   readonly kind: 'commandResult'
+  readonly researchReport?: ResearchReport
   readonly runId: string | null
   readonly requestId?: string
   readonly command: SimulationCommandKind

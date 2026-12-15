@@ -5,6 +5,7 @@ import {
   type ZoneAnalyticsSummary,
 } from '@/engine/analytics'
 import { SimulationRecorder } from '@/engine/recording'
+import { ResearchAccumulator, type ResearchReport } from '@/engine/research'
 import { buildFlowFieldViewSnapshot } from '@/engine/flow-field-view/snapshot'
 import type {
   FlowFieldViewField,
@@ -70,6 +71,7 @@ export class SimulationRun {
 
   private navigation: SimulationNavigationAdapter | null = null
   private schedule: ScheduleRoomController | null = null
+  private research: ResearchAccumulator | null = null
   private physics: SimulationPhysicsAdapter | null = null
   private directionX: Float64Array | null = null
   private directionY: Float64Array | null = null
@@ -369,6 +371,11 @@ export class SimulationRun {
     return this.analytics.currentModelTimeMs
   }
 
+  getResearchReport(): ResearchReport {
+    if (!this.research) throw new Error('Расчёт ещё не подготовлен')
+    return this.research.report(this.modelTimeMs)
+  }
+
   getAnalyticsSummaries(): readonly ZoneAnalyticsSummary[] {
     return this.analytics.listZoneSummaries()
   }
@@ -563,6 +570,7 @@ export class SimulationRun {
       roomEvents: scheduleResult.events,
       exitPlacements: scheduleResult.exitPlacements,
     }
+    this.research!.observe(scheduleResult)
     this.analytics.observeStep(observation)
     this.observeRecording(observation)
     this.hooks?.onStep?.(observation)
@@ -688,6 +696,7 @@ export class SimulationRun {
       this.physics.reset(initialState)
     }
     this.schedule = schedule
+    this.research = new ResearchAccumulator(schedule)
     this.stepCount = 0
     this.activeMask = new Uint8Array(initial.activeMask)
     this.goalPointIds = [...initial.goalPointIds]

@@ -11,6 +11,7 @@ import {
   type SimulationRunStatus,
   type SimulationSpeed,
 } from '@/engine/core'
+import type { ResearchReport } from '@/engine/research'
 import type {
   ZoneAnalyticsConfig,
   ZoneAnalyticsSummary,
@@ -513,6 +514,14 @@ export class SimulationController {
 
   requestAnalytics(): Promise<SimulationCommandResult> {
     return this.sendCommand('requestAnalytics', {})
+  }
+
+  async requestResearchReport(): Promise<ResearchReport> {
+    const result = await this.sendCommand('requestResearchReport', {})
+    if (!result.ok || !result.researchReport) {
+      throw new Error(result.message ?? 'Не удалось получить статистику переходов')
+    }
+    return result.researchReport
   }
 
   requestAnalyticsReport(
@@ -1065,6 +1074,12 @@ export class SimulationController {
       const pending = this.pendingCommands.get(message.requestId)
       if (pending) {
         const result = this.toPublicResult(message)
+        if (pending.command === 'requestResearchReport') {
+          if (message.runId !== pending.runId || message.command !== pending.command) return
+          this.pendingCommands.delete(message.requestId)
+          pending.resolve({ ...result, researchReport: message.researchReport })
+          return
+        }
         if (message.runId === this.state.runId && message.runId !== null) {
           this.state = this.withStatus(message.status)
         }

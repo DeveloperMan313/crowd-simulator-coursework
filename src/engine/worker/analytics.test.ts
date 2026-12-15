@@ -177,6 +177,29 @@ class ManualWorkerBridge implements SimulationWorkerLike {
   }
 }
 
+it('передаёт статистику только по запросу на паузе и после завершения', async () => {
+  const worker = new ManualWorkerBridge()
+  const controller = new SimulationController({ worker })
+  await expect(controller.requestResearchReport()).rejects.toThrow('Нет активного запуска')
+  await controller.launch(movingAnalyticsInput([], true))
+  worker.timer.advance(0)
+  await expect(controller.requestResearchReport()).rejects.toThrow('на паузе')
+  worker.timer.advance(5000)
+  await controller.pause()
+  expect(worker.received.some(message => 'researchReport' in message)).toBe(false)
+  const paused = await controller.requestResearchReport()
+  expect(paused.summary.arrivedCount).toBe(1)
+  await controller.reset()
+  expect((await controller.requestResearchReport()).summary.arrivedCount).toBe(0)
+  await controller.launch(movingAnalyticsInput([], false))
+  worker.timer.advance(0)
+  expect(controller.status).toBe('completed')
+  const completed = await controller.requestResearchReport()
+  expect(completed.trips).toEqual(paused.trips)
+  expect(completed.modelTimeMs).toBeGreaterThan(paused.modelTimeMs)
+  controller.dispose()
+})
+
 describe('зоны аналитики в Worker и контроллере', () => {
   it('наблюдает вне→внутри→вне за первые два шага через Worker и отдаёт отчёт на паузе', () => {
     const zones = [
