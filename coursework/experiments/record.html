@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Записи опытов · 30 Гц</title>
+  <style>
+    body { font: 16px/1.5 system-ui; margin: 2rem auto; padding: 0 1rem; max-width: 1050px; color: #162e41 }
+    button,input { font: inherit; margin-right: .5rem }
+    button:enabled { cursor: pointer; background: #075c63; color: white; border: 2px solid #075c63 }
+    table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums }
+    td { padding: .35rem; border-bottom: 1px solid #bccbd5; overflow-wrap: anywhere }
+    a { display: inline-block; margin-right: .8rem; color: #075c63 }
+  </style>
+</head>
+<body>
+  <h1>Записи опытов · 30 Гц</h1>
+  <p>ГУК: снимки через 1 с, старт в 09:55. Для перехода между парами перемотайте к 10:00–10:07.
+    Проёмы: снимки через 0,1 с. Открывайте файлы в разделе «Записи».</p>
+  <p>Скачайте файлы до закрытия или обновления вкладки. Части большого файла соедините по порядку.</p>
+  <label>Воркеры <input id="workers" type="number" min="1" max="20" value="3"></label>
+  <button id="start" disabled>Записать все 20</button>
+  <strong id="status">Загрузка эталона…</strong>
+  <table><tbody id="rows"></tbody></table>
+  <script type="module" src="./scripts/record-page.ts"></script>
+</body>
+</html>
