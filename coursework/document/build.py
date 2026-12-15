@@ -246,10 +246,23 @@ def formula(doc, node, number):
     p.add_run(f"\t({number})")
 
 
-def inline(p, text):
+def inline(p, text, *, appendix=False):
+    if appendix:
+        heading = p.style.name == "Heading 1"
+        f = p.paragraph_format
+        f.alignment = Align.LEFT
+        f.first_line_indent, f.left_indent = Pt(0), Mm(6)
+        f.space_before, f.space_after = Pt(3), Pt(0)
+        f.line_spacing = 1.43
+        if heading or text == "(электронное)":
+            r = p.add_run(text)
+            r.bold, r.font.size = True, Pt(14)
+            return
     pos = 0
     for match in INLINE.finditer(text):
-        p.add_run(text[pos:match.start()])
+        prefix = p.add_run(text[pos:match.start()])
+        if appendix and prefix.text.strip() == "URL:":
+            prefix.bold, prefix.font.size = True, Pt(14)
         token = match[0]
         if token.startswith("`"):
             r = p.add_run(token[1:-1])
@@ -262,7 +275,12 @@ def inline(p, text):
             # Точки переноса только в подписи: адрес в отношениях DOCX остаётся целым.
             scheme, address = url.split("://", 1)
             label = scheme + "://" + re.sub(r"([/_?&=-])", r"\1" + "\u200b", address)
-            link.append(p.add_run(label)._r)
+            r = p.add_run(url if appendix else label)
+            if appendix:
+                r.bold, r.font.size = True, Pt(12)
+                r.underline = True
+                r.font.color.rgb = RGBColor.from_string("1155CC")
+            link.append(r._r)
             p._p.append(link)
             p.add_run(token[len(url):])
         pos = match.end()
@@ -285,6 +303,7 @@ def compose(parts, headings, formulas, pages, count, args):
     doc = start_document(count, args.spacing)
     math = iter(formulas)
     idx = 0
+    appendix = False
     for i, (kind, value) in enumerate(parts):
         if kind == "heading":
             level, text = value
@@ -293,7 +312,12 @@ def compose(parts, headings, formulas, pages, count, args):
             p = doc.add_heading(level=level)
             p.paragraph_format.page_break_before = level == 1 and idx > 0
             p._p.append(element("bookmarkStart", id=idx, name=f"section{idx}"))
-            p.add_run(text)
+            if level == 1:
+                appendix = text == "Приложение А. Код программы"
+            if appendix and level == 1:
+                inline(p, text, appendix=True)
+            else:
+                p.add_run(text)
             p._p.append(element("bookmarkEnd", id=idx))
             idx += 1
         elif kind == "image":
@@ -316,7 +340,7 @@ def compose(parts, headings, formulas, pages, count, args):
             r.font.name, r.font.size = "Courier New", Pt(10.5)
         else:
             p = doc.add_paragraph()
-            inline(p, value)
+            inline(p, value, appendix=appendix)
             if i > 0 and parts[i - 1][0] == "math" and not p.style.paragraph_format.widow_control:
                 p.paragraph_format.widow_control = True
             if kind == "item":
