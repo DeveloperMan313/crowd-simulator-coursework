@@ -1,0 +1,213 @@
+{
+  "kind": "group",
+  "version": 1,
+  "data": {
+    "id": "iu5c-92b",
+    "name": "ИУ5Ц-92Б",
+    "members": [
+      {
+        "id": "iu5c-92b-1",
+        "fullName": "Студент Номер 233",
+        "radiusM": 0.3,
+        "maxSpeedMps": 1,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "iu5c-92b-2",
+        "fullName": "Студент Номер 234",
+        "radiusM": 0.24,
+        "maxSpeedMps": 1.72,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "iu5c-92b-3",
+        "fullName": "Студент Номер 235",
+        "radiusM": 0.31,
+        "maxSpeedMps": 1.4,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "iu5c-92b-4",
+        "fullName": "Студент Номер 236",
+        "radiusM": 0.33,
+        "maxSpeedMps": 1.33,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "iu5c-92b-5",
+        "fullName": "Студент Номер 237",
+        "radiusM": 0.35,
+        "maxSpeedMps": 1.56,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "iu5c-92b-6",
+        "fullName": "Студент Номер 238",
+        "radiusM": 0.34,
+        "maxSpeedMps": 1.04,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "iu5c-92b-7",
+        "fullName": "Студент Номер 239",
+        "radiusM": 0.35,
+        "maxSpeedMps": 1.57,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "iu5c-92b-8",
+        "fullName": "Студент Номер 240",
+        "radiusM": 0.24,
+        "maxSpeedMps": 1.01,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "iu5c-92b-9",
+        "fullName": "Студент Номер 241",
+        "radiusM": 0.22,
+        "maxSpeedMps": 1.74,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "iu5c-92b-10",
+        "fullName": "Студент Номер 242",
+        "radiusM": 0.25,
+        "maxSpeedMps": 1.44,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "iu5c-92b-11",
+        "fullName": "Студент Номер 243",
+        "radiusM": 0.21,
+        "maxSpeedMps": 1.39,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "iu5c-92b-12",
+        "fullName": "Студент Номер 244",
+        "radiusM": 0.22,
+        "maxSpeedMps": 1.06,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "iu5c-92b-13",
+        "fullName": "Студент Номер 245",
+        "radiusM": 0.34,
+        "maxSpeedMps": 1.48,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "iu5c-92b-14",
+        "fullName": "Студент Номер 246",
+        "radiusM": 0.27,
+        "maxSpeedMps": 1,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "iu5c-92b-15",
+        "fullName": "Студент Номер 247",
+        "radiusM": 0.27,
+        "maxSpeedMps": 1.46,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "iu5c-92b-16",
+        "fullName": "Студент Номер 248",
+        "radiusM": 0.25,
+        "maxSpeedMps": 1.62,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "iu5c-92b-17",
+        "fullName": "Студент Номер 249",
+        "radiusM": 0.22,
+        "maxSpeedMps": 1.79,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "iu5c-92b-18",
+        "fullName": "Студент Номер 250",
+        "radiusM": 0.32,
+        "maxSpeedMps": 1.15,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "iu5c-92b-19",
+        "fullName": "Студент Номер 251",
+        "radiusM": 0.33,
+        "maxSpeedMps": 1.54,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "iu5c-92b-20",
+        "fullName": "Студент Номер 252",
+        "radiusM": 0.25,
+        "maxSpeedMps": 1.04,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "iu5c-92b-21",
+        "fullName": "Студент Номер 253",
+        "radiusM": 0.31,
+        "maxSpeedMps": 1.54,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "iu5c-92b-22",
+        "fullName": "Студент Номер 254",
+        "radiusM": 0.3,
+        "maxSpeedMps": 1.7,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "iu5c-92b-23",
+        "fullName": "Студент Номер 255",
+        "radiusM": 0.34,
+        "maxSpeedMps": 1.76,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "iu5c-92b-24",
+        "fullName": "Студент Номер 256",
+        "radiusM": 0.26,
+        "maxSpeedMps": 1.06,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "iu5c-92b-25",
+        "fullName": "Студент Номер 257",
+        "radiusM": 0.34,
+        "maxSpeedMps": 1.56,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "iu5c-92b-26",
+        "fullName": "Студент Номер 258",
+        "radiusM": 0.34,
+        "maxSpeedMps": 1.32,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "iu5c-92b-27",
+        "fullName": "Студент Номер 259",
+        "radiusM": 0.33,
+        "maxSpeedMps": 1.57,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "iu5c-92b-28",
+        "fullName": "Студент Номер 260",
+        "radiusM": 0.28,
+        "maxSpeedMps": 1.72,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "iu5c-92b-29",
+        "fullName": "Студент Номер 261",
+        "radiusM": 0.35,
+        "maxSpeedMps": 1.78,
+        "accelerationMps2": 1.5
+      }
+    ]
+  }
+}

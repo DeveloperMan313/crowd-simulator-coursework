@@ -1,0 +1,361 @@
+{
+  "kind": "schedule",
+  "version": 1,
+  "data": {
+    "id": "guk",
+    "name": "ГУК: 524 → 515ю (174 + 50)",
+    "mapId": "guk-floor5",
+    "experiment": {
+      "start": "2026-12-16T09:55",
+      "end": "2026-12-16T10:25"
+    },
+    "groupBindings": [
+      {
+        "groupId": "iu5-71b",
+        "startPointId": "staging",
+        "count": 18
+      },
+      {
+        "groupId": "iu5-72b",
+        "startPointId": "staging",
+        "count": 18
+      },
+      {
+        "groupId": "iu5-73b",
+        "startPointId": "staging",
+        "count": 18
+      },
+      {
+        "groupId": "iu5-74b",
+        "startPointId": "staging",
+        "count": 18
+      },
+      {
+        "groupId": "iu5-75b",
+        "startPointId": "staging",
+        "count": 17
+      },
+      {
+        "groupId": "iu5-76b",
+        "startPointId": "staging",
+        "count": 17
+      },
+      {
+        "groupId": "iu5i-71b",
+        "startPointId": "staging",
+        "count": 17
+      },
+      {
+        "groupId": "iu5c-91b",
+        "startPointId": "staging",
+        "count": 17
+      },
+      {
+        "groupId": "iu5c-92b",
+        "startPointId": "staging",
+        "count": 17
+      },
+      {
+        "groupId": "iu5c-93b",
+        "startPointId": "staging",
+        "count": 17
+      },
+      {
+        "groupId": "counter",
+        "startPointId": "counter-start",
+        "count": 50
+      }
+    ],
+    "records": [
+      {
+        "id": "iu5-71b-1",
+        "groupId": "iu5-71b",
+        "destinationPointId": "room-524",
+        "interval": {
+          "start": "08:30",
+          "end": "10:00"
+        },
+        "rule": {
+          "kind": "date",
+          "date": "2026-12-16"
+        }
+      },
+      {
+        "id": "iu5-71b-2",
+        "groupId": "iu5-71b",
+        "destinationPointId": "room-515y",
+        "interval": {
+          "start": "10:10",
+          "end": "11:40"
+        },
+        "rule": {
+          "kind": "date",
+          "date": "2026-12-16"
+        }
+      },
+      {
+        "id": "iu5-72b-1",
+        "groupId": "iu5-72b",
+        "destinationPointId": "room-524",
+        "interval": {
+          "start": "08:30",
+          "end": "10:00"
+        },
+        "rule": {
+          "kind": "date",
+          "date": "2026-12-16"
+        }
+      },
+      {
+        "id": "iu5-72b-2",
+        "groupId": "iu5-72b",
+        "destinationPointId": "room-515y",
+        "interval": {
+          "start": "10:10",
+          "end": "11:40"
+        },
+        "rule": {
+          "kind": "date",
+          "date": "2026-12-16"
+        }
+      },
+      {
+        "id": "iu5-73b-1",
+        "groupId": "iu5-73b",
+        "destinationPointId": "room-524",
+        "interval": {
+          "start": "08:30",
+          "end": "10:00"
+        },
+        "rule": {
+          "kind": "date",
+          "date": "2026-12-16"
+        }
+      },
+      {
+        "id": "iu5-73b-2",
+        "groupId": "iu5-73b",
+        "destinationPointId": "room-515y",
+        "interval": {
+          "start": "10:10",
+          "end": "11:40"
+        },
+        "rule": {
+          "kind": "date",
+          "date": "2026-12-16"
+        }
+      },
+      {
+        "id": "iu5-74b-1",
+        "groupId": "iu5-74b",
+        "destinationPointId": "room-524",
+        "interval": {
+          "start": "08:30",
+          "end": "10:00"
+        },
+        "rule": {
+          "kind": "date",
+          "date": "2026-12-16"
+        }
+      },
+      {
+        "id": "iu5-74b-2",
+        "groupId": "iu5-74b",
+        "destinationPointId": "room-515y",
+        "interval": {
+          "start": "10:10",
+          "end": "11:40"
+        },
+        "rule": {
+          "kind": "date",
+          "date": "2026-12-16"
+        }
+      },
+      {
+        "id": "iu5-75b-1",
+        "groupId": "iu5-75b",
+        "destinationPointId": "room-524",
+        "interval": {
+          "start": "08:30",
+          "end": "10:00"
+        },
+        "rule": {
+          "kind": "date",
+          "date": "2026-12-16"
+        }
+      },
+      {
+        "id": "iu5-75b-2",
+        "groupId": "iu5-75b",
+        "destinationPointId": "room-515y",
+        "interval": {
+          "start": "10:10",
+          "end": "11:40"
+        },
+        "rule": {
+          "kind": "date",
+          "date": "2026-12-16"
+        }
+      },
+      {
+        "id": "iu5-76b-1",
+        "groupId": "iu5-76b",
+        "destinationPointId": "room-524",
+        "interval": {
+          "start": "08:30",
+          "end": "10:00"
+        },
+        "rule": {
+          "kind": "date",
+          "date": "2026-12-16"
+        }
+      },
+      {
+        "id": "iu5-76b-2",
+        "groupId": "iu5-76b",
+        "destinationPointId": "room-515y",
+        "interval": {
+          "start": "10:10",
+          "end": "11:40"
+        },
+        "rule": {
+          "kind": "date",
+          "date": "2026-12-16"
+        }
+      },
+      {
+        "id": "iu5i-71b-1",
+        "groupId": "iu5i-71b",
+        "destinationPointId": "room-524",
+        "interval": {
+          "start": "08:30",
+          "end": "10:00"
+        },
+        "rule": {
+          "kind": "date",
+          "date": "2026-12-16"
+        }
+      },
+      {
+        "id": "iu5i-71b-2",
+        "groupId": "iu5i-71b",
+        "destinationPointId": "room-515y",
+        "interval": {
+          "start": "10:10",
+          "end": "11:40"
+        },
+        "rule": {
+          "kind": "date",
+          "date": "2026-12-16"
+        }
+      },
+      {
+        "id": "iu5c-91b-1",
+        "groupId": "iu5c-91b",
+        "destinationPointId": "room-524",
+        "interval": {
+          "start": "08:30",
+          "end": "10:00"
+        },
+        "rule": {
+          "kind": "date",
+          "date": "2026-12-16"
+        }
+      },
+      {
+        "id": "iu5c-91b-2",
+        "groupId": "iu5c-91b",
+        "destinationPointId": "room-515y",
+        "interval": {
+          "start": "10:10",
+          "end": "11:40"
+        },
+        "rule": {
+          "kind": "date",
+          "date": "2026-12-16"
+        }
+      },
+      {
+        "id": "iu5c-92b-1",
+        "groupId": "iu5c-92b",
+        "destinationPointId": "room-524",
+        "interval": {
+          "start": "08:30",
+          "end": "10:00"
+        },
+        "rule": {
+          "kind": "date",
+          "date": "2026-12-16"
+        }
+      },
+      {
+        "id": "iu5c-92b-2",
+        "groupId": "iu5c-92b",
+        "destinationPointId": "room-515y",
+        "interval": {
+          "start": "10:10",
+          "end": "11:40"
+        },
+        "rule": {
+          "kind": "date",
+          "date": "2026-12-16"
+        }
+      },
+      {
+        "id": "iu5c-93b-1",
+        "groupId": "iu5c-93b",
+        "destinationPointId": "room-524",
+        "interval": {
+          "start": "08:30",
+          "end": "10:00"
+        },
+        "rule": {
+          "kind": "date",
+          "date": "2026-12-16"
+        }
+      },
+      {
+        "id": "iu5c-93b-2",
+        "groupId": "iu5c-93b",
+        "destinationPointId": "room-515y",
+        "interval": {
+          "start": "10:10",
+          "end": "11:40"
+        },
+        "rule": {
+          "kind": "date",
+          "date": "2026-12-16"
+        }
+      },
+      {
+        "id": "counter-1",
+        "groupId": "counter",
+        "destinationPointId": "counter-start",
+        "interval": {
+          "start": "08:30",
+          "end": "10:00"
+        },
+        "rule": {
+          "kind": "date",
+          "date": "2026-12-16"
+        }
+      },
+      {
+        "id": "counter-2",
+        "groupId": "counter",
+        "destinationPointId": "counter-end",
+        "interval": {
+          "start": "10:10",
+          "end": "11:40"
+        },
+        "rule": {
+          "kind": "date",
+          "date": "2026-12-16"
+        }
+      }
+    ],
+    "settings": {
+      "pathTimeMargin": 1.2
+    }
+  }
+}

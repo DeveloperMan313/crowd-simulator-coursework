@@ -1,0 +1,1060 @@
+{
+  "kind": "group",
+  "version": 1,
+  "data": {
+    "id": "counter",
+    "name": "Встречные (модель)",
+    "members": [
+      {
+        "id": "counter-1",
+        "fullName": "Студент Номер 291",
+        "radiusM": 0.22,
+        "maxSpeedMps": 1.5,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-2",
+        "fullName": "Студент Номер 292",
+        "radiusM": 0.22,
+        "maxSpeedMps": 1.11,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-3",
+        "fullName": "Студент Номер 293",
+        "radiusM": 0.31,
+        "maxSpeedMps": 1.46,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-4",
+        "fullName": "Студент Номер 294",
+        "radiusM": 0.3,
+        "maxSpeedMps": 1.68,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-5",
+        "fullName": "Студент Номер 295",
+        "radiusM": 0.29,
+        "maxSpeedMps": 1.31,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-6",
+        "fullName": "Студент Номер 296",
+        "radiusM": 0.31,
+        "maxSpeedMps": 1.54,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-7",
+        "fullName": "Студент Номер 297",
+        "radiusM": 0.34,
+        "maxSpeedMps": 1.4,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-8",
+        "fullName": "Студент Номер 298",
+        "radiusM": 0.24,
+        "maxSpeedMps": 1.29,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-9",
+        "fullName": "Студент Номер 299",
+        "radiusM": 0.2,
+        "maxSpeedMps": 1.47,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-10",
+        "fullName": "Студент Номер 300",
+        "radiusM": 0.3,
+        "maxSpeedMps": 1.29,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-11",
+        "fullName": "Студент Номер 301",
+        "radiusM": 0.28,
+        "maxSpeedMps": 1.16,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-12",
+        "fullName": "Студент Номер 302",
+        "radiusM": 0.26,
+        "maxSpeedMps": 1.58,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-13",
+        "fullName": "Студент Номер 303",
+        "radiusM": 0.32,
+        "maxSpeedMps": 1.33,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-14",
+        "fullName": "Студент Номер 304",
+        "radiusM": 0.22,
+        "maxSpeedMps": 1.72,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-15",
+        "fullName": "Студент Номер 305",
+        "radiusM": 0.32,
+        "maxSpeedMps": 1.72,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-16",
+        "fullName": "Студент Номер 306",
+        "radiusM": 0.24,
+        "maxSpeedMps": 1.78,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-17",
+        "fullName": "Студент Номер 307",
+        "radiusM": 0.27,
+        "maxSpeedMps": 1.57,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-18",
+        "fullName": "Студент Номер 308",
+        "radiusM": 0.24,
+        "maxSpeedMps": 1.51,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-19",
+        "fullName": "Студент Номер 309",
+        "radiusM": 0.25,
+        "maxSpeedMps": 1.58,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-20",
+        "fullName": "Студент Номер 310",
+        "radiusM": 0.27,
+        "maxSpeedMps": 1.56,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-21",
+        "fullName": "Студент Номер 311",
+        "radiusM": 0.32,
+        "maxSpeedMps": 1.71,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-22",
+        "fullName": "Студент Номер 312",
+        "radiusM": 0.23,
+        "maxSpeedMps": 1.04,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-23",
+        "fullName": "Студент Номер 313",
+        "radiusM": 0.33,
+        "maxSpeedMps": 1.02,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-24",
+        "fullName": "Студент Номер 314",
+        "radiusM": 0.26,
+        "maxSpeedMps": 1.51,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-25",
+        "fullName": "Студент Номер 315",
+        "radiusM": 0.35,
+        "maxSpeedMps": 1.35,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-26",
+        "fullName": "Студент Номер 316",
+        "radiusM": 0.3,
+        "maxSpeedMps": 1.25,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-27",
+        "fullName": "Студент Номер 317",
+        "radiusM": 0.22,
+        "maxSpeedMps": 1.29,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-28",
+        "fullName": "Студент Номер 318",
+        "radiusM": 0.22,
+        "maxSpeedMps": 1.12,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-29",
+        "fullName": "Студент Номер 319",
+        "radiusM": 0.2,
+        "maxSpeedMps": 1.46,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-30",
+        "fullName": "Студент Номер 320",
+        "radiusM": 0.31,
+        "maxSpeedMps": 1.21,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-31",
+        "fullName": "Студент Номер 321",
+        "radiusM": 0.21,
+        "maxSpeedMps": 1.29,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-32",
+        "fullName": "Студент Номер 322",
+        "radiusM": 0.3,
+        "maxSpeedMps": 1.65,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-33",
+        "fullName": "Студент Номер 323",
+        "radiusM": 0.29,
+        "maxSpeedMps": 1.06,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-34",
+        "fullName": "Студент Номер 324",
+        "radiusM": 0.33,
+        "maxSpeedMps": 1.47,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-35",
+        "fullName": "Студент Номер 325",
+        "radiusM": 0.31,
+        "maxSpeedMps": 1.38,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-36",
+        "fullName": "Студент Номер 326",
+        "radiusM": 0.22,
+        "maxSpeedMps": 1.28,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-37",
+        "fullName": "Студент Номер 327",
+        "radiusM": 0.23,
+        "maxSpeedMps": 1.76,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-38",
+        "fullName": "Студент Номер 328",
+        "radiusM": 0.3,
+        "maxSpeedMps": 1.78,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-39",
+        "fullName": "Студент Номер 329",
+        "radiusM": 0.29,
+        "maxSpeedMps": 1.32,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-40",
+        "fullName": "Студент Номер 330",
+        "radiusM": 0.22,
+        "maxSpeedMps": 1.75,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-41",
+        "fullName": "Студент Номер 331",
+        "radiusM": 0.24,
+        "maxSpeedMps": 1.28,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-42",
+        "fullName": "Студент Номер 332",
+        "radiusM": 0.3,
+        "maxSpeedMps": 1.39,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-43",
+        "fullName": "Студент Номер 333",
+        "radiusM": 0.22,
+        "maxSpeedMps": 1.01,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-44",
+        "fullName": "Студент Номер 334",
+        "radiusM": 0.29,
+        "maxSpeedMps": 1.45,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-45",
+        "fullName": "Студент Номер 335",
+        "radiusM": 0.21,
+        "maxSpeedMps": 1.31,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-46",
+        "fullName": "Студент Номер 336",
+        "radiusM": 0.25,
+        "maxSpeedMps": 1.45,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-47",
+        "fullName": "Студент Номер 337",
+        "radiusM": 0.22,
+        "maxSpeedMps": 1.18,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-48",
+        "fullName": "Студент Номер 338",
+        "radiusM": 0.21,
+        "maxSpeedMps": 1.03,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-49",
+        "fullName": "Студент Номер 339",
+        "radiusM": 0.35,
+        "maxSpeedMps": 1.04,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-50",
+        "fullName": "Студент Номер 340",
+        "radiusM": 0.21,
+        "maxSpeedMps": 1.48,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-51",
+        "fullName": "Студент Номер 341",
+        "radiusM": 0.21,
+        "maxSpeedMps": 1.35,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-52",
+        "fullName": "Студент Номер 342",
+        "radiusM": 0.26,
+        "maxSpeedMps": 1.75,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-53",
+        "fullName": "Студент Номер 343",
+        "radiusM": 0.21,
+        "maxSpeedMps": 1.32,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-54",
+        "fullName": "Студент Номер 344",
+        "radiusM": 0.26,
+        "maxSpeedMps": 1.26,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-55",
+        "fullName": "Студент Номер 345",
+        "radiusM": 0.34,
+        "maxSpeedMps": 1.23,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-56",
+        "fullName": "Студент Номер 346",
+        "radiusM": 0.31,
+        "maxSpeedMps": 1.29,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-57",
+        "fullName": "Студент Номер 347",
+        "radiusM": 0.2,
+        "maxSpeedMps": 1.47,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-58",
+        "fullName": "Студент Номер 348",
+        "radiusM": 0.28,
+        "maxSpeedMps": 1.73,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-59",
+        "fullName": "Студент Номер 349",
+        "radiusM": 0.32,
+        "maxSpeedMps": 1.25,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-60",
+        "fullName": "Студент Номер 350",
+        "radiusM": 0.26,
+        "maxSpeedMps": 1.52,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-61",
+        "fullName": "Студент Номер 351",
+        "radiusM": 0.27,
+        "maxSpeedMps": 1.39,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-62",
+        "fullName": "Студент Номер 352",
+        "radiusM": 0.35,
+        "maxSpeedMps": 1.56,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-63",
+        "fullName": "Студент Номер 353",
+        "radiusM": 0.33,
+        "maxSpeedMps": 1.42,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-64",
+        "fullName": "Студент Номер 354",
+        "radiusM": 0.25,
+        "maxSpeedMps": 1.53,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-65",
+        "fullName": "Студент Номер 355",
+        "radiusM": 0.27,
+        "maxSpeedMps": 1.29,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-66",
+        "fullName": "Студент Номер 356",
+        "radiusM": 0.27,
+        "maxSpeedMps": 1.76,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-67",
+        "fullName": "Студент Номер 357",
+        "radiusM": 0.24,
+        "maxSpeedMps": 1.68,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-68",
+        "fullName": "Студент Номер 358",
+        "radiusM": 0.22,
+        "maxSpeedMps": 1.01,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-69",
+        "fullName": "Студент Номер 359",
+        "radiusM": 0.31,
+        "maxSpeedMps": 1.3,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-70",
+        "fullName": "Студент Номер 360",
+        "radiusM": 0.34,
+        "maxSpeedMps": 1.52,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-71",
+        "fullName": "Студент Номер 361",
+        "radiusM": 0.34,
+        "maxSpeedMps": 1.52,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-72",
+        "fullName": "Студент Номер 362",
+        "radiusM": 0.34,
+        "maxSpeedMps": 1.19,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-73",
+        "fullName": "Студент Номер 363",
+        "radiusM": 0.25,
+        "maxSpeedMps": 1.03,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-74",
+        "fullName": "Студент Номер 364",
+        "radiusM": 0.32,
+        "maxSpeedMps": 1.37,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-75",
+        "fullName": "Студент Номер 365",
+        "radiusM": 0.28,
+        "maxSpeedMps": 1.32,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-76",
+        "fullName": "Студент Номер 366",
+        "radiusM": 0.28,
+        "maxSpeedMps": 1.31,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-77",
+        "fullName": "Студент Номер 367",
+        "radiusM": 0.26,
+        "maxSpeedMps": 1.38,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-78",
+        "fullName": "Студент Номер 368",
+        "radiusM": 0.33,
+        "maxSpeedMps": 1.48,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-79",
+        "fullName": "Студент Номер 369",
+        "radiusM": 0.21,
+        "maxSpeedMps": 1.02,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-80",
+        "fullName": "Студент Номер 370",
+        "radiusM": 0.28,
+        "maxSpeedMps": 1.7,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-81",
+        "fullName": "Студент Номер 371",
+        "radiusM": 0.22,
+        "maxSpeedMps": 1.48,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-82",
+        "fullName": "Студент Номер 372",
+        "radiusM": 0.33,
+        "maxSpeedMps": 1.58,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-83",
+        "fullName": "Студент Номер 373",
+        "radiusM": 0.29,
+        "maxSpeedMps": 1.73,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-84",
+        "fullName": "Студент Номер 374",
+        "radiusM": 0.24,
+        "maxSpeedMps": 1.47,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-85",
+        "fullName": "Студент Номер 375",
+        "radiusM": 0.28,
+        "maxSpeedMps": 1.02,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-86",
+        "fullName": "Студент Номер 376",
+        "radiusM": 0.32,
+        "maxSpeedMps": 1.19,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-87",
+        "fullName": "Студент Номер 377",
+        "radiusM": 0.31,
+        "maxSpeedMps": 1.33,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-88",
+        "fullName": "Студент Номер 378",
+        "radiusM": 0.31,
+        "maxSpeedMps": 1.29,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-89",
+        "fullName": "Студент Номер 379",
+        "radiusM": 0.21,
+        "maxSpeedMps": 1.55,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-90",
+        "fullName": "Студент Номер 380",
+        "radiusM": 0.21,
+        "maxSpeedMps": 1.59,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-91",
+        "fullName": "Студент Номер 381",
+        "radiusM": 0.33,
+        "maxSpeedMps": 1.56,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-92",
+        "fullName": "Студент Номер 382",
+        "radiusM": 0.31,
+        "maxSpeedMps": 1.57,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-93",
+        "fullName": "Студент Номер 383",
+        "radiusM": 0.34,
+        "maxSpeedMps": 1.61,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-94",
+        "fullName": "Студент Номер 384",
+        "radiusM": 0.28,
+        "maxSpeedMps": 1.16,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-95",
+        "fullName": "Студент Номер 385",
+        "radiusM": 0.2,
+        "maxSpeedMps": 1.72,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-96",
+        "fullName": "Студент Номер 386",
+        "radiusM": 0.34,
+        "maxSpeedMps": 1.69,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-97",
+        "fullName": "Студент Номер 387",
+        "radiusM": 0.22,
+        "maxSpeedMps": 1.26,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-98",
+        "fullName": "Студент Номер 388",
+        "radiusM": 0.24,
+        "maxSpeedMps": 1.59,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-99",
+        "fullName": "Студент Номер 389",
+        "radiusM": 0.35,
+        "maxSpeedMps": 1.41,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-100",
+        "fullName": "Студент Номер 390",
+        "radiusM": 0.35,
+        "maxSpeedMps": 1.59,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-101",
+        "fullName": "Студент Номер 391",
+        "radiusM": 0.21,
+        "maxSpeedMps": 1.08,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-102",
+        "fullName": "Студент Номер 392",
+        "radiusM": 0.31,
+        "maxSpeedMps": 1.31,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-103",
+        "fullName": "Студент Номер 393",
+        "radiusM": 0.32,
+        "maxSpeedMps": 1.69,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-104",
+        "fullName": "Студент Номер 394",
+        "radiusM": 0.34,
+        "maxSpeedMps": 1.14,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-105",
+        "fullName": "Студент Номер 395",
+        "radiusM": 0.25,
+        "maxSpeedMps": 1.1,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-106",
+        "fullName": "Студент Номер 396",
+        "radiusM": 0.28,
+        "maxSpeedMps": 1.51,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-107",
+        "fullName": "Студент Номер 397",
+        "radiusM": 0.29,
+        "maxSpeedMps": 1.56,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-108",
+        "fullName": "Студент Номер 398",
+        "radiusM": 0.32,
+        "maxSpeedMps": 1.06,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-109",
+        "fullName": "Студент Номер 399",
+        "radiusM": 0.22,
+        "maxSpeedMps": 1.32,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-110",
+        "fullName": "Студент Номер 400",
+        "radiusM": 0.32,
+        "maxSpeedMps": 1.61,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-111",
+        "fullName": "Студент Номер 401",
+        "radiusM": 0.35,
+        "maxSpeedMps": 1.55,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-112",
+        "fullName": "Студент Номер 402",
+        "radiusM": 0.27,
+        "maxSpeedMps": 1.32,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-113",
+        "fullName": "Студент Номер 403",
+        "radiusM": 0.32,
+        "maxSpeedMps": 1.66,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-114",
+        "fullName": "Студент Номер 404",
+        "radiusM": 0.25,
+        "maxSpeedMps": 1.36,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-115",
+        "fullName": "Студент Номер 405",
+        "radiusM": 0.26,
+        "maxSpeedMps": 1.18,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-116",
+        "fullName": "Студент Номер 406",
+        "radiusM": 0.21,
+        "maxSpeedMps": 1.74,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-117",
+        "fullName": "Студент Номер 407",
+        "radiusM": 0.25,
+        "maxSpeedMps": 1.18,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-118",
+        "fullName": "Студент Номер 408",
+        "radiusM": 0.32,
+        "maxSpeedMps": 1.63,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-119",
+        "fullName": "Студент Номер 409",
+        "radiusM": 0.29,
+        "maxSpeedMps": 1.5,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-120",
+        "fullName": "Студент Номер 410",
+        "radiusM": 0.32,
+        "maxSpeedMps": 1.36,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-121",
+        "fullName": "Студент Номер 411",
+        "radiusM": 0.22,
+        "maxSpeedMps": 1.48,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-122",
+        "fullName": "Студент Номер 412",
+        "radiusM": 0.24,
+        "maxSpeedMps": 1.49,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-123",
+        "fullName": "Студент Номер 413",
+        "radiusM": 0.26,
+        "maxSpeedMps": 1.05,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-124",
+        "fullName": "Студент Номер 414",
+        "radiusM": 0.26,
+        "maxSpeedMps": 1.7,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-125",
+        "fullName": "Студент Номер 415",
+        "radiusM": 0.26,
+        "maxSpeedMps": 1.11,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-126",
+        "fullName": "Студент Номер 416",
+        "radiusM": 0.26,
+        "maxSpeedMps": 1.11,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-127",
+        "fullName": "Студент Номер 417",
+        "radiusM": 0.21,
+        "maxSpeedMps": 1.79,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-128",
+        "fullName": "Студент Номер 418",
+        "radiusM": 0.21,
+        "maxSpeedMps": 1.67,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-129",
+        "fullName": "Студент Номер 419",
+        "radiusM": 0.25,
+        "maxSpeedMps": 1.35,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-130",
+        "fullName": "Студент Номер 420",
+        "radiusM": 0.34,
+        "maxSpeedMps": 1.69,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-131",
+        "fullName": "Студент Номер 421",
+        "radiusM": 0.35,
+        "maxSpeedMps": 1.4,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-132",
+        "fullName": "Студент Номер 422",
+        "radiusM": 0.23,
+        "maxSpeedMps": 1.61,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-133",
+        "fullName": "Студент Номер 423",
+        "radiusM": 0.22,
+        "maxSpeedMps": 1.41,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-134",
+        "fullName": "Студент Номер 424",
+        "radiusM": 0.29,
+        "maxSpeedMps": 1.55,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-135",
+        "fullName": "Студент Номер 425",
+        "radiusM": 0.28,
+        "maxSpeedMps": 1.71,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-136",
+        "fullName": "Студент Номер 426",
+        "radiusM": 0.31,
+        "maxSpeedMps": 1.16,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-137",
+        "fullName": "Студент Номер 427",
+        "radiusM": 0.28,
+        "maxSpeedMps": 1.25,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-138",
+        "fullName": "Студент Номер 428",
+        "radiusM": 0.24,
+        "maxSpeedMps": 1.09,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-139",
+        "fullName": "Студент Номер 429",
+        "radiusM": 0.3,
+        "maxSpeedMps": 1.19,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-140",
+        "fullName": "Студент Номер 430",
+        "radiusM": 0.33,
+        "maxSpeedMps": 1.4,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-141",
+        "fullName": "Студент Номер 431",
+        "radiusM": 0.35,
+        "maxSpeedMps": 1.59,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-142",
+        "fullName": "Студент Номер 432",
+        "radiusM": 0.21,
+        "maxSpeedMps": 1.12,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-143",
+        "fullName": "Студент Номер 433",
+        "radiusM": 0.28,
+        "maxSpeedMps": 1.54,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-144",
+        "fullName": "Студент Номер 434",
+        "radiusM": 0.31,
+        "maxSpeedMps": 1.15,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-145",
+        "fullName": "Студент Номер 435",
+        "radiusM": 0.35,
+        "maxSpeedMps": 1.12,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-146",
+        "fullName": "Студент Номер 436",
+        "radiusM": 0.21,
+        "maxSpeedMps": 1.48,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-147",
+        "fullName": "Студент Номер 437",
+        "radiusM": 0.31,
+        "maxSpeedMps": 1.25,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-148",
+        "fullName": "Студент Номер 438",
+        "radiusM": 0.23,
+        "maxSpeedMps": 1.76,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-149",
+        "fullName": "Студент Номер 439",
+        "radiusM": 0.23,
+        "maxSpeedMps": 1.01,
+        "accelerationMps2": 1.5
+      },
+      {
+        "id": "counter-150",
+        "fullName": "Студент Номер 440",
+        "radiusM": 0.28,
+        "maxSpeedMps": 1.6,
+        "accelerationMps2": 1.5
+      }
+    ]
+  }
+}

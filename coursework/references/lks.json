@@ -1,0 +1,29 @@
+{
+  "url": "https://lks.bmstu.ru/lks-back/api/v1/schedules/groups/83537e9b-b8ff-11ed-a3ad-272ac9bbc1e7/public",
+  "date": "2026-12-15T19:52:52.781+03:00",
+  "title": "ИУ5-72Б",
+  "schedule": [
+    {
+      "day": 3,
+      "week": "all",
+      "startTime": "08:30",
+      "endTime": "10:00",
+      "discipline": "Безопасность жизнедеятельности",
+      "building": "A1 ГУК",
+      "audience": "524",
+      "stream": "ИУ5Ц-91Б,92Б,93Б; ИУ5-71Б,72Б,73Б,74Б,75Б,76Б; ИУ5И-71Б",
+      "groupCount": 10
+    },
+    {
+      "day": 3,
+      "week": "all",
+      "startTime": "10:10",
+      "endTime": "11:40",
+      "discipline": "Технология конструирования ЭВМ",
+      "building": "A1 ГУК",
+      "audience": "515ю",
+      "stream": "ИУ5Ц-91Б,92Б,93Б; ИУ5-71Б,72Б,73Б,74Б,75Б,76Б; ИУ5И-71Б",
+      "groupCount": 10
+    }
+  ]
+}
