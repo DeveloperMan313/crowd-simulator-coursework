@@ -5,11 +5,13 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+from urllib.parse import quote
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 from docx import Document
 from docx.enum.style import WD_STYLE_TYPE
 from docx.enum.text import WD_ALIGN_PARAGRAPH as Align, WD_TAB_ALIGNMENT, WD_TAB_LEADER
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.oxml.ns import qn
 from docx.shared import Mm, Pt, RGBColor
 from lxml import etree
@@ -26,6 +28,7 @@ CAPTION = re.compile(r"^Таблица \S+ [—–-] ")
 REFERENCE = re.compile(r"^\[\d+\]\s")
 PICTURE = re.compile(r"^!\[(.+)\]\((.+)\)$")
 EQUATION = re.compile(r"^\$\$\s*(.+?)\s*\\tag\{([^{}]+)\}\s*\$\$$")
+INLINE = re.compile(r"`[^`]+`|https?://[^\s<>]+")
 
 
 def cells(row):
@@ -38,7 +41,8 @@ def starts_table(lines, i):
 
 
 def blocks(path):
-    lines = [s.strip() for s in path.read_text(encoding="utf-8-sig").splitlines()]
+    raw = path.read_text(encoding="utf-8-sig").splitlines()
+    lines = [s.strip() for s in raw]
     i = 0
     while i < len(lines):
         s = lines[i]
@@ -47,6 +51,13 @@ def blocks(path):
             continue
         if h := HEADING.match(s):
             yield "heading", (len(h[1]), h[2])
+        elif s.startswith("```"):
+            try:
+                end = lines.index("```", i)
+            except ValueError:
+                raise ValueError(f"{path}:{i}: не закрыт блок кода") from None
+            yield "code", "\n".join(raw[i:end])
+            i = end + 1
         elif img := PICTURE.match(s):
             yield "image", (img[1], path.parent / img[2])
         elif eq := EQUATION.match(s):
@@ -67,11 +78,14 @@ def blocks(path):
         else:
             item = ITEM.match(s)
             while i < len(lines) and lines[i] and not (
-                    lines[i].startswith(("#", "$$", "![")) or ITEM.match(lines[i])
+                    lines[i].startswith(("#", "$$", "![", "```")) or ITEM.match(lines[i])
                     or REFERENCE.match(lines[i]) or CAPTION.match(lines[i]) or starts_table(lines, i)):
                 s += " " + lines[i]
                 i += 1
-            yield ("item" if item else "text"), s
+            if path.name == "07-sources.md" and (item or REFERENCE.match(s)):
+                yield "source", s
+            else:
+                yield ("item" if item else "text"), s
 
 
 def equations(parts):
@@ -225,6 +239,41 @@ def formula(doc, node, number):
     p.add_run(f"\t({number})")
 
 
+def inline(p, text):
+    pos = 0
+    for match in INLINE.finditer(text):
+        p.add_run(text[pos:match.start()])
+        token = match[0]
+        if token.startswith("`"):
+            r = p.add_run(token[1:-1])
+            r.font.name, r.font.size = "Courier New", Pt(12)
+        else:
+            url = token.rstrip(".,;")
+            target = quote(url, safe=":/?#[]@!$&'()*+,;=%-_~")
+            link = element("hyperlink")
+            link.set(qn("r:id"), p.part.relate_to(target, RT.HYPERLINK, is_external=True))
+            # Точки переноса только в подписи: адрес в отношениях DOCX остаётся целым.
+            scheme, address = url.split("://", 1)
+            label = scheme + "://" + re.sub(r"([/_?&=-])", r"\1" + "\u200b", address)
+            link.append(p.add_run(label)._r)
+            p._p.append(link)
+            p.add_run(token[len(url):])
+        pos = match.end()
+    p.add_run(text[pos:])
+
+
+def source_entry(doc, text):
+    p = compact(doc.add_paragraph(), Align.LEFT)
+    f = p.paragraph_format
+    f.left_indent, f.first_line_indent = Mm(9), Mm(-9)
+    f.tab_stops.add_tab_stop(Mm(9))
+    f.line_spacing = 1.3
+    f.space_after = Pt(3)
+    number, body = text.split(maxsplit=1)
+    p.add_run(number + "\t")
+    inline(p, body)
+
+
 def compose(parts, headings, formulas, pages, count, args):
     doc = start_document(count, args.spacing)
     math = iter(formulas)
@@ -248,8 +297,19 @@ def compose(parts, headings, formulas, pages, count, args):
             table(doc, value)
         elif kind == "math":
             formula(doc, next(math), value[1])
+        elif kind == "source":
+            source_entry(doc, value)
+        elif kind == "code":
+            doc.paragraphs[-1].paragraph_format.keep_with_next = True
+            p = compact(doc.add_paragraph(), Align.LEFT)
+            p.paragraph_format.left_indent = Mm(6)
+            p.paragraph_format.line_spacing = 1.15
+            p.paragraph_format.space_before = p.paragraph_format.space_after = Pt(4)
+            r = p.add_run(value)
+            r.font.name, r.font.size = "Courier New", Pt(10.5)
         else:
-            p = doc.add_paragraph(value)
+            p = doc.add_paragraph()
+            inline(p, value)
             if kind == "item":
                 p.paragraph_format.first_line_indent = Mm(-6)
                 p.paragraph_format.left_indent = Mm(12.5)
@@ -260,7 +320,7 @@ def save(doc, path):
     # Не переносим свойства автора, эскиз и хранилище библиографии из шаблона python-docx.
     for part in (doc.part.package, doc.part):
         for key, rel in list(part.rels.items()):
-            if rel.target_part.partname.startswith(("/docProps/", "/customXml/")):
+            if not rel.is_external and rel.target_part.partname.startswith(("/docProps/", "/customXml/")):
                 del part.rels[key]
     buf = BytesIO()
     doc.save(buf)
@@ -292,6 +352,8 @@ def build(args, tmp):
             actual = [page for _, _, page in outline]
             if actual[0] != 3:
                 raise ValueError("Титул и задание не уместились на двух страницах")
+            if actual[1] != 5 or "Содержание" not in pdf[3].get_text():
+                raise ValueError("Аннотация и оглавление должны занимать по одной странице")
             if (pages, count) == (actual, len(pdf)):
                 break
             pages, count = actual, len(pdf)
