@@ -1041,6 +1041,7 @@ describe('страница /simulation', () => {
 
     const completedDownload = installDownloadStub()
     expect(screen.getByTestId('simulation-analytics-export')).toBeEnabled()
+    expect(screen.getByTestId('simulation-research-export')).toBeEnabled()
     fireEvent.click(screen.getByTestId('simulation-recording-download'))
     await waitFor(() =>
       expect(screen.getByTestId('simulation-notice')).toHaveTextContent(
@@ -1332,6 +1333,20 @@ describe('страница /simulation', () => {
     expect(screen.getByTestId('simulation-recording-info')).toHaveTextContent(
       '0.5',
     )
+
+    const csv = installDownloadStub()
+    const exportButton = screen.getByRole('button', { name: 'Статистика переходов CSV' })
+    vi.mocked(URL.createObjectURL).mockImplementationOnce(() => {
+      throw new Error('disk full')
+    })
+    fireEvent.click(exportButton)
+    await screen.findByText(/Не удалось скачать статистику переходов: disk full/)
+    fireEvent.click(exportButton)
+    await waitFor(() => expect(csv.anchors.at(-1)?.download).toBe('trips-schedule-1.csv'))
+    expect(csv.blobs[0]!.type).toBe('text/csv;charset=utf-8')
+    const content = await csv.blobs[0]!.text()
+    expect(content).toContain('0;2;"Зал";01.05.2026 08:00:00')
+    expect(content).not.toContain('Иванов')
 
     const download = installDownloadStub()
     fireEvent.click(screen.getByTestId('simulation-recording-download'))

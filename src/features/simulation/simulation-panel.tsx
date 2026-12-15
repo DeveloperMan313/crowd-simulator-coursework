@@ -781,6 +781,21 @@ export function SimulationPanel({
                       ? 'Экспорт аналитики…'
                       : 'Экспортировать аналитику JSON'}
                   </Button>
+                  {recordingExportAvailable && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      data-testid="simulation-research-export"
+                      onClick={() => void workspace.exportResearch()}
+                      disabled={recordingExportDisabled}
+                      title="Скачать время переходов, опоздания и максимальные очереди по точкам"
+                    >
+                      {actionPending === 'research'
+                        ? 'Экспорт статистики…'
+                        : 'Статистика переходов CSV'}
+                    </Button>
+                  )}
                 </div>
                 <div>
                   Запись ведётся постоянно с интервалом{' '}

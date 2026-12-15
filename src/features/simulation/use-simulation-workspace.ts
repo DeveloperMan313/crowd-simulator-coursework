@@ -52,15 +52,18 @@ import {
   type ZoneToolMode,
 } from '@/features/simulation-zones'
 import { flattenScheduleAgentMembers } from './simulation-agents'
+import { simulationResearchCsv } from './simulation-research-csv'
 import {
   conflictReasonMessage,
   createDefaultSimulationRepository,
   downloadAnalyticsJson,
+  downloadBinaryFile,
   downloadRecordingFile,
   loadSimulationData,
   parseSimulationImportJson,
   simulationAnalyticsFileName,
   simulationRecordingFileName,
+  simulationResearchFileName,
 } from './simulation-documents'
 import {
   createDefaultSettingsDraft,
@@ -770,6 +773,41 @@ export function useSimulationWorkspace(
     }
   }, [controllerRef])
 
+  const exportResearch = useCallback(async (): Promise<void> => {
+    const activeController = controllerRef.current
+    const session = activeSessionRef.current
+    if (!activeController || !session) return
+    const isCurrent = () =>
+      mountedRef.current &&
+      controllerRef.current === activeController &&
+      activeSessionRef.current === session
+    setActionPending('research')
+    try {
+      const report = await activeController.requestResearchReport()
+      if (!isCurrent()) return
+      const csv = simulationResearchCsv(report, session.map.points)
+      const fileName = simulationResearchFileName(session.schedule.id)
+      downloadBinaryFile(
+        fileName,
+        new TextEncoder().encode(csv).buffer,
+        'text/csv;charset=utf-8',
+      )
+      setNotice({
+        tone: 'success',
+        message: `Статистика переходов сохранена: ${fileName} (строк: ${report.trips.length})`,
+      })
+    } catch (error) {
+      if (isCurrent()) {
+        setNotice({
+          tone: 'error',
+          message: `Не удалось скачать статистику переходов: ${errorMessage(error)}`,
+        })
+      }
+    } finally {
+      if (isCurrent()) setActionPending(null)
+    }
+  }, [controllerRef])
+
   const handleImportResult = useCallback(
     async (result: ImportResult): Promise<void> => {
       if (result.status === 'imported') {
@@ -1397,6 +1435,7 @@ export function useSimulationWorkspace(
     wrapCanvasToolHandlers,
     analyticsModelTimeMs,
     exportAnalytics,
+    exportResearch,
     downloadCurrentRecording,
     validation,
     missingGroupIds,

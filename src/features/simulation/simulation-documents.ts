@@ -117,6 +117,10 @@ export function simulationAnalyticsFileName(scheduleId: string): string {
   return `analytics-${sanitizeFileNamePart(scheduleId)}.json`
 }
 
+export function simulationResearchFileName(scheduleId: string): string {
+  return `trips-${sanitizeFileNamePart(scheduleId)}.csv`
+}
+
 /** Реальное скачивание бинарного файла через Blob/objectURL. */
 export function downloadBinaryFile(
   fileName: string,
