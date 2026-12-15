@@ -1,6 +1,6 @@
 const base = {
   count: 174, counter: 50, staggerMinutes: 0, throughput: 2,
-  followWeight: 1, separationWeight: 1,
+  followWeight: 1, separationWeight: 1, pathTimeMargin: 1.2, neighborAngleDeg: 30,
 }
 
 function campus(id: string, title: string, changes: Partial<typeof base>) {
@@ -15,8 +15,10 @@ export const campusCases = [
     campus(`s${staggerMinutes}`, `Сдвиг +${staggerMinutes} мин`, { staggerMinutes })),
   ...[1, 3].map(throughput =>
     campus(`d${throughput}`, `515ю: ${throughput} чел/с`, { throughput })),
-  campus('follow0', 'Без согласования', { followWeight: 0 }),
+  campus('angle0', 'Без согласования (10⁻¹⁴°)', { neighborAngleDeg: 1e-14 }),
   campus('sep05', 'Разделение ×0,5', { separationWeight: 0.5 }),
+  campus('k2', 'Запас пути k = 2,0', { pathTimeMargin: 2 }),
+  campus('k3', 'Запас пути k = 3,0', { pathTimeMargin: 3 }),
 ]
 export const cases = [
   ...campusCases,

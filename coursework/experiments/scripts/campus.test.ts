@@ -20,11 +20,33 @@ it('считает оба направления только в сечении 
 })
 
 it('план без повторов и с изменением ровно одного фактора', () => {
-  const keys = ['count', 'counter', 'staggerMinutes', 'throughput', 'followWeight', 'separationWeight'] as const
-  expect(new Set(campusCases.map(c => keys.map(k => c[k]).join()))).toHaveLength(13)
-  expect(new Set(cases.map(c => c.id))).toHaveLength(18)
+  const keys = ['count', 'counter', 'staggerMinutes', 'throughput', 'followWeight', 'separationWeight', 'pathTimeMargin', 'neighborAngleDeg'] as const
+  expect(new Set(campusCases.map(c => keys.map(k => c[k]).join()))).toHaveLength(15)
+  expect(new Set(cases.map(c => c.id))).toHaveLength(20)
   for (const c of campusCases.slice(1)) {
     expect(keys.filter(k => c[k] !== campusCases[0]![k])).toHaveLength(1)
+  }
+})
+
+it('angle0 сохраняет тягу к цели и исключает даже параллельных соседей с учётом поправки PhysicsWorld', () => {
+  const c = campusCases.find(c => c.id === 'angle0')!
+  expect(cases.some(s => s.id === 'follow0')).toBe(false)
+  expect(() => campusLaunch({ ...c, neighborAngleDeg: 0 })).toThrow()
+  const launch = campusLaunch(c)
+  const base = campusLaunch(campusCases[0]!)
+  expect(launch).toEqual({ ...base, appliedSettings: { ...base.appliedSettings, neighborAngleDeg: 1e-14 } })
+  expect(launch.appliedSettings.followWeight).toBe(1)
+  expect(launch.appliedSettings.neighborAngleDeg * Math.PI / 180).toBeLessThan(8 * Number.EPSILON)
+})
+
+it('глобальный запас пути меняется только в k2 и k3, состав обоих потоков и расписание сохранены', () => {
+  const base = campusLaunch(campusCases[0]!)
+  for (const [id, pathTimeMargin] of [['k2', 2], ['k3', 3]] as const) {
+    const launch = campusLaunch(campusCases.find(c => c.id === id)!)
+    expect(launch).toEqual({ ...base, appliedSettings: { ...base.appliedSettings, pathTimeMargin } })
+  }
+  for (const c of campusCases.filter(c => !['k2', 'k3'].includes(c.id))) {
+    expect(c.pathTimeMargin).toBe(1.2)
   }
 })
 

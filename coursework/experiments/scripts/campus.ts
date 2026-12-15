@@ -18,10 +18,10 @@ export function campusLaunch(params: CampusCase) {
   const map = parsed.document.data
   map.points.find(p => p.id === source)!.room.throughput = 2
   map.points.find(p => p.id === target)!.room.throughput = params.throughput
-  const { followWeight, separationWeight } = params
+  const { followWeight, separationWeight, pathTimeMargin, neighborAngleDeg } = params
   const launch = createSimulationLaunchSnapshot({
     map, ...makeCohort(params),
-    settings: { stepFrequencyHz: hz, followWeight, separationWeight },
+    settings: { stepFrequencyHz: hz, followWeight, separationWeight, pathTimeMargin, neighborAngleDeg },
     zones: [{ id: 'corridor', name: 'Коридор', rect, observationWindow }],
     renderEnabled: false, recordingIntervalSeconds: 1800,
   })
