@@ -2,7 +2,22 @@ import { expect, it } from 'vitest'
 import { SimulationRun } from '@/engine/core/simulation-run'
 import type { ResearchTrip } from '@/engine/research'
 import { campusCases, cases } from './batch-plan'
-import { campusLaunch, summarizeTrips } from './campus'
+import { campusLaunch, sectionMeter, summarizeTrips } from './campus'
+
+it('считает оба направления только в сечении и не соединяет разрывы траектории', () => {
+  const meter = sectionMeter(1)
+  const coord = (value: number) => Float64Array.of(value)
+  for (const [stepIndex, x] of [81, 79, 80, 81, 79, 79, 81, 79].entries()) {
+    meter.observe({
+      stepIndex, dtSeconds: 1, activeMask: Uint8Array.of(Number(stepIndex !== 4)),
+      state: { x: coord(x), y: coord(stepIndex >= 6 ? 24 : 15), vx: coord(0), vy: coord(0) },
+    })
+  }
+  expect(meter.crossings).toEqual([
+    { agentIndex: 0, direction: 'west', elapsedS: 1.5 },
+    { agentIndex: 0, direction: 'east', elapsedS: 3 },
+  ])
+})
 
 it('план без повторов и с изменением ровно одного фактора', () => {
   const keys = ['count', 'counter', 'staggerMinutes', 'throughput', 'followWeight', 'separationWeight'] as const

@@ -44,8 +44,13 @@ export function summarizeTrips({ trips, rooms }: Pick<ResearchReport, 'trips' | 
   const travel = stats(exits.flatMap(t => t.travelTimeS === null ? [] : [t.travelTimeS]))
   const late = arrived.filter(t => t.arrivedMs! > t.plannedMs)
   const delay = stats(late.map(t => t.latenessS!))
+  const initial = trips.filter(t => t.pointId === source)
+  const times = initial.flatMap(t => t.arrivedMs === null ? [] : [t.arrivedMs])
   return {
-    entered524By10: trips.filter(t => t.pointId === source && t.arrivedMs !== null && t.arrivedMs <= breakMs).length,
+    entered524By10: times.filter(t => t <= breakMs).length,
+    firstEntry524Ms: times.length ? Math.min(...times) : null,
+    lastEntry524Ms: times.length ? Math.max(...times) : null,
+    missing524: initial.length - times.length,
     exited524: exits.length,
     earlyExits524: exits.filter(t => t.departedMs! < breakMs).length,
     entered515By1010: arrived.filter(t => t.arrivedMs! <= breakMs + 600000).length,
@@ -59,6 +64,35 @@ export function summarizeTrips({ trips, rooms }: Pick<ResearchReport, 'trips' | 
     counterArrived: counter.filter(t => t.arrivedMs !== null).length,
     counterMissing: counter.filter(t => t.arrivedMs === null).length,
   }
+}
+
+export function sectionMeter(count: number) {
+  const sectionX = rect.x + rect.width / 2
+  const px = new Float64Array(count).fill(NaN)
+  const py = new Float64Array(count)
+  const crossings: { agentIndex: number; elapsedS: number; direction: 'west' | 'east' }[] = []
+  function observe(step: Pick<SimulationStepObservation, 'state' | 'activeMask' | 'stepIndex' | 'dtSeconds'>) {
+    for (let i = 0; i < count; i++) {
+      if (!step.activeMask[i]) {
+        px[i] = NaN
+        continue
+      }
+      const x = step.state.x[i]!, y = step.state.y[i]!, prev = px[i]!
+      if ((prev < sectionX && x >= sectionX) || (prev >= sectionX && x < sectionX)) {
+        const t = (sectionX - prev) / (x - prev)
+        const atY = py[i]! + t * (y - py[i]!)
+        if (atY >= rect.y && atY <= rect.y + rect.height) {
+          crossings.push({
+            agentIndex: i, elapsedS: (step.stepIndex + t) * step.dtSeconds,
+            direction: x < prev ? 'west' : 'east',
+          })
+        }
+      }
+      px[i] = x
+      py[i] = y
+    }
+  }
+  return { observe, crossings }
 }
 
 function sample(run: SimulationRun, { state, activeMask }: SimulationStepObservation) {
@@ -84,9 +118,11 @@ function sample(run: SimulationRun, { state, activeMask }: SimulationStepObserva
 
 export function runCampus(params: CampusCase, progress: (text: string) => void) {
   const series: ReturnType<typeof sample>[] = []
+  const meter = sectionMeter(params.count + params.counter)
   let done = false
   const run = new SimulationRun(campusLaunch(params), { hooks: {
     onStep(step) {
+      meter.observe(step)
       if (step.completedSteps % hz) return
       const row = sample(run, step)
       series.push(row)
@@ -95,24 +131,29 @@ export function runCampus(params: CampusCase, progress: (text: string) => void) 
       done = row.elapsedS >= 900 && entered === params.count && reverse === params.counter
       if (row.elapsedS % 5 === 0) {
         const clock = new Date(step.modelTimeMs).toISOString().slice(11, 19)
-        progress(`${clock} · на карте ${row.active} · 524: ${row.rooms[source]!.occupancy} · 515ю: ${entered} · встречных дошло ${reverse}`)
+        progress(`${clock} · на карте ${row.active} · 524: ${row.rooms[source]!.occupancy} · 515ю: ${entered} · встречных дошло ${reverse} · пересечений ${meter.crossings.length}`)
       }
     },
   } })
   let phase = ''
   for (const p of run.prepare()) {
-    if (phase !== p.phase) progress(`Подготовка: ${phase = p.phase}`)
+    if (phase !== p.phase) {
+      phase = p.phase
+      progress(`Подготовка: ${phase}`)
+    }
   }
   while (!done && !run.isCompleted) run.step()
   const report = run.getResearchReport()
   const zone = run.getAnalyticsSummary('corridor')!
   const { averageDensity, peakDensity, averageSpeedMps } = zone.metrics
+  const west = meter.crossings.filter(c => c.direction === 'west').length
   return {
     summary: {
       ...summarizeTrips(report, run.periodStartMs + 300000),
+      west, east: meter.crossings.length - west,
       averageDensity, peakDensity, averageSpeedMps,
     },
     settings: run.appliedSettings, period: run.launch.period, steps: run.completedSteps,
-    agents: run.agentDescriptors, zone, series, report,
+    agents: run.agentDescriptors, zone, series, report, crossings: meter.crossings,
   }
 }
