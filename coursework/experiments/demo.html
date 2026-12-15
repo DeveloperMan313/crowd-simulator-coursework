@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Движение групп — ГУК и сужение</title>
+    <style>
+      main { padding: 1rem; }
+      h1 { font-size: 1.4rem; font-weight: 650; }
+      nav, header { display: flex; flex-wrap: wrap; gap: .6rem; align-items: center; margin: .75rem 0; }
+      header { font-variant-numeric: tabular-nums; }
+      :is(nav, header) button { background: #164b60; color: white; border-radius: .4rem; padding: .45rem .8rem; cursor: pointer; }
+      :is(nav, header) button:disabled { opacity: .55; cursor: default; }
+      a { color: #075985; text-decoration: underline; font-weight: bold; }
+      [role=alert] { color: #a12020; }
+      .demo-canvas { height: max(360px, 62vh); border: 1px solid #bacbd4; }
+      section:fullscreen { display: flex; flex-direction: column; padding: .5rem; background: white; }
+      section:fullscreen .demo-canvas { flex: 1; }
+    </style>
+  </head>
+  <body>
+    <main id="demo"></main>
+    <script type="module" src="./scripts/demo.tsx"></script>
+  </body>
+</html>
