@@ -8,6 +8,7 @@ import {
   type RecordingSnapshot,
 } from '@/engine/recording'
 import { formatRecordingError } from './recording-presentation'
+import { experimentStart, fetchExperiment, type Experiment } from './experiments'
 
 export type RecordingPlayerStatus = 'empty' | 'loading' | 'ready' | 'error'
 
@@ -15,6 +16,7 @@ export interface RecordingPlayerController {
   readonly status: RecordingPlayerStatus
   readonly error: string | null
   readonly fileName: string | null
+  readonly experimentId: string | null
   readonly recording: CrowdrecRecording | null
   readonly snapshot: RecordingSnapshot | null
   readonly modelTimeMs: number
@@ -25,6 +27,7 @@ export interface RecordingPlayerController {
   readonly selectedAgentId: string | null
   readonly selectedAgent: RecordingSelectedAgent | null
   openFile(file: File): Promise<void>
+  openExperiment(experiment: Experiment): Promise<void>
   close(): void
   play(): void
   pause(): void
@@ -58,6 +61,8 @@ export function useRecordingPlayer(): RecordingPlayerController {
   const [status, setStatus] = useState<RecordingPlayerStatus>('empty')
   const [error, setError] = useState<string | null>(null)
   const [fileName, setFileName] = useState<string | null>(null)
+  const [experimentId, setExperimentId] = useState<string | null>(null)
+  const downloadRef = useRef<AbortController | null>(null)
   const [recording, setRecording] = useState<CrowdrecRecording | null>(null)
   const [snapshot, setSnapshot] = useState<RecordingSnapshot | null>(null)
   const [modelTimeMs, setModelTimeMs] = useState(0)
@@ -289,8 +294,10 @@ export function useRecordingPlayer(): RecordingPlayerController {
     })()
   }
 
-  async function openFile(file: File): Promise<void> {
+  async function open(source: { file: File } | { experiment: Experiment }): Promise<void> {
     const token = ++loadTokenRef.current
+    downloadRef.current?.abort()
+    const name = 'file' in source ? source.file.name : `${source.experiment.id}.crowdrec`
     stepTokenRef.current += 1
     playingRef.current = false
     setPlaying(false)
@@ -303,7 +310,8 @@ export function useRecordingPlayer(): RecordingPlayerController {
     if (!disposedRef.current) {
       setStatus('loading')
       setError(null)
-      setFileName(file.name || 'запись.crowdrec')
+      setFileName(name || 'запись.crowdrec')
+      setExperimentId('file' in source ? null : source.experiment.id)
       setRecording(null)
       setSnapshot(null)
       setModelTimeMs(0)
@@ -311,10 +319,20 @@ export function useRecordingPlayer(): RecordingPlayerController {
       setSpeedState(1)
     }
     try {
-      const nextRecording = await readCrowdrec(file)
+      let input: File | ArrayBuffer
+      if ('experiment' in source) {
+        downloadRef.current = new AbortController()
+        input = await fetchExperiment(name, downloadRef.current.signal)
+        if (disposedRef.current || token !== loadTokenRef.current) return
+      } else {
+        input = source.file
+      }
+      const nextRecording = await readCrowdrec(input)
       if (disposedRef.current || token !== loadTokenRef.current) return
       const initial = await nextRecording.getSnapshotAtTime(
-        nextRecording.firstModelTimeMs,
+        'experiment' in source
+          ? experimentStart(nextRecording, source.experiment)
+          : nextRecording.firstModelTimeMs,
       )
       if (disposedRef.current || token !== loadTokenRef.current) return
       recordingRef.current = nextRecording
@@ -331,12 +349,14 @@ export function useRecordingPlayer(): RecordingPlayerController {
       setRecording(null)
       setSnapshot(null)
       setStatus('error')
+      setExperimentId(null)
       setError(formatRecordingError(caught))
     }
   }
 
   function close(): void {
     loadTokenRef.current += 1
+    downloadRef.current?.abort()
     stepTokenRef.current += 1
     playingRef.current = false
     stopFrame()
@@ -349,6 +369,7 @@ export function useRecordingPlayer(): RecordingPlayerController {
       setStatus('empty')
       setError(null)
       setFileName(null)
+      setExperimentId(null)
       setRecording(null)
       setSnapshot(null)
       setModelTimeMs(0)
@@ -383,6 +404,7 @@ export function useRecordingPlayer(): RecordingPlayerController {
     disposedRef.current = false
     return () => {
       disposedRef.current = true
+      downloadRef.current?.abort()
       loadTokenRef.current += 1
       stepTokenRef.current += 1
       playingRef.current = false
@@ -415,6 +437,7 @@ export function useRecordingPlayer(): RecordingPlayerController {
     status,
     error,
     fileName,
+    experimentId,
     recording,
     snapshot,
     modelTimeMs,
@@ -424,7 +447,8 @@ export function useRecordingPlayer(): RecordingPlayerController {
     speed,
     selectedAgentId,
     selectedAgent,
-    openFile,
+    openFile: file => open({ file }),
+    openExperiment: experiment => open({ experiment }),
     close,
     play: startPlayback,
     pause: pauseInternal,

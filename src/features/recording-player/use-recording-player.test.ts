@@ -6,6 +6,7 @@ import {
   type RecordingSnapshot,
 } from '@/engine/recording'
 import { useRecordingPlayer } from './use-recording-player'
+import { experiments } from './experiments'
 
 const recordingMock = vi.hoisted(() => ({
   readCrowdrec: vi.fn(),
@@ -116,6 +117,43 @@ afterEach(() => {
 })
 
 describe('useRecordingPlayer: асинхронность и отмена', () => {
+  it.each([
+    ['base', 390], ['s5', 390], ['k2', 250], ['k3', 80], ['w12', 0],
+  ] as const)('открывает %s у начала движения, сохраняя первые кадры', async (id, seconds) => {
+    const first = Date.UTC(2026, 4, 1, 10)
+    const { recording } = makeFakeRecording({
+      firstModelTimeMs: first, lastModelTimeMs: first + 600000, snapshotCount: 601,
+    })
+    recordingMock.readCrowdrec.mockResolvedValue(recording)
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response()))
+    const { result } = renderHook(() => useRecordingPlayer())
+    await act(() => result.current.openExperiment(experiments.find(item => item.id === id)!))
+    expect(result.current.elapsedMs).toBe(seconds * 1000)
+    expect(result.current.durationMs).toBe(600000)
+    act(() => result.current.seek(first))
+    await waitFor(() => expect(result.current.snapshot?.index).toBe(0))
+  })
+
+  it('ручной импорт отменяет загрузку эксперимента даже при совпадении имён', async () => {
+    const pending = deferred<Response>()
+    const fetchMock = vi.fn().mockReturnValue(pending.promise)
+    vi.stubGlobal('fetch', fetchMock)
+    const first = Date.UTC(2026, 4, 1, 10)
+    recordingMock.readCrowdrec.mockResolvedValue(makeFakeRecording({
+      firstModelTimeMs: first, lastModelTimeMs: first + 600000, snapshotCount: 601,
+    }).recording)
+    const { result } = renderHook(() => useRecordingPlayer())
+    let opening!: Promise<void>
+    act(() => { opening = result.current.openExperiment(experiments[0]!) })
+    await act(() => result.current.openFile(new File([], 'base.crowdrec')))
+    expect(fetchMock.mock.calls[0]![1].signal.aborted).toBe(true)
+    pending.resolve(new Response())
+    await act(() => opening)
+    expect(recordingMock.readCrowdrec).toHaveBeenCalledTimes(1)
+    expect(result.current.experimentId).toBeNull()
+    expect(result.current.snapshot?.index).toBe(0)
+  })
+
   it('игнорирует устаревшее открытие, поддерживает отмену и очищает состояние', async () => {
     const firstRead = deferred<CrowdrecRecording>()
     const secondRead = deferred<CrowdrecRecording>()

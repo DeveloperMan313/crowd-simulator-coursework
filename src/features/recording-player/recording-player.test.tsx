@@ -262,6 +262,29 @@ afterEach(() => {
 })
 
 describe('страница /recordings: просмотр .crowdrec', () => {
+  it('загружает только выбранную запись РПЗ и позволяет повторить выбор после ошибки', async () => {
+    const { bytes } = await makeRecordingFixture()
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response('<html>', { headers: { 'Content-Type': 'text/html' } }))
+      .mockResolvedValueOnce(new Response(bytes.slice()))
+    vi.stubGlobal('fetch', fetchMock)
+    render(<RecordingPlayerWorkspace />)
+    const select = screen.getByLabelText('Эксперименты РПЗ')
+    expect(fetchMock).not.toHaveBeenCalled()
+    fireEvent.change(select, { target: { value: 'w8' } })
+    expect(await screen.findByRole('alert')).toHaveTextContent('w8.crowdrec пока недоступна')
+    expect(select).toHaveValue('')
+    fireEvent.change(select, { target: { value: 'w8' } })
+    expect(await screen.findByTestId('recording-time')).toHaveAttribute('data-elapsed-seconds', '0')
+    expect(select).toHaveValue('w8')
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      '/coursework/experiments/recordings/w8.crowdrec',
+      '/coursework/experiments/recordings/w8.crowdrec',
+    ])
+    fireEvent.click(screen.getByTestId('recording-close'))
+    expect(select).toHaveValue('')
+  })
+
   it('открывает локальный файл, показывает метаданные, canvas и комнаты', async () => {
     const { file, startMs } = await makeRecordingFixture()
     installFrameController()

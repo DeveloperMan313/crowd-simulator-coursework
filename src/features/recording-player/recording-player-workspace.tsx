@@ -11,6 +11,7 @@ import {
 } from '@/features/simulation-canvas'
 import { cn } from '@/lib/utils'
 import { RecordingPlayerCanvas } from './recording-player-canvas'
+import { experiments } from './experiments'
 import {
   formatElapsedSeconds,
   formatModelDateTime,
@@ -560,6 +561,24 @@ export function RecordingPlayerWorkspace() {
             </Button>
           )}
         </div>
+
+        <label className="grid gap-1 text-[11px] text-muted-foreground">
+          <span>Эксперименты РПЗ</span>
+          <select
+            aria-label="Эксперименты РПЗ"
+            className={selectClass}
+            value={controller.experimentId ?? ''}
+            onChange={(event) => {
+              const experiment = experiments.find(item => item.id === event.target.value)
+              if (experiment) void controller.openExperiment(experiment)
+            }}
+          >
+            <option value="" disabled>Выберите запись</option>
+            {experiments.map(({ id, title }) => (
+              <option key={id} value={id}>{title}</option>
+            ))}
+          </select>
+        </label>
 
         {status === 'loading' && (
           <div
