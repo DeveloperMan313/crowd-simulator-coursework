@@ -237,6 +237,7 @@ def caption(doc, label, above):
 def formula(doc, node, number):
     p = compact(doc.add_paragraph(), Align.LEFT)
     f = p.paragraph_format
+    f.keep_with_next = True
     f.space_before = f.space_after = Pt(6)
     f.tab_stops.add_tab_stop(Mm(WIDTH / 2), WD_TAB_ALIGNMENT.CENTER)
     f.tab_stops.add_tab_stop(Mm(WIDTH), WD_TAB_ALIGNMENT.RIGHT)
@@ -284,7 +285,7 @@ def compose(parts, headings, formulas, pages, count, args):
     doc = start_document(count, args.spacing)
     math = iter(formulas)
     idx = 0
-    for kind, value in parts:
+    for i, (kind, value) in enumerate(parts):
         if kind == "heading":
             level, text = value
             if idx == 1:
@@ -316,6 +317,8 @@ def compose(parts, headings, formulas, pages, count, args):
         else:
             p = doc.add_paragraph()
             inline(p, value)
+            if i > 0 and parts[i - 1][0] == "math" and not p.style.paragraph_format.widow_control:
+                p.paragraph_format.widow_control = True
             if kind == "item":
                 p.paragraph_format.first_line_indent = Mm(-6)
                 p.paragraph_format.left_indent = Mm(12.5)
