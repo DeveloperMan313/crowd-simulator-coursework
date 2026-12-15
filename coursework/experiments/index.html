@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>РПЗ · Пакетный расчёт</title>
+  <style>
+    body { font: 16px/1.5 system-ui; margin: 2rem auto; padding: 0 1rem; max-width: 1150px; color: #162e41 }
+    fieldset { display: grid; grid-template-columns: repeat(auto-fit,minmax(210px,1fr)); border: 1px solid #bccbd5 }
+    section { background: #eaf3f7; padding: 1rem; margin-block: 1rem; overflow-wrap: anywhere }
+    h2 { margin: 0 } progress,table { width: 100% } div { overflow: auto }
+    button { font: inherit; margin: .4rem .3rem .4rem 0; cursor: pointer }
+    button:enabled#start { background: #075c63; color: white; border: 2px solid #075c63 }
+    table { border-collapse: collapse; font-variant-numeric: tabular-nums }
+    td,th { text-align: right; padding: .35rem; border-bottom: 1px solid #bccbd5 }
+    td:first-child,th:first-child { text-align: left; white-space: nowrap }
+  </style>
+</head>
+<body>
+  <h1>РПЗ · Пакетный расчёт</h1>
+  ГУК · 524 → 515ю · 16.12.2026 · 09:55–10:25 · зона 10:00–10:10 · 30 Гц
+  <p>
+    <button data-set="all">Все</button><button data-set="campus">ГУК</button>
+    <button data-set="bottleneck">Проёмы</button><button data-set="none">Снять выбор</button>
+  </p>
+  <fieldset id="cases"><legend>Сценарии</legend></fieldset>
+  <button id="base">Только база</button><button id="rest">Все кроме базы</button>
+  <button id="start">Запустить выбранные</button><button id="stop" disabled>Остановить</button>
+  <section>
+    <h2 id="current">Готов к запуску</h2>
+    <span id="params"></span>
+    <progress id="progress" value="0" max="1"></progress>
+    <strong id="clock"></strong> <strong id="detail"></strong>
+  </section>
+  <p id="storage">Чтение сохранённых результатов…</p>
+  <select id="scope" aria-label="Результаты для экспорта"><option value="">Все результаты</option></select>
+  <button id="copy">Копировать JSON</button><button id="json">Скачать JSON</button>
+  <button id="csv">Скачать CSV сводки</button><span id="message"></span>
+  <p>Δ — разность с базой. Срок — начало своей пары. Очередь — максимум на входе в 515ю.</p>
+  <div><table>
+    <thead><tr><th>ГУК</th><th>524 к 10</th><th>Рано</th><th>515ю в срок</th><th>Δ</th><th>Всего</th><th>Позже</th><th>Нет</th><th>Встреч.</th><th>← / →</th><th>Очередь</th><th>Путь, с</th><th>Δ, с</th><th>чел/м²</th><th>м/с</th></tr></thead>
+    <tbody id="campus"></tbody>
+  </table></div>
+  <div><table>
+    <thead><tr><th>Проём</th><th>Пересекли центр</th><th>Интервал, с</th><th>Jₛ, чел/(м·с)</th></tr></thead>
+    <tbody id="bottleneck"></tbody>
+  </table></div>
+  <script type="module" src="./scripts/batch.ts"></script>
+</body>
+</html>
