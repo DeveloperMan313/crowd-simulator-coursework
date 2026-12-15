@@ -10,6 +10,7 @@ from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 from docx import Document
 from docx.enum.style import WD_STYLE_TYPE
+from docx.enum.table import WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH as Align, WD_TAB_ALIGNMENT, WD_TAB_LEADER
 from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.oxml.ns import qn
@@ -191,7 +192,10 @@ def contents(doc, headings, pages):
 
 def table(doc, rows):
     weights = [max(5, min(32, max(map(len, col)))) ** 0.75 for col in zip(*rows)]
+    if len(weights) == 6:
+        weights[0] = max(weights[0], 16 ** 0.75)
     t = grid(doc, [WIDTH * w / sum(weights) for w in weights], len(rows))
+    t.alignment = WD_TABLE_ALIGNMENT.CENTER
     t.style = "Table Grid"
     for i, (row, values) in enumerate(zip(t.rows, rows)):
         props = row._tr.get_or_add_trPr()
@@ -201,7 +205,7 @@ def table(doc, rows):
         for cell, value in zip(row.cells, values):
             p = compact(cell.paragraphs[0], Align.LEFT if i and len(value) > 22 else Align.CENTER)
             p.paragraph_format.space_before = p.paragraph_format.space_after = Pt(2)
-            p.paragraph_format.keep_with_next = not i
+            p.paragraph_format.keep_with_next = not i or (len(rows) <= 12 and i < len(rows) - 1)
             r = p.add_run(value)
             r.bold, r.font.size = not i, Pt(11 if len(weights) < 7 else 10)
 
@@ -222,6 +226,8 @@ def figure(doc, label, path, max_height):
 
 def caption(doc, label, above):
     p = compact(doc.add_paragraph(), Align.LEFT if above else Align.CENTER)
+    if not above and len(label) > 90:
+        p.paragraph_format.left_indent = p.paragraph_format.right_indent = Mm(24)
     p.paragraph_format.keep_with_next = above
     p.paragraph_format.space_before = Pt(6)
     p.paragraph_format.space_after = Pt(5)
@@ -342,8 +348,10 @@ def build(args, tmp):
     for _ in range(5):
         save(compose(parts, headings, formulas, pages, count, args), source)
         rendered.unlink(missing_ok=True)
+        export = ('pdf:writer_pdf_Export:{"UseLosslessCompression":{"type":"boolean","value":"true"},'
+                  '"ReduceImageResolution":{"type":"boolean","value":"false"}}')
         subprocess.run(["libreoffice", "-env:UserInstallation=" + (tmp / "profile").as_uri(),
-                        "--headless", "--convert-to", "pdf", "--outdir", tmp, source],
+                        "--headless", "--convert-to", export, "--outdir", tmp, source],
                        check=True, timeout=120, stdout=subprocess.DEVNULL)
         with pymupdf.open(rendered) as pdf:
             outline = pdf.get_toc()
@@ -375,7 +383,7 @@ if __name__ == "__main__":
     parser.add_argument("--text", type=Path, default=ROOT / "text")
     parser.add_argument("--out", type=Path, default=ROOT)
     parser.add_argument("--spacing", type=float, default=1.5)
-    parser.add_argument("--figure-height", type=float, default=112, help="максимум в мм")
+    parser.add_argument("--figure-height", type=float, default=145, help="максимум в мм")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="rpz-") as tmp:
         build(args, Path(tmp).resolve())
