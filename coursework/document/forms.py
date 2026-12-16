@@ -10,7 +10,7 @@ from docx.shared import Mm, Pt
 TOPIC = "Модель-симулятор перемещения людей по улицам/зданиям кампуса"
 GROUP = "ИУ5-72Б"
 STUDENT = "А.Д. Волощук"
-SUPERVISOR = "М.В. Чёрненький"
+SUPERVISOR = "С.В. Черненький"
 YEAR = "2026"
 WIDTH = 170
 
